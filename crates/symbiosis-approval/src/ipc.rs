@@ -265,7 +265,9 @@ impl ApprovalIpcServer {
         use std::os::unix::fs::PermissionsExt;
 
         let path = socket_path.into();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
             std::fs::create_dir_all(parent).map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
@@ -307,12 +309,15 @@ impl ApprovalIpcServer {
         #[cfg(unix)]
         {
             tokio::task::yield_now().await;
-            let unique = format!(
-                "symbiosis-approval-{}-{}.sock",
-                std::process::id(),
-                &secret.to_hex()[..12]
-            );
-            let path = std::env::temp_dir().join("symbiosis-ipc").join(unique);
+            let short_name = format!("sym-{}-{}.sock", std::process::id(), &secret.to_hex()[..8]);
+            let base = std::env::temp_dir();
+            let candidate = base.join(&short_name);
+            // macOS `SUN_LEN` is 104 bytes and `TMPDIR` (`/var/folders/...`) can be long.
+            let path = if candidate.as_os_str().len() < 96 {
+                candidate
+            } else {
+                PathBuf::from("/tmp").join(short_name)
+            };
             Self::bind_unix(path, secret)
         }
         #[cfg(not(unix))]
