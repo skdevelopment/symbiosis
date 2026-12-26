@@ -198,6 +198,21 @@ pub fn normalize_confusables(input: &str) -> String {
     let mut prev_space = false;
 
     for ch in input.nfkc() {
+        if ch.is_ascii() {
+            if is_non_whitespace_control(ch) {
+                continue;
+            }
+            if ch.is_ascii_whitespace() {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(ch.to_ascii_lowercase());
+                prev_space = false;
+            }
+            continue;
+        }
         if is_zero_width_or_invisible(ch)
             || is_bidi_control(ch)
             || is_unicode_tag_char(ch)
@@ -206,10 +221,22 @@ pub fn normalize_confusables(input: &str) -> String {
             continue;
         }
         let folded = fold_homoglyph_char(ch);
+        if folded.is_ascii() {
+            if folded.is_ascii_whitespace() {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(folded.to_ascii_lowercase());
+                prev_space = false;
+            }
+            continue;
+        }
         for lower in folded.to_lowercase() {
             // Strip combining diacritical marks on Latin letters via NFD so e.g. `páy` -> `pay`,
             // `délète` -> `delete`, `löschen` -> `loschen`.
-            for decomposed in lower.to_string().nfd() {
+            for decomposed in std::iter::once(lower).nfd() {
                 if is_combining_mark(decomposed) {
                     continue;
                 }

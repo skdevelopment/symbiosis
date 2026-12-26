@@ -76,7 +76,7 @@ const HARD_FORBIDDEN_SHELL_PATTERNS: &[&str] = &[
     "diskutil erasedisk",
     "diskutil erasevolume",
     "diskutil apfs deletecontainer",
-    "diskutil zeroDisk",
+    "diskutil zerodisk",
     "os.remove(",
     "os.unlink(",
     "shutil.rmtree(",
@@ -312,7 +312,7 @@ pub fn detect_dangerous_uri_scheme(input: &str) -> Option<&'static str> {
 
 fn detect_hard_forbidden_shell(normalized: &str) -> Option<&'static str> {
     for pattern in HARD_FORBIDDEN_SHELL_PATTERNS {
-        if normalized.contains(&pattern.to_ascii_lowercase()) {
+        if normalized.contains(pattern) {
             return Some(pattern);
         }
     }

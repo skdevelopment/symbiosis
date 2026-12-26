@@ -1,0 +1,31 @@
+{
+  "version": "0.1.0",
+  "description": "Cross-platform, security-hardened voice-and-screen computer-use desktop agent",
+  "homepage": "https://github.com/skdevelopment/symbiosis",
+  "license": "MIT OR Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/skdevelopment/symbiosis/releases/download/v0.1.0/symbiosis-0.1.0-windows-x86_64.zip",
+      "hash": "REPLACE_WITH_WINDOWS_X86_64_SHA256"
+    }
+  },
+  "bin": [
+    "symbiosis.exe",
+    "symbiosis-broker.exe",
+    "symbiosis-approval.exe",
+    "symbiosis-supervisor.exe"
+  ],
+  "checkver": {
+    "github": "https://github.com/skdevelopment/symbiosis"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/skdevelopment/symbiosis/releases/download/v$version/symbiosis-$version-windows-x86_64.zip",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS.txt"
+        }
+      }
+    }
+  }
+}

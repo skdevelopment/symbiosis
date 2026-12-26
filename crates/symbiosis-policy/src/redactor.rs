@@ -165,16 +165,22 @@ fn redact_pem_blocks(input: &str) -> (String, usize) {
             || after_begin.starts_with("-----BEGIN EC PRIVATE KEY-----")
             || after_begin.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----");
 
-        if is_private_or_ssh && let Some(end_marker) = after_begin.find("-----END ") {
-            let tail = &after_begin[end_marker..];
-            if let Some(close_rel) = tail.find("-----")
-                && let Some(end_dashes) = tail[close_rel + 5..].find("-----")
-            {
-                let block_len = end_marker + close_rel + 5 + end_dashes + 5;
-                out.push_str("[REDACTED_PEM_KEY]");
-                count += 1;
-                rest = &after_begin[block_len..];
-                continue;
+        if is_private_or_ssh {
+            if let Some(end_marker) = after_begin.find("-----END ") {
+                let tail = &after_begin[end_marker..];
+                if let Some(close_rel) = tail.find("-----")
+                    && let Some(end_dashes) = tail[close_rel + 5..].find("-----")
+                {
+                    let block_len = end_marker + close_rel + 5 + end_dashes + 5;
+                    out.push_str("[REDACTED_PEM_KEY]");
+                    count += 1;
+                    rest = &after_begin[block_len..];
+                    continue;
+                }
+            } else {
+                // No closing PEM footer exists anywhere in the remainder; copy verbatim in O(n).
+                out.push_str(after_begin);
+                return (out, count);
             }
         }
 
@@ -195,11 +201,16 @@ fn redact_luhn_cards(input: &str) -> (String, usize) {
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
             let mut j = i;
-            let mut digits = String::new();
+            let mut digits = String::with_capacity(20);
             let mut last_digit_end = i;
+            let mut exceeded_max_card_len = false;
             while j < bytes.len() {
                 let b = bytes[j];
                 if b.is_ascii_digit() {
+                    if digits.len() >= 19 {
+                        exceeded_max_card_len = true;
+                        break;
+                    }
                     digits.push(char::from(b));
                     last_digit_end = j + 1;
                     j += 1;
@@ -212,8 +223,9 @@ fn redact_luhn_cards(input: &str) -> (String, usize) {
                     break;
                 }
             }
-            let boundary_ok =
-                last_digit_end == bytes.len() || !bytes[last_digit_end].is_ascii_alphanumeric();
+            let boundary_ok = !exceeded_max_card_len
+                && (last_digit_end == bytes.len()
+                    || !bytes[last_digit_end].is_ascii_alphanumeric());
             if boundary_ok && is_valid_luhn(&digits) {
                 out.push_str("[REDACTED_CARD]");
                 count += 1;
