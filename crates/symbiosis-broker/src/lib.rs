@@ -3,9 +3,11 @@
 //! `0600` `bridge.json` discovery, and loopback HTTP/WebSocket/SSE API serving.
 
 pub mod bridge;
+pub mod config;
 pub mod engine;
 pub mod grounding;
 pub mod instant;
+pub mod live_wiring;
 pub mod recipes;
 
 use std::io;
@@ -35,6 +37,13 @@ pub use bridge::{
     BridgeDiscoveryGuard, build_discovery, default_bridge_path, default_config_dir,
     generate_bearer_token, read_bridge_discovery, write_bridge_discovery,
 };
+pub use config::{
+    CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
+    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceMode,
+    default_config_path, default_env_var_for_provider, default_excluded_apps,
+    default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
+    resolve_decider_secret, resolve_provider_secret, resolve_secret_reference,
+};
 pub use engine::{
     ApprovalDelivery, ApprovalProvider, DirectActionResult, IpcApprovalProvider,
     LATENCY_LEDGER_STAGE_COUNT, LatencyLedger, Orchestrator, OrchestratorConfig, ProgressGuard,
@@ -46,6 +55,11 @@ pub use grounding::{
     MAX_DECIDER_CHOICE_CANDIDATES, detect_label_polarity, fuzzy_label_score, has_negation_parity,
 };
 pub use instant::{InstantCommand, InstantMatch, InstantMatcher};
+pub use live_wiring::{
+    LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind, SupervisorWatchdogHandle, WiringError,
+    build_configured_orchestrator, build_live_decider, build_live_planner, run_live_broker,
+    shutdown_signal,
+};
 pub use recipes::{
     AxRecipe, DEFAULT_MAX_RECIPE_DRIFTS, DEFAULT_RECIPE_CAPACITY, RecipeDriftError, RecipeKey,
     RecipeReplayOutcome, RecipeStep, RecipeStore,
@@ -115,6 +129,44 @@ impl BoundLoopbackServer {
     /// Serves the authenticated loopback API until the listener terminates.
     pub async fn serve(self) -> io::Result<()> {
         axum::serve(self.listener, self.router).await
+    }
+
+    /// Serves the authenticated loopback API until `shutdown` resolves, then cleanly
+    /// flushes Replay Timeline metadata, calls [`DesktopDriver::release_all_owned_inputs`],
+    /// stops any tracked `symbiosis-supervisor` watchdog, and removes `bridge.json`.
+    pub async fn serve_with_graceful_shutdown<F, D>(
+        self,
+        shutdown: F,
+        driver: Arc<D>,
+        runtime: Arc<BrokerRuntimeState>,
+        supervisor: Option<SupervisorWatchdogHandle>,
+    ) -> io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+        D: DesktopDriver,
+    {
+        let BoundLoopbackServer {
+            listener,
+            router,
+            _bridge_guard: bridge_guard,
+            ..
+        } = self;
+
+        let res = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await;
+
+        if let Err(err) = runtime.flush_replay_metadata() {
+            tracing::warn!(error = %err, "failed to flush Replay Timeline metadata on shutdown");
+        }
+        if let Err(err) = driver.release_all_owned_inputs().await {
+            tracing::warn!(error = %err, "failed to release owned OS inputs on shutdown");
+        }
+        if let Some(sup) = supervisor {
+            sup.shutdown().await;
+        }
+        drop(bridge_guard);
+        res
     }
 }
 

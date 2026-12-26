@@ -925,6 +925,64 @@ fn upload_xkb_keymap(
     Ok(())
 }
 
+/// Input backend preference selected for a Wayland compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandInputStrategy {
+    /// Use native wlroots virtual input protocols (`zwlr_virtual_pointer_v1` /
+    /// `zwp_virtual_keyboard_v1`) first; only fall back to `xdg-desktop-portal`
+    /// `RemoteDesktop` if the compositor does not advertise wlroots virtual input globals.
+    WlrVirtualInputFirst,
+    /// Use `xdg-desktop-portal` `RemoteDesktop` directly (GNOME / KDE where wlroots
+    /// virtual input protocols are absent).
+    PortalRemoteDesktop,
+}
+
+/// Selects the preferred Wayland input injection strategy for `compositor`.
+pub const fn select_wayland_input_strategy(compositor: WaylandCompositor) -> WaylandInputStrategy {
+    match compositor {
+        WaylandCompositor::Hyprland
+        | WaylandCompositor::Sway
+        | WaylandCompositor::WlrootsOther
+        | WaylandCompositor::Unknown => WaylandInputStrategy::WlrVirtualInputFirst,
+        WaylandCompositor::Gnome | WaylandCompositor::Kde => {
+            WaylandInputStrategy::PortalRemoteDesktop
+        }
+    }
+}
+
+/// Parses a Symbiosis `ActionKind::Scroll` payload (e.g. `"down:3"`, `"up:10"`, `"left:2"`,
+/// `"right:4"`, or numeric pixel delta) into `(dx, dy, discrete_x, discrete_y)` using Wayland
+/// axis conventions (positive `dy` scrolls down, positive `dx` scrolls right).
+pub fn parse_wayland_scroll_delta(payload: Option<&str>) -> (f64, f64, i32, i32) {
+    const PIXELS_PER_TICK: f64 = 15.0;
+
+    let Some(raw) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0.0, 3.0 * PIXELS_PER_TICK, 0, 3);
+    };
+
+    if let Ok(numeric) = raw.parse::<f64>() {
+        #[allow(clippy::cast_possible_truncation)]
+        let discrete = (numeric / PIXELS_PER_TICK).round() as i32;
+        return (0.0, numeric, 0, discrete);
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    let (dir, ticks_opt) = match lower.split_once(':') {
+        Some((d, n)) => (d.trim(), n.trim().parse::<i32>().ok()),
+        None => (lower.as_str(), None),
+    };
+    let ticks = ticks_opt.unwrap_or(3).clamp(1, 200);
+    let magnitude = f64::from(ticks) * PIXELS_PER_TICK;
+
+    match dir {
+        "down" => (0.0, magnitude, 0, ticks),
+        "up" => (0.0, -magnitude, 0, -ticks),
+        "right" => (magnitude, 0.0, ticks, 0),
+        "left" => (-magnitude, 0.0, -ticks, 0),
+        _ => (0.0, 3.0 * PIXELS_PER_TICK, 0, 3),
+    }
+}
+
 /// First-class Linux Wayland [`DesktopDriver`].
 pub struct WaylandDesktopDriver {
     compositor: WaylandCompositor,
@@ -1089,6 +1147,50 @@ impl WaylandDesktopDriver {
             self.ledger.record_button_up(btn_id);
             let _ = eq.roundtrip(&mut st);
         }
+        vp.destroy();
+        Ok(())
+    }
+
+    fn execute_wlr_virtual_scroll(
+        dx: f64,
+        dy: f64,
+        discrete_x: i32,
+        discrete_y: i32,
+    ) -> Result<(), OsError> {
+        use wayland_client::protocol::wl_pointer::{Axis, AxisSource};
+
+        let conn = WlConnection::connect_to_env()
+            .map_err(|e| OsError::Driver(format!("Wayland connect failed: {e}")))?;
+        let mut eq = conn.new_event_queue::<WlrRegistryState>();
+        let qh = eq.handle();
+        let _ = conn.display().get_registry(&qh, ());
+        let mut st = WlrRegistryState::default();
+        eq.roundtrip(&mut st)
+            .map_err(|e| OsError::Driver(format!("Wayland roundtrip failed: {e}")))?;
+
+        let mgr = st.virtual_pointer_mgr.clone().ok_or_else(|| {
+            OsError::Unsupported("zwlr_virtual_pointer_manager_v1 unavailable".to_owned())
+        })?;
+        let vp = mgr.create_virtual_pointer(st.seat.as_ref(), &qh, ());
+        let ts = now_ms_u32();
+        vp.axis_source(AxisSource::Wheel);
+        if dy.abs() > f64::EPSILON || discrete_y != 0 {
+            if discrete_y != 0 {
+                vp.axis_discrete(ts, Axis::VerticalScroll, dy, discrete_y);
+            } else {
+                vp.axis(ts, Axis::VerticalScroll, dy);
+            }
+        }
+        if dx.abs() > f64::EPSILON || discrete_x != 0 {
+            if discrete_x != 0 {
+                vp.axis_discrete(ts, Axis::HorizontalScroll, dx, discrete_x);
+            } else {
+                vp.axis(ts, Axis::HorizontalScroll, dx);
+            }
+        }
+        vp.frame();
+        eq.roundtrip(&mut st)
+            .map_err(|e| OsError::Driver(format!("virtual pointer scroll failed: {e}")))?;
         vp.destroy();
         Ok(())
     }
@@ -1263,6 +1365,53 @@ impl WaylandDesktopDriver {
             vp.destroy();
         }
     }
+
+    async fn execute_portal_click(
+        &self,
+        point: Point,
+        button: u32,
+        double: bool,
+    ) -> Result<(), OsError> {
+        let (_, node_id) = self
+            .portal
+            .ensure_screencast_session()
+            .await
+            .unwrap_or_else(|_| (OwnedObjectPath::default(), None));
+        self.portal
+            .notify_pointer_motion_absolute(
+                node_id.unwrap_or(0),
+                f64::from(point.x),
+                f64::from(point.y),
+            )
+            .await?;
+        let portal_btn = i32::try_from(button).unwrap_or(0x110);
+        let clicks = if double { 2 } else { 1 };
+        for _ in 0..clicks {
+            self.portal.notify_pointer_button(portal_btn, true).await?;
+            self.portal.notify_pointer_button(portal_btn, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_portal_text(&self, text: &str) -> Result<(), OsError> {
+        for ch in text.chars() {
+            if self.release_channel.is_cancelled() {
+                break;
+            }
+            let keysym = i32::try_from(unicode_to_x11_keysym(ch)).unwrap_or(0);
+            self.portal.notify_keyboard_keysym(keysym, true).await?;
+            self.portal.notify_keyboard_keysym(keysym, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_portal_chord(&self, spec: &str) -> Result<(), OsError> {
+        let chord = parse_key_chord(spec)?;
+        let ks = i32::try_from(logical_key_to_x11_keysym(&chord.key)).unwrap_or(0);
+        self.portal.notify_keyboard_keysym(ks, true).await?;
+        self.portal.notify_keyboard_keysym(ks, false).await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1360,6 +1509,7 @@ impl A11yDriver for WaylandDesktopDriver {
 
 #[async_trait]
 impl InputDriver for WaylandDesktopDriver {
+    #[allow(clippy::too_many_lines)]
     async fn execute(&self, action: &Action) -> Result<(), OsError> {
         self.release_channel.arm_for_action();
 
@@ -1376,6 +1526,8 @@ impl InputDriver for WaylandDesktopDriver {
             return Ok(());
         }
 
+        let strategy = select_wayland_input_strategy(self.compositor);
+
         match action.kind {
             ActionKind::Click | ActionKind::DoubleClick | ActionKind::RightClick => {
                 let point = action
@@ -1389,63 +1541,77 @@ impl InputDriver for WaylandDesktopDriver {
                     BTN_LEFT
                 };
                 let double = action.kind == ActionKind::DoubleClick;
-                if self
-                    .execute_wlr_virtual_click(point, button, double)
-                    .is_err()
-                {
-                    // Fallback to Portal RemoteDesktop for GNOME / KDE.
-                    let (_, node_id) = self
-                        .portal
-                        .ensure_screencast_session()
-                        .await
-                        .unwrap_or_else(|_| (OwnedObjectPath::default(), None));
-                    self.portal
-                        .notify_pointer_motion_absolute(
-                            node_id.unwrap_or(0),
-                            f64::from(point.x),
-                            f64::from(point.y),
-                        )
-                        .await?;
-                    let portal_btn = i32::try_from(button).unwrap_or(0x110);
-                    let clicks = if double { 2 } else { 1 };
-                    for _ in 0..clicks {
-                        self.portal.notify_pointer_button(portal_btn, true).await?;
-                        self.portal.notify_pointer_button(portal_btn, false).await?;
+                if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
+                    match self.execute_wlr_virtual_click(point, button, double) {
+                        Ok(()) => return Ok(()),
+                        Err(OsError::Unsupported(wlr_msg)) => {
+                            return self
+                                .execute_portal_click(point, button, double)
+                                .await
+                                .map_err(|portal_err| {
+                                    OsError::Driver(format!(
+                                        "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
+                                    ))
+                                });
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
-                Ok(())
+                self.execute_portal_click(point, button, double).await
             }
             ActionKind::TypeText => {
                 let text = action.payload.as_deref().unwrap_or("");
-                if self.execute_wlr_virtual_text(text).is_err() {
-                    for ch in text.chars() {
-                        if self.release_channel.is_cancelled() {
-                            break;
+                if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
+                    match self.execute_wlr_virtual_text(text) {
+                        Ok(()) => return Ok(()),
+                        Err(OsError::Unsupported(wlr_msg)) => {
+                            return self.execute_portal_text(text).await.map_err(|portal_err| {
+                                OsError::Driver(format!(
+                                    "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
+                                ))
+                            });
                         }
-                        let keysym = i32::try_from(unicode_to_x11_keysym(ch)).unwrap_or(0);
-                        self.portal.notify_keyboard_keysym(keysym, true).await?;
-                        self.portal.notify_keyboard_keysym(keysym, false).await?;
+                        Err(err) => return Err(err),
                     }
                 }
-                Ok(())
+                self.execute_portal_text(text).await
             }
             ActionKind::KeyChord => {
                 let spec = action.payload.as_deref().unwrap_or("");
-                if self.execute_wlr_virtual_chord(spec).is_err() {
-                    let chord = parse_key_chord(spec)?;
-                    let ks = i32::try_from(logical_key_to_x11_keysym(&chord.key)).unwrap_or(0);
-                    self.portal.notify_keyboard_keysym(ks, true).await?;
-                    self.portal.notify_keyboard_keysym(ks, false).await?;
+                if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
+                    match self.execute_wlr_virtual_chord(spec) {
+                        Ok(()) => return Ok(()),
+                        Err(OsError::Unsupported(wlr_msg)) => {
+                            return self.execute_portal_chord(spec).await.map_err(|portal_err| {
+                                OsError::Driver(format!(
+                                    "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
+                                ))
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-                Ok(())
+                self.execute_portal_chord(spec).await
             }
             ActionKind::Scroll => {
-                let dy: f64 = action
-                    .payload
-                    .as_deref()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(-120.0);
-                self.portal.notify_pointer_axis(0.0, dy).await
+                let (dx, dy, discrete_x, discrete_y) =
+                    parse_wayland_scroll_delta(action.payload.as_deref());
+                if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
+                    match Self::execute_wlr_virtual_scroll(dx, dy, discrete_x, discrete_y) {
+                        Ok(()) => return Ok(()),
+                        Err(OsError::Unsupported(wlr_msg)) => {
+                            return self.portal.notify_pointer_axis(dx, dy).await.map_err(
+                                |portal_err| {
+                                    OsError::Driver(format!(
+                                        "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
+                                    ))
+                                },
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                self.portal.notify_pointer_axis(dx, dy).await
             }
             ActionKind::Observe | ActionKind::FocusWindow => Ok(()),
             other => Err(OsError::Unsupported(format!(
@@ -1455,11 +1621,28 @@ impl InputDriver for WaylandDesktopDriver {
     }
 
     async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
-        if self.execute_wlr_virtual_pointer_move(point).is_err() {
-            self.portal
-                .notify_pointer_motion_absolute(0, f64::from(point.x), f64::from(point.y))
-                .await?;
+        if select_wayland_input_strategy(self.compositor)
+            == WaylandInputStrategy::WlrVirtualInputFirst
+        {
+            match self.execute_wlr_virtual_pointer_move(point) {
+                Ok(()) => return Ok(()),
+                Err(OsError::Unsupported(wlr_msg)) => {
+                    return self
+                        .portal
+                        .notify_pointer_motion_absolute(0, f64::from(point.x), f64::from(point.y))
+                        .await
+                        .map_err(|portal_err| {
+                            OsError::Driver(format!(
+                                "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
+                            ))
+                        });
+                }
+                Err(err) => return Err(err),
+            }
         }
+        self.portal
+            .notify_pointer_motion_absolute(0, f64::from(point.x), f64::from(point.y))
+            .await?;
         Ok(())
     }
 
@@ -1519,5 +1702,54 @@ mod tests {
         store.save("tok-12345").expect("save token");
         assert_eq!(store.load().as_deref(), Some("tok-12345"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selects_wlr_virtual_input_first_for_hyprland_sway_and_portal_for_gnome_kde() {
+        assert_eq!(
+            select_wayland_input_strategy(WaylandCompositor::Hyprland),
+            WaylandInputStrategy::WlrVirtualInputFirst
+        );
+        assert_eq!(
+            select_wayland_input_strategy(WaylandCompositor::Sway),
+            WaylandInputStrategy::WlrVirtualInputFirst
+        );
+        assert_eq!(
+            select_wayland_input_strategy(WaylandCompositor::WlrootsOther),
+            WaylandInputStrategy::WlrVirtualInputFirst
+        );
+        assert_eq!(
+            select_wayland_input_strategy(WaylandCompositor::Gnome),
+            WaylandInputStrategy::PortalRemoteDesktop
+        );
+        assert_eq!(
+            select_wayland_input_strategy(WaylandCompositor::Kde),
+            WaylandInputStrategy::PortalRemoteDesktop
+        );
+    }
+
+    #[test]
+    fn parses_wayland_scroll_payloads_accurately() {
+        assert_eq!(
+            parse_wayland_scroll_delta(Some("down:3")),
+            (0.0, 45.0, 0, 3)
+        );
+        assert_eq!(
+            parse_wayland_scroll_delta(Some("up:10")),
+            (0.0, -150.0, 0, -10)
+        );
+        assert_eq!(
+            parse_wayland_scroll_delta(Some("right:2")),
+            (30.0, 0.0, 2, 0)
+        );
+        assert_eq!(
+            parse_wayland_scroll_delta(Some("left:4")),
+            (-60.0, 0.0, -4, 0)
+        );
+        assert_eq!(
+            parse_wayland_scroll_delta(Some("-120.0")),
+            (0.0, -120.0, 0, -8)
+        );
+        assert_eq!(parse_wayland_scroll_delta(None), (0.0, 45.0, 0, 3));
     }
 }

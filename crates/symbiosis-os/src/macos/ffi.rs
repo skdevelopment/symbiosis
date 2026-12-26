@@ -393,3 +393,15 @@ pub fn is_screencapturekit_available() -> bool {
         !objc_getClass(CLASS_NAME.as_ptr()).is_null()
     }
 }
+
+/// Non-blocking TCC Screen Recording permission preflight (`CGPreflightScreenCaptureAccess`).
+pub fn screen_recording_permission_granted() -> bool {
+    // SAFETY: Read-only TCC permission query with no side effects or prompt.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Non-blocking TCC Accessibility permission preflight (`AXIsProcessTrusted`).
+pub fn accessibility_permission_granted() -> bool {
+    // SAFETY: Read-only TCC permission query with no side effects or prompt.
+    unsafe { AXIsProcessTrusted() }
+}

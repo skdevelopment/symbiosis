@@ -21,16 +21,41 @@ pub fn generate_bearer_token() -> io::Result<SecretString> {
     Ok(SecretString::new(hex))
 }
 
-/// Resolves the per-user Symbiosis configuration directory (`~/.config/symbiosis` on POSIX,
-/// `%LOCALAPPDATA%\symbiosis` on Windows).
+/// Resolves the per-user Symbiosis configuration directory:
+/// - Linux: `$XDG_CONFIG_HOME/symbiosis` or `~/.config/symbiosis`
+/// - macOS: `$XDG_CONFIG_HOME/symbiosis` (if set) or `~/Library/Application Support/symbiosis`
+/// - Windows: `%APPDATA%\symbiosis` or `%LOCALAPPDATA%\symbiosis`
 pub fn default_config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        if let Some(dir) = std::env::var_os("APPDATA")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("symbiosis");
+        }
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+            && !dir.is_empty()
+        {
             return PathBuf::from(dir).join("symbiosis");
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("symbiosis");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("symbiosis");
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
             && !xdg.is_empty()
@@ -47,13 +72,36 @@ pub fn default_config_dir() -> PathBuf {
 }
 
 /// Resolves the default `bridge.json` discovery path (`$XDG_RUNTIME_DIR/symbiosis/bridge.json`
-/// when available on Linux, otherwise `<config_dir>/bridge.json`).
+/// when available on Linux, `%LOCALAPPDATA%\symbiosis\bridge.json` on Windows, or
+/// `~/.config/symbiosis/bridge.json` on POSIX so the desktop Studio locates it automatically).
 pub fn default_bridge_path() -> PathBuf {
     #[cfg(target_os = "linux")]
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
         && !runtime.is_empty()
     {
         return PathBuf::from(runtime).join("symbiosis").join("bridge.json");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return PathBuf::from(local).join("symbiosis").join("bridge.json");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("symbiosis").join("bridge.json");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("symbiosis")
+                .join("bridge.json");
+        }
     }
     default_config_dir().join("bridge.json")
 }

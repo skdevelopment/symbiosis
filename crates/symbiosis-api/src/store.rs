@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use symbiosis_os::{OsCapabilities, host_capabilities};
+use symbiosis_os::{OsCapabilities, detect_host_diagnostics_async, host_capabilities};
 use symbiosis_overlay::DynamicIslandState;
 use symbiosis_policy::{SafetyGate, SecretString};
 use symbiosis_protocol::{
@@ -17,11 +17,13 @@ use symbiosis_providers::{ProviderKind, ProviderProfile, builtin_provider_catalo
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::config::{ConfigError, ConfigResponse, DeciderKind, SymbiosisConfig};
 use crate::models::{
     BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest,
-    LatencyBreakdown, PendingApprovalView, ProviderView, ProvidersResponse, ReplayResponse,
-    ReplayStep, SessionCommandRequest, SessionCommandResponse, SessionSpend, StatusResponse,
-    StopResponse, System1DeciderTier, UpdateProvidersRequest, VoiceState, WorkflowDefinition,
+    DoctorResponse, LatencyBreakdown, PendingApprovalView, ProviderView, ProvidersResponse,
+    ReplayResponse, ReplayStep, SessionCommandRequest, SessionCommandResponse, SessionSpend,
+    StatusResponse, StopResponse, System1DeciderTier, UpdateProvidersRequest, VoiceState,
+    WorkflowDefinition,
 };
 
 #[derive(Debug)]
@@ -39,6 +41,7 @@ struct InnerState {
     decider_timeout_ms: u64,
     bias_cancellation_enabled: bool,
     cli_bridge: CliBridgeConfigView,
+    user_config: SymbiosisConfig,
     providers: Vec<ProviderProfile>,
     enabled_providers: HashMap<ProviderKind, bool>,
     /// Vaulted API keys stored as zeroizing `SecretString`; NEVER returned by any GET route.
@@ -81,11 +84,15 @@ impl BrokerRuntimeState {
             enabled_providers.insert(p.kind, enabled);
         }
 
+        let loaded_config = config_dir
+            .as_deref()
+            .and_then(|dir| SymbiosisConfig::load_or_default(&dir.join("config.toml")).ok())
+            .unwrap_or_default();
         let loaded_theme = config_dir
             .as_deref()
             .and_then(load_persisted_theme)
             .filter(ThemeSpec::is_valid)
-            .unwrap_or_default();
+            .unwrap_or_else(|| loaded_config.theme.clone());
         let loaded_workflows = config_dir
             .as_deref()
             .and_then(load_persisted_workflows)
@@ -104,6 +111,18 @@ impl BrokerRuntimeState {
             .last()
             .map_or(1, |step| step.epoch.saturating_add(1));
 
+        let active_planner = loaded_config.provider.preset;
+        let active_decider = map_decider_kind_to_tier(loaded_config.decider.kind);
+        let decider_timeout_ms = loaded_config.decider.timeout_ms;
+        let bias_cancellation_enabled = loaded_config.decider.bias_cancellation;
+        let cli_bridge = CliBridgeConfigView {
+            enabled: loaded_config.cli_bridge.enabled,
+            binary: loaded_config.cli_bridge.binary.clone(),
+            disable_builtin_tools: loaded_config.cli_bridge.disable_builtin_tools,
+            disable_mcp_servers: loaded_config.cli_bridge.disable_mcp_servers,
+            kill_on_tool_attempt: loaded_config.cli_bridge.kill_on_tool_attempt,
+        };
+
         Self {
             inner: RwLock::new(InnerState {
                 session_id,
@@ -119,11 +138,12 @@ impl BrokerRuntimeState {
                     completion_tokens: 162,
                     zero_token_decider_calls: 14,
                 },
-                active_planner: ProviderKind::OpenRouterZdr,
-                active_decider: System1DeciderTier::GeminiDecision2,
-                decider_timeout_ms: 250,
-                bias_cancellation_enabled: true,
-                cli_bridge: CliBridgeConfigView::default(),
+                active_planner,
+                active_decider,
+                decider_timeout_ms,
+                bias_cancellation_enabled,
+                cli_bridge,
+                user_config: loaded_config,
                 providers,
                 enabled_providers,
                 api_key_vault: HashMap::new(),
@@ -308,6 +328,148 @@ impl BrokerRuntimeState {
             }
         }
         self.providers()
+    }
+
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
+    /// Returns the redacted persistent user configuration view (never exposes raw secrets).
+    pub fn config(&self) -> ConfigResponse {
+        let guard = self.inner.read().expect("runtime state lock");
+        let config_path = self
+            .config_dir
+            .as_deref()
+            .map(|dir| dir.join("config.toml").display().to_string());
+        let secret_status = guard.user_config.secret_status();
+        ConfigResponse {
+            config: guard.user_config.clone(),
+            config_path,
+            secret_status,
+        }
+    }
+
+    /// Validates, persists (`0600` `config.toml` when `config_dir` is set), and applies a new
+    /// [`SymbiosisConfig`]. Strictly refuses raw plaintext secrets.
+    pub fn update_config(&self, config: SymbiosisConfig) -> Result<ConfigResponse, ConfigError> {
+        config.validate()?;
+        if let Some(dir) = self.config_dir.as_deref() {
+            config.save_to_path(&dir.join("config.toml"))?;
+        }
+
+        let ts = now_ms();
+        let (theme_changed, mode_changed, session_id, new_theme, new_mode, new_island) = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            let theme_changed = guard.theme != config.theme;
+            let mode_changed = guard.mode != config.default_mode;
+            guard.theme = config.theme.clone();
+            guard.mode = config.default_mode;
+            guard.island.mode = config.default_mode;
+            guard.active_planner = config.provider.preset;
+            guard.active_decider = map_decider_kind_to_tier(config.decider.kind);
+            guard.decider_timeout_ms = config.decider.timeout_ms;
+            guard.bias_cancellation_enabled = config.decider.bias_cancellation;
+            guard.cli_bridge = CliBridgeConfigView {
+                enabled: config.cli_bridge.enabled,
+                binary: config.cli_bridge.binary.clone(),
+                disable_builtin_tools: config.cli_bridge.disable_builtin_tools,
+                disable_mcp_servers: config.cli_bridge.disable_mcp_servers,
+                kill_on_tool_attempt: config.cli_bridge.kill_on_tool_attempt,
+            };
+            if let Some(profile) = guard
+                .providers
+                .iter_mut()
+                .find(|p| p.kind == config.provider.preset)
+            {
+                if let Some(ref url) = config.provider.base_url
+                    && !url.trim().is_empty()
+                {
+                    url.trim().clone_into(&mut profile.base_url);
+                }
+                if let Some(ref model) = config.provider.model
+                    && !model.trim().is_empty()
+                {
+                    model.trim().clone_into(&mut profile.default_model);
+                }
+            }
+            guard.user_config = config;
+            (
+                theme_changed,
+                mode_changed,
+                guard.session_id.clone(),
+                guard.theme.clone(),
+                guard.mode,
+                guard.island.clone(),
+            )
+        };
+
+        if theme_changed {
+            self.publish(BrokerStreamEvent::ThemeUpdated {
+                theme: new_theme,
+                timestamp_ms: ts,
+            });
+        }
+        if mode_changed {
+            self.publish(BrokerStreamEvent::Session {
+                event: SessionEvent::ModeChanged {
+                    session_id,
+                    mode: new_mode,
+                    timestamp_ms: ts,
+                },
+            });
+            self.publish(BrokerStreamEvent::IslandUpdated {
+                island: new_island,
+                timestamp_ms: ts,
+            });
+        }
+
+        Ok(self.config())
+    }
+
+    /// Flushes the current Replay Timeline metadata to `<config_dir>/replay.json` on shutdown.
+    pub fn flush_replay_metadata(&self) -> Result<(), String> {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return Ok(());
+        };
+        let snapshot = self.replay();
+        persist_json(dir, "replay.json", &snapshot)
+    }
+
+    /// Appends a live replay step produced by the orchestrator.
+    pub fn record_replay_step(&self, step: ReplayStep) {
+        let mut guard = self.inner.write().expect("runtime state lock");
+        guard.next_epoch = guard.next_epoch.max(step.epoch.saturating_add(1));
+        guard.replay_steps.push(step);
+    }
+
+    /// Builds a live non-blocking diagnostic snapshot for `GET /v1/doctor`.
+    pub async fn doctor_snapshot(&self) -> DoctorResponse {
+        let host = detect_host_diagnostics_async().await;
+        let (config_valid, config_error) = if let Some(dir) = self.config_dir.as_deref() {
+            match SymbiosisConfig::load_or_default(&dir.join("config.toml")) {
+                Ok(_) => (true, None),
+                Err(err) => (false, Some(err.to_string())),
+            }
+        } else {
+            let guard = self.inner.read().expect("runtime state lock");
+            match guard.user_config.validate() {
+                Ok(()) => (true, None),
+                Err(err) => (false, Some(err.to_string())),
+            }
+        };
+        let ollama_reachable = probe_ollama_loopback().await;
+        let secret_store_warning = host.secret_store.weak_or_missing_warning.clone();
+
+        DoctorResponse {
+            service: "symbiosis-broker".to_owned(),
+            protocol_version: symbiosis_protocol::PROTOCOL_VERSION.to_owned(),
+            host,
+            config_valid,
+            config_error,
+            ollama_reachable,
+            secret_store_warning,
+            timestamp_ms: now_ms(),
+        }
     }
 
     pub fn replay(&self) -> ReplayResponse {
@@ -788,6 +950,27 @@ fn default_workflows() -> Vec<WorkflowDefinition> {
             created_at_ms: ts,
         },
     ]
+}
+
+fn map_decider_kind_to_tier(kind: DeciderKind) -> System1DeciderTier {
+    match kind {
+        DeciderKind::GeminiDecision2 => System1DeciderTier::GeminiDecision2,
+        DeciderKind::OpenAiDecisions => System1DeciderTier::OpenAiLuna,
+        DeciderKind::SystemOneJev => System1DeciderTier::Jev,
+        DeciderKind::OllamaLogprobs => System1DeciderTier::OllamaLogprobs,
+        DeciderKind::LocalOnly => System1DeciderTier::LocalNemotron8b,
+    }
+}
+
+/// Fast non-blocking TCP reachability probe for local Ollama (`127.0.0.1:11434`).
+pub async fn probe_ollama_loopback() -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 11434));
+    tokio::time::timeout(
+        Duration::from_millis(150),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
 }
 
 #[allow(clippy::cast_possible_truncation)]

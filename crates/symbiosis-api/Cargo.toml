@@ -25,6 +25,7 @@ symbiosis-protocol.workspace = true
 symbiosis-providers.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+toml = "0.8"
 uuid.workspace = true
 
 [dev-dependencies]

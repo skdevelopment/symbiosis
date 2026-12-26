@@ -161,6 +161,13 @@ fn process_integrity_rid(process_handle: HANDLE) -> Option<u32> {
     }
 }
 
+/// Queries the current process token's Windows mandatory integrity level RID
+/// (e.g. `0x1000` Low, `0x2000` Medium, `0x3000` High/Elevated, `0x4000` System).
+pub fn current_process_integrity_rid() -> Option<u32> {
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle requiring no closing.
+    unsafe { process_integrity_rid(GetCurrentProcess()) }
+}
+
 /// Verifies UIPI allows this process to inject `SendInput` into the current foreground window.
 pub fn check_uipi_foreground_integrity() -> Result<(), OsError> {
     // SAFETY: Compares current process token integrity RID against foreground window process token.
