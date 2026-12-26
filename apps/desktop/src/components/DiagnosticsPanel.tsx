@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -102,7 +103,19 @@ export function DiagnosticsPanel({
   const [diagnostics, setDiagnostics] = useState<DoctorDiagnostics | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedClient, setSelectedClient] = useState<McpClientSnippet["id"]>("claude_code");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState<{
+    id: string;
+    state: "copied" | "failed";
+  } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const snippets = buildMcpClientSnippets();
   const activeSnippet = snippets.find((s) => s.id === selectedClient) ?? snippets[0];
@@ -128,14 +141,19 @@ export function DiagnosticsPanel({
   }, [liveBroker]);
 
   const handleCopy = async (item: McpClientSnippet) => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
     try {
       await navigator.clipboard.writeText(item.snippet);
-      setCopiedId(item.id);
-      window.setTimeout(() => setCopiedId(null), 2200);
+      setCopyStatus({ id: item.id, state: "copied" });
     } catch {
-      setCopiedId(item.id);
-      window.setTimeout(() => setCopiedId(null), 2200);
+      setCopyStatus({ id: item.id, state: "failed" });
     }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopyStatus(null);
+    }, 2600);
   };
 
   const displayServer = diagnostics?.host.display_server ?? capabilities?.target ?? "Detecting…";
@@ -144,11 +162,11 @@ export function DiagnosticsPanel({
   const secretStore =
     diagnostics?.host.secret_store ?? capabilities?.secret_store_backend ?? "OS Secret Service";
   const audioPipeline =
-    diagnostics?.host.audio_pipeline ?? "cpal + AEC3 + Silero VAD + sherpa-onnx";
+    diagnostics?.host.audio_pipeline ?? "PipeWire / cpal + PBFDAF AEC + SpeechBandVAD + whisper.cpp";
   const captureExcluded =
     diagnostics?.host.approval_capture_exclusion ??
     capabilities?.supports_approval_capture_exclusion ??
-    true;
+    false;
 
   return (
     <div className="space-y-6">
@@ -156,7 +174,7 @@ export function DiagnosticsPanel({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight flex items-center gap-2">
-            <Terminal className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
+            <Terminal className="h-4 w-4" style={{ color: "var(--lg-accent-ink)" }} />
             Host Diagnostics &amp; MCP Quick-Connect
           </h2>
           <p className={`text-sm ${muted}`}>
@@ -239,7 +257,7 @@ export function DiagnosticsPanel({
             diagnostics?.hotkeys.fallback_notice ??
             (captureExcluded
               ? "Approval capture-exclusion verified (350ms dwell + F8 2FA)"
-              : "Approval capture-exclusion pending verification")
+              : "Linux: compositor capture-exclusion unavailable on GTK3/Wayland")
           }
           ok={captureExcluded}
           cardBg={cardBg}
@@ -261,7 +279,7 @@ export function DiagnosticsPanel({
             className="rounded-full px-2.5 py-0.5 text-[10px] font-semibold"
             style={{
               backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-              color: "var(--lg-accent)",
+              color: "var(--lg-accent-ink)",
             }}
           >
             127.0.0.1 Loopback Only
@@ -282,7 +300,7 @@ export function DiagnosticsPanel({
                     ? {
                         borderColor: "var(--lg-accent)",
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                       }
                     : undefined
                 }
@@ -293,7 +311,11 @@ export function DiagnosticsPanel({
           })}
         </div>
 
-        <div className="rounded-xl border border-current/10 bg-black/25 p-4 space-y-2.5">
+        <div
+          className={`rounded-xl border border-current/10 p-4 space-y-2.5 ${
+            isLight ? "bg-slate-900/[0.05]" : "bg-black/25"
+          }`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-mono opacity-80">
               {activeSnippet.name} · {activeSnippet.configPath}
@@ -302,15 +324,27 @@ export function DiagnosticsPanel({
               type="button"
               onClick={() => void handleCopy(activeSnippet)}
               className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition"
-              style={{
-                backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                color: "var(--lg-accent)",
-              }}
+              style={
+                copyStatus?.id === activeSnippet.id && copyStatus.state === "failed"
+                  ? {
+                      backgroundColor: "rgba(244, 63, 94, 0.16)",
+                      color: isLight ? "#BE123C" : "#FDA4AF",
+                    }
+                  : {
+                      backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
+                      color: "var(--lg-accent-ink)",
+                    }
+              }
             >
-              {copiedId === activeSnippet.id ? (
+              {copyStatus?.id === activeSnippet.id && copyStatus.state === "copied" ? (
                 <>
                   <Check className="h-3.5 w-3.5" />
                   Copied!
+                </>
+              ) : copyStatus?.id === activeSnippet.id && copyStatus.state === "failed" ? (
+                <>
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  Copy failed — select manually
                 </>
               ) : (
                 <>
@@ -321,8 +355,8 @@ export function DiagnosticsPanel({
             </button>
           </div>
           <pre
-            className="overflow-x-auto text-xs font-mono leading-relaxed"
-            style={{ color: "var(--lg-accent)" }}
+            className="overflow-x-auto text-xs font-mono leading-relaxed select-all"
+            style={{ color: "var(--lg-accent-ink)" }}
           >
             {activeSnippet.snippet}
           </pre>
@@ -353,7 +387,7 @@ function CapabilityCard({
     <div className={`rounded-xl border p-3.5 space-y-1.5 ${cardBg}`}>
       <div className="flex items-center justify-between gap-2 text-xs">
         <span className="font-semibold flex items-center gap-1.5">
-          <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent)" }} />
+          <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent-ink)" }} />
           {label}
         </span>
         <span

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Lock,
@@ -30,9 +30,9 @@ export const VOICE_ENGINE_OPTIONS: VoiceEngineOption[] = [
     id: "local_whisper",
     title: "Local CPU Whisper",
     badge: "$0 Offline · Default",
-    subtitle: "cpal + AEC3 + Silero VAD + local sherpa-onnx / Whisper",
+    subtitle: "PipeWire / cpal + PBFDAF AEC + SpeechBandVAD + whisper.cpp",
     detail:
-      "Runs 100% locally on your CPU with zero API cost and automatic idle RAM reclamation.",
+      "Runs 100% locally on your CPU with zero API cost using whisper-server / whisper-cli.",
   },
   {
     id: "gemini_live",
@@ -65,7 +65,8 @@ export const VOICE_TRIGGER_OPTIONS: {
   {
     id: "hands_free_vad",
     title: "Hands-Free VAD (Always Listening)",
-    detail: "Silero VAD + AEC3 listens continuously and ignores speaker playback automatically.",
+    detail:
+      "SpeechBandVAD + PBFDAF AEC listens continuously and suppresses speaker playback automatically.",
   },
 ];
 
@@ -76,6 +77,7 @@ export function resolveVoiceEngineOption(id: VoiceEngineMode): VoiceEngineOption
 interface VoicePanelProps {
   voiceState: VoiceBridgeState;
   waveformBars: number[];
+  liveBroker?: boolean;
   onSetVoiceMode: (engine: VoiceEngineMode, triggerMode?: VoiceTriggerMode) => Promise<void>;
   onToggleListening: () => Promise<void>;
   onSubmitTranscript: (transcript: string) => Promise<void>;
@@ -85,36 +87,67 @@ interface VoicePanelProps {
 export function VoicePanel({
   voiceState,
   waveformBars,
+  liveBroker = false,
   onSetVoiceMode,
   onToggleListening,
   onSubmitTranscript,
   isLight,
 }: VoicePanelProps) {
-  const [testingMic, setTestingMic] = useState(false);
+  const [testingPreviewMic, setTestingPreviewMic] = useState(false);
   const [testPhrase, setTestPhrase] = useState("Scroll down and open the next tab");
   const [sendingPhrase, setSendingPhrase] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
 
-  const mic = useMicAnalyser(testingMic || voiceState.listening);
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // When liveBroker is true, drive waveforms strictly from broker /v1/events (zero duplicate getUserMedia).
+  // Browser WebAudio mic check is reserved strictly for standalone offline preview.
+  const mic = useMicAnalyser(!liveBroker && testingPreviewMic);
   const brokerBars16 = normalizeWaveform16(waveformBars);
-  const meterBars = mic.micActive ? mic.bars : testingMic ? brokerBars16 : brokerBars16.map(() => 10);
-  const effectivePeak = mic.micActive
-    ? mic.peakLevel
-    : testingMic
-      ? Math.max(...brokerBars16)
+  const activeMeter = liveBroker ? voiceState.listening : testingPreviewMic && mic.micActive;
+  const meterBars = liveBroker
+    ? voiceState.listening
+      ? brokerBars16
+      : brokerBars16.map(() => 10)
+    : mic.micActive
+      ? mic.bars
+      : brokerBars16.map(() => 10);
+  // Never fabricate a 74% fallback signal level when mic capture is unavailable or idle.
+  const effectivePeak = liveBroker
+    ? voiceState.listening
+      ? Math.max(0, ...brokerBars16)
+      : 0
+    : mic.micActive
+      ? mic.peakLevel
       : 0;
 
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
   const cardBg = isLight
     ? "bg-slate-900/[0.04] border-slate-900/10"
     : "bg-white/[0.03] border-white/10";
+  const meterSurface = isLight
+    ? "border-slate-900/12 bg-slate-900/[0.05]"
+    : "border-white/10 bg-black/25";
   const inputCls = isLight
-    ? "bg-white/75 border-slate-900/15 text-slate-900"
+    ? "bg-white/80 border-slate-900/15 text-slate-900"
     : "bg-black/30 border-white/15 text-zinc-100";
 
   const flash = (msg: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
     setSavedNotice(msg);
-    window.setTimeout(() => setSavedNotice(null), 2400);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setSavedNotice(null);
+    }, 2400);
   };
 
   const handleEngineSwitch = async (engine: VoiceEngineMode) => {
@@ -131,6 +164,19 @@ export function VoicePanel({
     );
   };
 
+  const handleTestMicrophone = async () => {
+    if (liveBroker) {
+      await onToggleListening();
+      flash(
+        voiceState.listening
+          ? "Stopped live broker microphone test"
+          : "Started live broker microphone pipeline"
+      );
+    } else {
+      setTestingPreviewMic((v) => !v);
+    }
+  };
+
   const handleSendPhrase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!testPhrase.trim() || sendingPhrase) return;
@@ -143,12 +189,14 @@ export function VoicePanel({
     }
   };
 
+  const testingActive = liveBroker ? voiceState.listening : testingPreviewMic;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight flex items-center gap-2">
-            <Mic className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
+            <Mic className="h-4 w-4" style={{ color: "var(--lg-accent-ink)" }} />
             Voice &amp; Microphone
           </h2>
           <p className={`text-sm ${muted}`}>
@@ -162,7 +210,7 @@ export function VoicePanel({
             className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
             style={{
               backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-              color: "var(--lg-accent)",
+              color: "var(--lg-accent-ink)",
             }}
           >
             <CheckCircle2 className="h-3.5 w-3.5" />
@@ -203,7 +251,7 @@ export function VoicePanel({
                       backgroundColor: active
                         ? "rgba(var(--lg-accent-rgb), 0.22)"
                         : "rgba(148, 163, 184, 0.15)",
-                      color: active ? "var(--lg-accent)" : undefined,
+                      color: active ? "var(--lg-accent-ink)" : undefined,
                     }}
                   >
                     {opt.badge}
@@ -244,7 +292,7 @@ export function VoicePanel({
                   <span className="text-sm font-semibold flex items-center gap-2">
                     <Radio
                       className="h-3.5 w-3.5"
-                      style={{ color: active ? "var(--lg-accent)" : undefined }}
+                      style={{ color: active ? "var(--lg-accent-ink)" : undefined }}
                     />
                     {opt.title}
                   </span>
@@ -253,7 +301,7 @@ export function VoicePanel({
                       className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       style={{
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                       }}
                     >
                       Active
@@ -272,15 +320,18 @@ export function VoicePanel({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-sm font-semibold">
-              <Waves className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
+              <Waves className="h-4 w-4" style={{ color: "var(--lg-accent-ink)" }} />
               Live Microphone Test Meter
             </div>
             <p className={`text-xs ${muted}`}>
-              {mic.micActive
-                ? `Active input: ${mic.deviceLabel ?? voiceState.mic_device ?? "System Microphone"} — speak now to watch the bars react!`
-                : voiceState.mic_status
-                  ? voiceState.mic_status
-                  : "Click Test Microphone to verify your USB or built-in mic is live."}
+              {liveBroker
+                ? voiceState.listening
+                  ? `Broker audio active: ${voiceState.mic_device ?? "Default System Microphone"} — waveform driven by /v1/events`
+                  : voiceState.mic_status ||
+                    "Click Test Microphone to start the live broker PipeWire/cpal capture pipeline."
+                : mic.micActive
+                  ? `Browser preview input: ${mic.deviceLabel ?? "System Microphone"} — speak now to test.`
+                  : "Standalone preview — click Test Microphone for a browser-only mic check."}
             </p>
             {voiceState.stt_hint && (
               <p className={`text-[11px] ${muted}`}>
@@ -292,32 +343,34 @@ export function VoicePanel({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setTestingMic((v) => !v)}
+              onClick={() => void handleTestMicrophone()}
               className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition"
               style={{
-                backgroundColor: testingMic
+                backgroundColor: testingActive
                   ? "rgba(244, 63, 94, 0.18)"
                   : "var(--lg-accent)",
-                color: testingMic ? "#FB7185" : "#071018",
+                color: testingActive ? (isLight ? "#BE123C" : "#FB7185") : "#071018",
               }}
             >
-              {testingMic ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-              {testingMic ? "Stop Mic Test" : "Test Microphone"}
+              {testingActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+              {testingActive ? "Stop Mic Test" : "Test Microphone"}
             </button>
 
-            <button
-              type="button"
-              onClick={() => void onToggleListening()}
-              className="flex items-center gap-1.5 rounded-xl border border-current/15 px-3.5 py-2 text-xs font-medium transition hover:border-[var(--lg-accent)]"
-            >
-              <Volume2 className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
-              {voiceState.listening ? "Pause Voice Control" : "Start Listening"}
-            </button>
+            {!liveBroker && (
+              <button
+                type="button"
+                onClick={() => void onToggleListening()}
+                className="flex items-center gap-1.5 rounded-xl border border-current/15 px-3.5 py-2 text-xs font-medium transition hover:border-[var(--lg-accent)]"
+              >
+                <Volume2 className="h-3.5 w-3.5" style={{ color: "var(--lg-accent-ink)" }} />
+                {voiceState.listening ? "Pause Voice Control" : "Start Listening"}
+              </button>
+            )}
           </div>
         </div>
 
         {/* 16-Bar Live Frequency Meter */}
-        <div className="rounded-xl border border-current/10 bg-black/20 p-4 space-y-3">
+        <div className={`rounded-xl border p-4 space-y-3 ${meterSurface}`}>
           <div
             className="flex items-end justify-between gap-1.5 h-16"
             aria-label="Microphone 16-bar test meter"
@@ -334,7 +387,7 @@ export function VoicePanel({
                         : idx % 2 === 0
                           ? "var(--lg-accent)"
                           : "var(--lg-secondary)",
-                    opacity: testingMic || voiceState.listening ? 0.95 : 0.35,
+                    opacity: activeMeter ? 0.95 : 0.35,
                   }}
                 />
               </div>
@@ -345,7 +398,7 @@ export function VoicePanel({
             <span className={muted}>
               Signal Level:{" "}
               <strong className="font-mono">{effectivePeak}%</strong>
-              {mic.error ? ` · ${mic.error}` : ""}
+              {!liveBroker && mic.error ? ` · ${mic.error}` : ""}
             </span>
             <span className="font-mono opacity-80">
               {voiceState.last_transcript
@@ -368,7 +421,7 @@ export function VoicePanel({
             type="submit"
             disabled={!testPhrase.trim() || sendingPhrase}
             className="flex items-center justify-center gap-1.5 rounded-xl border border-current/15 px-4 py-2 text-xs font-semibold transition hover:border-[var(--lg-accent)] disabled:opacity-45"
-            style={{ color: "var(--lg-accent)" }}
+            style={{ color: "var(--lg-accent-ink)" }}
           >
             <Send className="h-3.5 w-3.5" />
             {sendingPhrase ? "Sending…" : "Send Test Transcript"}
@@ -376,11 +429,11 @@ export function VoicePanel({
         </form>
       </div>
 
-      {/* Compact VoiceGuard & Idle Reclamation Badges */}
+      {/* Compact VoiceGuard & Local Whisper Badges */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className={`rounded-xl border p-3.5 space-y-1 ${cardBg}`}>
           <div className="flex items-center gap-2 text-xs font-semibold">
-            <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
+            <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--lg-accent-ink)" }} />
             VoiceGuard Completion Gate
           </div>
           <p className={`text-[11px] ${muted}`}>
@@ -390,12 +443,12 @@ export function VoicePanel({
         </div>
         <div className={`rounded-xl border p-3.5 space-y-1 ${cardBg}`}>
           <div className="flex items-center gap-2 text-xs font-semibold">
-            <Lock className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
-            Zero-Cloud Idle Reclamation
+            <Lock className="h-3.5 w-3.5" style={{ color: "var(--lg-accent-ink)" }} />
+            Zero-Cloud Local whisper.cpp
           </div>
           <p className={`text-[11px] ${muted}`}>
-            Local Whisper/sherpa-onnx buffers automatically release RAM when idle while waking
-            instantly on Alt+Space or voice activity.
+            Local whisper-server / whisper-cli transcribes offline on your CPU with pure-Rust
+            PBFDAF echo cancellation and SpeechBandVAD endpointing.
           </p>
         </div>
       </div>

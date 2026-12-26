@@ -118,7 +118,7 @@ export function ReplayPanel({ steps, sessionId, isLight }: ReplayPanelProps) {
           className="rounded-full px-3 py-1 text-xs font-medium"
           style={{
             backgroundColor: "rgba(var(--lg-accent-rgb), 0.14)",
-            color: "var(--lg-accent)",
+            color: "var(--lg-accent-ink)",
           }}
         >
           {steps.length} epochs · {sessionId}
@@ -199,7 +199,7 @@ export function ReplayPanel({ steps, sessionId, isLight }: ReplayPanelProps) {
               <span className={`text-[11px] ${muted}`}>
                 {totalMs <= 50 ? "Fast-path (<50ms)" : "Deliberative path"}
               </span>
-              <span className="font-mono font-semibold" style={{ color: "var(--lg-accent)" }}>
+              <span className="font-mono font-semibold" style={{ color: "var(--lg-accent-ink)" }}>
                 {totalMs.toFixed(1)} ms total
               </span>
             </div>
@@ -310,7 +310,7 @@ export function ReplayPanel({ steps, sessionId, isLight }: ReplayPanelProps) {
                 <div className="flex items-center gap-3 shrink-0">
                   <span className={`text-[11px] ${muted}`}>{step.grounding_tier}</span>
                   <span className={`font-mono ${muted}`}>{stepTotal.toFixed(1)}ms</span>
-                  <span style={{ color: "var(--lg-accent)" }} className="font-medium">
+                  <span style={{ color: "var(--lg-accent-ink)" }} className="font-medium">
                     {step.status}
                   </span>
                 </div>

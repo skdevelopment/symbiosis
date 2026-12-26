@@ -1,14 +1,19 @@
 import { describe, expect, it } from "vitest";
+import { routeBrokerSessionEvent } from "../App";
 import {
   APPROVAL_MIN_DWELL_MS,
   canUnlockApproval,
   computeArmingState,
   evaluateApprovalKeyDown,
 } from "../components/ApprovalPopupWindow";
-import { deriveIslandTalkStatus } from "../components/DynamicIslandWindow";
+import {
+  deriveIslandTalkStatus,
+  isInteractiveOrTypingTarget,
+} from "../components/DynamicIslandWindow";
 import {
   canActivateAccount,
   formatSavedSecretBadge,
+  formatSecretStorageNotice,
 } from "../components/ProvidersPanel";
 import {
   LOCKED_SAFETY_CATEGORIES,
@@ -20,7 +25,7 @@ import {
   VOICE_TRIGGER_OPTIONS,
   resolveVoiceEngineOption,
 } from "../components/VoicePanel";
-import { BrokerClient } from "../lib/brokerClient";
+import { BrokerClient, parseSseBuffer } from "../lib/brokerClient";
 import { normalizeWaveform16 } from "../lib/useMicAnalyser";
 import type { DetectedProviderAccount } from "../types";
 
@@ -73,13 +78,25 @@ describe("ApprovalPopupWindow Security State Machine (350ms Dwell, Scroll, F8, E
       })
     ).toBe(false);
 
-    // Unlocked once armed, scrolled, and unexpired
+    // Blocked when TOCTOU is stale (screen changed)
+    expect(
+      canUnlockApproval({
+        isArmed: true,
+        requiresScroll: false,
+        scrolledToEnd: true,
+        expired: false,
+        toctouFresh: false,
+      })
+    ).toBe(false);
+
+    // Unlocked once armed, scrolled, TOCTOU-fresh, and unexpired
     expect(
       canUnlockApproval({
         isArmed: true,
         requiresScroll: true,
         scrolledToEnd: true,
         expired: false,
+        toctouFresh: true,
       })
     ).toBe(true);
   });
@@ -129,7 +146,19 @@ describe("ApprovalPopupWindow Security State Machine (350ms Dwell, Scroll, F8, E
       }).action
     ).toBe("blocked_scroll");
 
-    // F8 confirms once armed and scrolled
+    // F8 blocked when TOCTOU is stale
+    expect(
+      evaluateApprovalKeyDown({
+        key: "F8",
+        isArmed: true,
+        requiresScroll: false,
+        scrolledToEnd: true,
+        expired: false,
+        toctouFresh: false,
+      }).action
+    ).toBe("blocked_toctou");
+
+    // F8 confirms once armed, TOCTOU-fresh, and scrolled
     expect(
       evaluateApprovalKeyDown({
         key: "F8",
@@ -137,6 +166,7 @@ describe("ApprovalPopupWindow Security State Machine (350ms Dwell, Scroll, F8, E
         requiresScroll: true,
         scrolledToEnd: true,
         expired: false,
+        toctouFresh: true,
       })
     ).toEqual({ action: "approve_f8" });
   });
@@ -163,6 +193,20 @@ describe("ApprovalPopupWindow Security State Machine (350ms Dwell, Scroll, F8, E
     expect(approved.approved).toBe(true);
     expect(approved.via_f8).toBe(true);
     expect(approved.dwell_ms).toBe(410);
+    expect("signature_hex" in approved).toBe(false);
+
+    // Broker-backed challenges fail closed inside apps/desktop (never forged)
+    const brokerChallenge = await client.openApprovalPopup({
+      category: "PAY",
+      target_app: "Bank",
+      summary: "Wire $500",
+      broker_backed: true,
+      is_test: false,
+      require_f8_2fa: true,
+    });
+    await expect(
+      client.resolveApprovalPhysical(brokerChallenge.challenge_id, true, 500, true, true)
+    ).rejects.toThrow(/symbiosis-approval/i);
 
     // Deny succeeds immediately before 350ms
     const deleteChallenge = await client.triggerTestApproval("DELETE");
@@ -247,17 +291,22 @@ describe("ProvidersPanel Existing Accounts & Masked OS Keychain Secrets", () => 
     const claudeAccount = initial.accounts.find(
       (a) => a.id === "claude"
     ) as DetectedProviderAccount;
+    // Uninstalled accounts MUST remain disabled even if ToS is checked.
+    expect(claudeAccount.detected).toBe(false);
     expect(canActivateAccount(claudeAccount, false)).toBe(false);
-    expect(canActivateAccount(claudeAccount, true)).toBe(true);
+    expect(canActivateAccount(claudeAccount, true)).toBe(false);
+    expect(canActivateAccount({ ...claudeAccount, detected: true }, false)).toBe(false);
+    expect(canActivateAccount({ ...claudeAccount, detected: true }, true)).toBe(true);
 
-    await expect(client.selectProviderAccount("claude", false)).rejects.toThrow(
-      /ToS opt-in/i
-    );
-    const claudeActivated = await client.selectProviderAccount("claude", true);
-    expect(claudeActivated.active_account_id).toBe("claude");
+    // Uninstalled account rejected by BrokerClient too
+    await expect(client.selectProviderAccount("claude", true)).rejects.toThrow(/not installed/i);
+
+    // Local model routing updates active planner cleanly
+    const localRes = await client.selectLocalModel("ollama", "http://127.0.0.1:11434/v1", "qwen3:8b");
+    expect(localRes.providers.active_planner).toBe("ollama");
   });
 
-  it("saves BYOK API keys returning only a masked preview and never plaintext", async () => {
+  it("saves BYOK API keys returning masked preview and honest storage tier warnings", async () => {
     const client = new BrokerClient();
     const rawSecret = "AIzaSy-Example-VerySecretKey-9482";
     const saved = await client.saveProviderSecret("gemini", rawSecret);
@@ -266,7 +315,151 @@ describe("ProvidersPanel Existing Accounts & Masked OS Keychain Secrets", () => 
     expect(saved.provider).toBe("gemini");
     expect(saved.masked).toBe("••••9482");
     expect(saved.masked).not.toContain("VerySecretKey");
+    expect(saved.storage).toBe("preview_ephemeral_memory");
     expect(formatSavedSecretBadge(saved.masked)).toBe("Saved ••••9482");
+
+    expect(
+      formatSecretStorageNotice("Google Gemini", {
+        saved: true,
+        provider: "gemini",
+        masked: "••••9482",
+        storage: "os_keychain",
+      })
+    ).toEqual({
+      kind: "ok",
+      text: "Google Gemini: Saved ••••9482 in OS Keychain",
+    });
+
+    const ramWarning = formatSecretStorageNotice("Google Gemini", {
+      saved: true,
+      provider: "gemini",
+      masked: "••••9482",
+      storage: "session_memory_vault",
+    });
+    expect(ramWarning.kind).toBe("warn");
+    expect(ramWarning.text).toContain("session RAM only");
+    expect(ramWarning.text).not.toContain("in OS Keychain");
+  });
+});
+
+describe("SessionEvent inner.event Routing, SSE Frame Parsing & Island Spacebar Guard", () => {
+  it("routes SessionEvent by inner.event (not inner.type) and auto-opens approvals only from studio", () => {
+    expect(
+      routeBrokerSessionEvent(
+        {
+          event: "approval_requested",
+          session_id: "s1",
+          action_id: "act-9",
+          nonce: "nonce-9",
+          timestamp_ms: 1000,
+        },
+        "studio"
+      )
+    ).toEqual({
+      refreshApprovals: true,
+      autoOpenApproval: { actionId: "act-9", nonce: "nonce-9" },
+    });
+
+    expect(
+      routeBrokerSessionEvent(
+        {
+          event: "approval_requested",
+          session_id: "s1",
+          action_id: "act-9",
+          nonce: "nonce-9",
+          timestamp_ms: 1000,
+        },
+        "island"
+      )
+    ).toEqual({
+      refreshApprovals: true,
+      autoOpenApproval: undefined,
+    });
+
+    expect(
+      routeBrokerSessionEvent(
+        {
+          event: "action_executed",
+          session_id: "s1",
+          action_id: "act-9",
+          succeeded: true,
+          timestamp_ms: 1001,
+        },
+        "studio"
+      )
+    ).toEqual({ refreshReplay: true, refreshApprovals: true });
+
+    expect(
+      routeBrokerSessionEvent(
+        {
+          event: "preempted",
+          session_id: "s1",
+          reason: "Escx2",
+          latency_us: 320,
+          timestamp_ms: 1002,
+        },
+        "studio"
+      )
+    ).toEqual({ preempted: { reason: "Escx2" } });
+
+    expect(
+      routeBrokerSessionEvent(
+        {
+          event: "mode_changed",
+          session_id: "s1",
+          mode: "dry_run",
+          timestamp_ms: 1003,
+        },
+        "studio"
+      )
+    ).toEqual({ modeChanged: "observe" });
+  });
+
+  it("parses SSE frames across both CRLF and LF delimiters and concatenates multi-line data frames", () => {
+    const raw =
+      'data: {"stream_event":"transcript",\r\n' +
+      'data: "text":"open docs","is_final":true,"timestamp_ms":10}\r\n\r\n' +
+      'data: {"stream_event":"session","event":{"event":"preempted","session_id":"s1","reason":"mouse","latency_us":400,"timestamp_ms":20}}\n\n' +
+      'data: {"partial":true';
+
+    const parsed = parseSseBuffer(raw);
+    expect(parsed.events).toHaveLength(2);
+    expect(parsed.events[0]).toEqual({
+      stream_event: "transcript",
+      text: "open docs",
+      is_final: true,
+      timestamp_ms: 10,
+    });
+    expect(parsed.events[1]).toEqual({
+      stream_event: "session",
+      event: {
+        event: "preempted",
+        session_id: "s1",
+        reason: "mouse",
+        latency_us: 400,
+        timestamp_ms: 20,
+      },
+    });
+    expect(parsed.remainder).toBe('data: {"partial":true');
+  });
+
+  it("does not hijack Spacebar on focused buttons, selects, links, or ARIA button controls", () => {
+    expect(isInteractiveOrTypingTarget({ tagName: "BUTTON" } as unknown as EventTarget)).toBe(true);
+    expect(isInteractiveOrTypingTarget({ tagName: "SELECT" } as unknown as EventTarget)).toBe(true);
+    expect(isInteractiveOrTypingTarget({ tagName: "A" } as unknown as EventTarget)).toBe(true);
+    expect(
+      isInteractiveOrTypingTarget({
+        tagName: "DIV",
+        getAttribute: (name: string) => (name === "role" ? "button" : null),
+      } as unknown as EventTarget)
+    ).toBe(true);
+    expect(
+      isInteractiveOrTypingTarget({
+        tagName: "DIV",
+        getAttribute: () => null,
+        closest: () => null,
+      } as unknown as EventTarget)
+    ).toBe(false);
   });
 });
 

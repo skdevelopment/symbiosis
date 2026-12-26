@@ -1,9 +1,11 @@
-//! Cross-platform global hotkey registration with graceful fallback on Wayland.
+//! Cross-platform global hotkey registration with clean Wayland gating.
 //!
-//! - Default summon shortcut: `Alt+Space` (configurable via `SYMBIOSIS_SUMMON_HOTKEY`)
-//!   summons & focuses the Floating Dynamic Island and signals voice listening.
-//! - Default emergency stop shortcut: `Alt+Shift+Escape` (configurable via `SYMBIOSIS_STOP_HOTKEY`)
-//!   triggers `POST /v1/session/stop` on the live broker and emits `symbiosis:emergency-stop`.
+//! - On X11, macOS, and Windows, registers configured shortcuts via `tauri-plugin-global-shortcut`:
+//!   - Default summon shortcut: `Alt+Space` (`SYMBIOSIS_SUMMON_HOTKEY`)
+//!   - Default emergency stop shortcut: `Alt+Shift+Escape` (`SYMBIOSIS_STOP_HOTKEY`)
+//! - On Linux Wayland, skips the X11 `global-hotkey` backend completely (eliminating
+//!   `Couldn't get key from code: AudioVolumeMute` log spam and false `XWayland` registration)
+//!   and provides concrete compositor/Hyprland binding guidance in `fallback_notice`.
 
 use std::sync::Mutex;
 
@@ -77,18 +79,34 @@ impl Default for HotkeyRegistrationStatus {
 #[derive(Debug, Default)]
 pub struct HotkeyState(pub Mutex<HotkeyRegistrationStatus>);
 
+/// Returns `true` when running inside a Linux Wayland session.
 pub fn is_wayland_session() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var("XDG_SESSION_TYPE")
-                .map(|v| v.eq_ignore_ascii_case("wayland"))
-                .unwrap_or(false)
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
     }
     #[cfg(not(target_os = "linux"))]
     {
         false
     }
+}
+
+/// Returns `true` only when the X11/Win32/macOS `tauri-plugin-global-shortcut` backend
+/// should be loaded and invoked (explicitly disabled on Linux Wayland).
+pub const fn should_register_global_shortcut_plugin(wayland_session: bool) -> bool {
+    !wayland_session
+}
+
+/// Returns clear Wayland compositor binding instructions (Hyprland / portal fallback).
+pub fn wayland_fallback_notice(config: &HotkeyConfig) -> String {
+    format!(
+        "Wayland session detected — X11 global-shortcut grabber disabled to avoid XWayland keymap errors. \
+Bind compositor shortcuts (e.g. Hyprland: `bind = ALT, SPACE, exec, symbiosis status` / \
+`org.freedesktop.portal.GlobalShortcuts`) or use the system tray, Island mic, and Esc×2 stop \
+(configured chords: {}, {}).",
+        config.summon_shortcut, config.emergency_stop_shortcut
+    )
 }
 
 /// Summons and focuses the Floating Dynamic Island, snapping it to top-center and
@@ -110,14 +128,17 @@ pub fn summon_dynamic_island(app: &AppHandle) {
     );
 }
 
-/// Executes an instant emergency stop against the live loopback broker and notifies windows.
+/// Executes an instant emergency stop off the GUI thread and notifies all windows immediately.
 pub fn trigger_hotkey_emergency_stop(app: &AppHandle) {
     let _ = app.emit("symbiosis:emergency-stop", true);
-    let _ = broker_bridge::trigger_broker_emergency_stop();
+    tauri::async_runtime::spawn(async {
+        let _ = tauri::async_runtime::spawn_blocking(broker_bridge::trigger_broker_emergency_stop)
+            .await;
+    });
 }
 
-/// Registers configured global shortcuts via `tauri-plugin-global-shortcut` with graceful
-/// fallback when running under Wayland compositors that restrict global key grabs.
+/// Registers configured global shortcuts via `tauri-plugin-global-shortcut` on non-Wayland
+/// desktops; on Wayland, skips the X11 grabber cleanly and populates `fallback_notice`.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn register_global_hotkeys(app: &tauri::App) -> HotkeyRegistrationStatus {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -132,6 +153,16 @@ pub fn register_global_hotkeys(app: &tauri::App) -> HotkeyRegistrationStatus {
         emergency_stop_registered: false,
         fallback_notice: None,
     };
+
+    if !should_register_global_shortcut_plugin(wayland) {
+        status.fallback_notice = Some(wayland_fallback_notice(&config));
+        if let Some(state) = app.try_state::<HotkeyState>()
+            && let Ok(mut guard) = state.0.lock()
+        {
+            *guard = status.clone();
+        }
+        return status;
+    }
 
     let mut errors: Vec<String> = Vec::new();
     let global_shortcut = app.global_shortcut();
@@ -164,12 +195,10 @@ pub fn register_global_hotkeys(app: &tauri::App) -> HotkeyRegistrationStatus {
     }
 
     if !errors.is_empty() {
-        let prefix = if wayland {
-            "Wayland compositor restricted global shortcut grab; bind compositor shortcut or use tray / Esc×2 fallback: "
-        } else {
-            "Global shortcut fallback active: "
-        };
-        status.fallback_notice = Some(format!("{prefix}{}", errors.join("; ")));
+        status.fallback_notice = Some(format!(
+            "Global shortcut fallback active: {}",
+            errors.join("; ")
+        ));
     }
 
     if let Some(state) = app.try_state::<HotkeyState>()
@@ -208,5 +237,16 @@ mod tests {
         let json = serde_json::to_value(&status).expect("serialize hotkey status");
         assert_eq!(json["summon_shortcut"], "Alt+Space");
         assert_eq!(json["emergency_stop_shortcut"], "Alt+Shift+Escape");
+    }
+
+    #[test]
+    fn wayland_gates_x11_global_shortcut_plugin_and_includes_hyprland_guidance() {
+        assert!(!should_register_global_shortcut_plugin(true));
+        assert!(should_register_global_shortcut_plugin(false));
+
+        let notice = wayland_fallback_notice(&HotkeyConfig::default());
+        assert!(notice.contains("Wayland"));
+        assert!(notice.contains("Hyprland"));
+        assert!(notice.contains("Alt+Space"));
     }
 }

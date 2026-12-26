@@ -1,8 +1,10 @@
 //! Tauri v2 Studio and Floating Dynamic Island shell for Symbiosis.
 //!
-//! Security boundary: this UI process communicates with `symbiosis-broker` exclusively
-//! over the authenticated `127.0.0.1` loopback API discovered via the local `0600`
-//! `bridge.json` file, and cannot mint `ReviewApproval` tokens or invoke raw OS input drivers.
+//! Security boundary: this low-trust UI process communicates with `symbiosis-broker`
+//! exclusively over the authenticated `127.0.0.1` loopback API discovered via the local
+//! `0600` `bridge.json` file. It NEVER reads `approval_key_hex`, NEVER forges broker
+//! `ReviewApproval` tokens, NEVER fabricates client-side `ToctouSnapshot`s, and NEVER
+//! invokes raw OS input drivers.
 
 pub mod approval_window;
 pub mod broker_bridge;
@@ -21,8 +23,18 @@ use crate::broker_bridge::{
     ProviderAccountsReport, SafetySettings, SafetySettingsPatch, SaveSecretResponse,
     VoiceBridgeState,
 };
-use crate::hotkeys::{HotkeyRegistrationStatus, HotkeyState};
+use crate::hotkeys::HotkeyState;
 use crate::tray::AppLifecycleState;
+
+async fn run_blocking<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|err| format!("background task failed: {err}"))
+}
 
 #[tauri::command]
 fn studio_metadata() -> serde_json::Value {
@@ -36,26 +48,50 @@ fn studio_metadata() -> serde_json::Value {
 }
 
 /// Discovers a running local `symbiosis-broker` instance from its `0600` `bridge.json`.
-/// Only accepts strict loopback `127.0.0.1` / `localhost` addresses.
+/// Only accepts strict loopback `127.0.0.1` / `localhost` (normalized to `127.0.0.1`).
 #[tauri::command]
-fn discover_broker() -> Option<BrokerConnectionInfo> {
-    broker_bridge::discover_broker_info()
+async fn discover_broker() -> Option<BrokerConnectionInfo> {
+    run_blocking(broker_bridge::discover_broker_info)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Polls liveness and status from the local loopback `symbiosis-broker` (`GET /v1/status`).
 #[tauri::command]
-fn get_bridge_status() -> BridgeStatusReport {
-    broker_bridge::poll_bridge_status()
+#[allow(clippy::needless_pass_by_value)]
+async fn get_bridge_status(app: tauri::AppHandle) -> BridgeStatusReport {
+    let report = run_blocking(broker_bridge::poll_bridge_status)
+        .await
+        .unwrap_or_else(|err| BridgeStatusReport {
+            connected: false,
+            alive: false,
+            mode: "broker_unreachable".to_owned(),
+            port: None,
+            pid: None,
+            bridge_path: None,
+            status: None,
+            error: Some(err),
+        });
+    if report.connected
+        && let Some(state) = app.try_state::<AppLifecycleState>()
+        && let Ok(mut guard) = state.active_mode.lock()
+    {
+        (*guard).clone_from(&report.mode);
+    }
+    report
 }
 
 /// Backwards-compatible alias for [`get_bridge_status`].
 #[tauri::command]
-fn broker_status() -> BridgeStatusReport {
-    broker_bridge::poll_bridge_status()
+#[allow(clippy::needless_pass_by_value)]
+async fn broker_status(app: tauri::AppHandle) -> BridgeStatusReport {
+    get_bridge_status(app).await
 }
 
 /// Shows, hides, or toggles the frameless transparent always-on-top Dynamic Island window.
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 fn toggle_island(app: tauri::AppHandle, visible: Option<bool>) -> Result<bool, String> {
     tray::toggle_island_window(&app, visible)
 }
@@ -78,8 +114,9 @@ pub fn position_island_window_top_center(
     let monitor_size = monitor.size().to_logical::<f64>(scale);
     let window_size = window
         .outer_size()
-        .map(|s| s.to_logical::<f64>(scale))
-        .unwrap_or(tauri::LogicalSize::new(620.0, 152.0));
+        .map_or(tauri::LogicalSize::new(620.0, 152.0), |s| {
+            s.to_logical::<f64>(scale)
+        });
 
     let x = monitor_pos.x + ((monitor_size.width - window_size.width) * 0.5).max(0.0);
     let y = monitor_pos.y + 18.0;
@@ -99,12 +136,14 @@ pub fn position_island_window_top_center(
 
 /// Positions the Floating Dynamic Island window at the top-center of the active display.
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 fn position_island_top_center(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     position_island_window_top_center(&app)
 }
 
 /// Toggles pointer click-through (`set_ignore_cursor_events`) on the Dynamic Island window.
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 fn set_island_click_through(app: tauri::AppHandle, ignore: bool) -> Result<bool, String> {
     let window = app
         .get_webview_window("island")
@@ -117,76 +156,111 @@ fn set_island_click_through(app: tauri::AppHandle, ignore: bool) -> Result<bool,
 }
 
 /// Synchronizes the active Liquid Glass `ThemeSpec` across both Studio and Island windows
-/// and persists it to the local loopback broker (`PUT /v1/theme`) when connected.
+/// and persists it to the local loopback broker (`PUT /v1/theme`) off the GUI thread.
 #[tauri::command]
-fn sync_theme(
+#[allow(clippy::needless_pass_by_value)]
+async fn sync_theme(
     app: tauri::AppHandle,
     theme: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let _ = app.emit("symbiosis:theme-updated", &theme);
-    broker_bridge::put_broker_theme(&theme)
+    run_blocking(move || broker_bridge::put_broker_theme(&theme)).await?
 }
 
 /// Submits a typed or voice command through `POST /v1/session/command` on the loopback broker.
 #[tauri::command]
-fn submit_command(
+async fn submit_command(
     text: String,
     target_app: Option<String>,
     surface: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    broker_bridge::submit_broker_command(&text, target_app, surface)
+    run_blocking(move || {
+        broker_bridge::submit_broker_command(&text, target_app.as_deref(), surface.as_deref())
+    })
+    .await?
 }
 
 /// Triggers an immediate emergency stop across both Studio/Island windows and `POST /v1/session/stop`.
 #[tauri::command]
-fn emergency_stop(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+#[allow(clippy::needless_pass_by_value)]
+async fn emergency_stop(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let _ = app.emit("symbiosis:emergency-stop", true);
-    Ok(broker_bridge::trigger_broker_emergency_stop())
+    run_blocking(broker_bridge::trigger_broker_emergency_stop).await
 }
 
 /// Lists detected provider accounts (`GET /v1/accounts` with direct host binary fallback).
 #[tauri::command]
-fn list_provider_accounts(fallback: State<'_, LocalBridgeFallbackState>) -> ProviderAccountsReport {
-    broker_bridge::list_provider_accounts(&fallback)
+async fn list_provider_accounts(
+    fallback: State<'_, LocalBridgeFallbackState>,
+) -> Result<ProviderAccountsReport, String> {
+    let state = fallback.inner().clone();
+    run_blocking(move || broker_bridge::list_provider_accounts(&state)).await
 }
 
-/// Activates an existing provider account (`PUT /v1/accounts/select`).
+/// Activates an existing provider account or local model (`PUT /v1/accounts/select`).
 #[tauri::command]
-fn select_provider_account(
+#[allow(clippy::needless_pass_by_value)]
+async fn select_provider_account(
     app: tauri::AppHandle,
     fallback: State<'_, LocalBridgeFallbackState>,
     account_id: String,
     tos_opt_in: Option<bool>,
+    model: Option<String>,
+    base_url: Option<String>,
 ) -> Result<ProviderAccountsReport, String> {
-    let report = broker_bridge::select_provider_account(&fallback, &account_id, tos_opt_in)?;
+    let state = fallback.inner().clone();
+    let report = run_blocking(move || {
+        broker_bridge::select_provider_account(&state, &account_id, tos_opt_in, model, base_url)
+    })
+    .await??;
     let _ = app.emit("symbiosis:account-changed", &report);
     Ok(report)
 }
 
-/// Saves a write-only provider API key to the OS Keychain (`POST /v1/secrets`).
+/// Saves a write-only provider API key (`POST /v1/secrets`) and reports real storage tier.
 #[tauri::command]
-fn save_provider_secret(
+async fn save_provider_secret(
     fallback: State<'_, LocalBridgeFallbackState>,
     provider: String,
     secret: String,
 ) -> Result<SaveSecretResponse, String> {
-    broker_bridge::save_provider_secret(&fallback, &provider, &secret)
+    let state = fallback.inner().clone();
+    run_blocking(move || broker_bridge::save_provider_secret(&state, &provider, &secret)).await?
 }
 
 /// Returns current safety & approval settings (`GET /v1/safety`).
 #[tauri::command]
-fn get_safety_settings(fallback: State<'_, LocalBridgeFallbackState>) -> SafetySettings {
-    broker_bridge::get_safety_settings(&fallback)
+#[allow(clippy::needless_pass_by_value)]
+async fn get_safety_settings(
+    app: tauri::AppHandle,
+    fallback: State<'_, LocalBridgeFallbackState>,
+) -> Result<SafetySettings, String> {
+    let state = fallback.inner().clone();
+    let safety = run_blocking(move || broker_bridge::get_safety_settings(&state)).await?;
+    if let Some(lifecycle) = app.try_state::<AppLifecycleState>()
+        && let Ok(mut guard) = lifecycle.active_mode.lock()
+    {
+        (*guard).clone_from(&safety.mode);
+    }
+    Ok(safety)
 }
 
 /// Updates editable safety settings (`PUT /v1/safety`) while locking Delete/Pay/Shell/Credentials.
 #[tauri::command]
-fn update_safety_settings(
+#[allow(clippy::needless_pass_by_value)]
+async fn update_safety_settings(
     app: tauri::AppHandle,
     fallback: State<'_, LocalBridgeFallbackState>,
     patch: SafetySettingsPatch,
 ) -> Result<SafetySettings, String> {
-    let updated = broker_bridge::update_safety_settings(&fallback, patch)?;
+    let state = fallback.inner().clone();
+    let updated =
+        run_blocking(move || broker_bridge::update_safety_settings(&state, patch)).await??;
+    if let Some(lifecycle) = app.try_state::<AppLifecycleState>()
+        && let Ok(mut guard) = lifecycle.active_mode.lock()
+    {
+        (*guard).clone_from(&updated.mode);
+    }
     let _ = app.emit("symbiosis:safety-updated", &updated);
     let _ = app.emit("symbiosis:mode-changed", &updated.mode);
     Ok(updated)
@@ -194,57 +268,75 @@ fn update_safety_settings(
 
 /// Returns live voice & microphone readiness (`GET /v1/voice/status`).
 #[tauri::command]
-fn get_voice_status(fallback: State<'_, LocalBridgeFallbackState>) -> VoiceBridgeState {
-    broker_bridge::get_voice_status(&fallback)
+async fn get_voice_status(
+    fallback: State<'_, LocalBridgeFallbackState>,
+) -> Result<VoiceBridgeState, String> {
+    let state = fallback.inner().clone();
+    run_blocking(move || broker_bridge::get_voice_status(&state)).await
 }
 
 /// Starts voice capture (`POST /v1/voice/start`).
 #[tauri::command]
-fn voice_start(
+#[allow(clippy::needless_pass_by_value)]
+async fn voice_start(
     app: tauri::AppHandle,
     fallback: State<'_, LocalBridgeFallbackState>,
     voice_mode: Option<String>,
     trigger_mode: Option<String>,
 ) -> Result<VoiceBridgeState, String> {
-    let state = broker_bridge::voice_start(&fallback, voice_mode, trigger_mode)?;
-    let _ = app.emit("symbiosis:voice-updated", &state);
-    Ok(state)
+    let state = fallback.inner().clone();
+    let voice = run_blocking(move || broker_bridge::voice_start(&state, voice_mode, trigger_mode))
+        .await??;
+    let _ = app.emit("symbiosis:voice-updated", &voice);
+    Ok(voice)
 }
 
 /// Stops voice capture (`POST /v1/voice/stop`).
 #[tauri::command]
-fn voice_stop(
+#[allow(clippy::needless_pass_by_value)]
+async fn voice_stop(
     app: tauri::AppHandle,
     fallback: State<'_, LocalBridgeFallbackState>,
 ) -> Result<VoiceBridgeState, String> {
-    let state = broker_bridge::voice_stop(&fallback)?;
-    let _ = app.emit("symbiosis:voice-updated", &state);
-    Ok(state)
+    let state = fallback.inner().clone();
+    let voice = run_blocking(move || broker_bridge::voice_stop(&state)).await??;
+    let _ = app.emit("symbiosis:voice-updated", &voice);
+    Ok(voice)
 }
 
 /// Updates the active voice engine (`local_whisper` | `gemini_live` | `openai_realtime`)
 /// and listening trigger mode (`push_to_talk` | `hands_free_vad`).
 #[tauri::command]
-fn set_voice_mode(
+#[allow(clippy::needless_pass_by_value)]
+async fn set_voice_mode(
     app: tauri::AppHandle,
     fallback: State<'_, LocalBridgeFallbackState>,
     voice_mode: String,
     trigger_mode: Option<String>,
 ) -> Result<VoiceBridgeState, String> {
-    let state = broker_bridge::set_voice_mode(&fallback, &voice_mode, trigger_mode)?;
-    let _ = app.emit("symbiosis:voice-updated", &state);
-    Ok(state)
+    let state = fallback.inner().clone();
+    let voice =
+        run_blocking(move || broker_bridge::set_voice_mode(&state, &voice_mode, trigger_mode))
+            .await??;
+    let _ = app.emit("symbiosis:voice-updated", &voice);
+    Ok(voice)
 }
 
 /// Submits a spoken voice transcript (`POST /v1/voice/transcript`).
 #[tauri::command]
-fn submit_voice_transcript(
+#[allow(clippy::needless_pass_by_value)]
+async fn submit_voice_transcript(
     app: tauri::AppHandle,
     fallback: State<'_, LocalBridgeFallbackState>,
     transcript: String,
     target_app: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let resp = broker_bridge::submit_voice_transcript(&fallback, &transcript, target_app)?;
+    let state = fallback.inner().clone();
+    let transcript_copy = transcript.clone();
+    let resp = run_blocking(move || {
+        broker_bridge::submit_voice_transcript(&state, &transcript_copy, target_app.as_deref())
+    })
+    .await??;
     let _ = app.emit(
         "symbiosis:voice-transcript",
         serde_json::json!({ "transcript": transcript, "result": resp }),
@@ -253,13 +345,20 @@ fn submit_voice_transcript(
 }
 
 /// Returns the active challenge currently armed in the `#approval` popup window, if any.
+/// Strictly restricted to the `"approval"` window.
 #[tauri::command]
-fn get_active_approval(state: State<'_, ApprovalWindowState>) -> Option<ActiveApprovalPayload> {
-    state.active_payload()
+#[allow(clippy::needless_pass_by_value)]
+fn get_active_approval(
+    window: tauri::WebviewWindow,
+    state: State<'_, ApprovalWindowState>,
+) -> Result<Option<ActiveApprovalPayload>, String> {
+    approval_window::verify_approval_window_label(window.label())?;
+    Ok(state.active_payload())
 }
 
-/// Opens the dedicated capture-excluded `#approval` window for a pending action challenge.
+/// Opens the dedicated `#approval` window for a pending action preview or local simulation.
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 fn open_approval_popup(
     app: tauri::AppHandle,
     state: State<'_, ApprovalWindowState>,
@@ -268,22 +367,24 @@ fn open_approval_popup(
     approval_window::open_approval_popup_window(&app, &state, payload)
 }
 
-/// Opens a realistic Approval Popup (backed by live `POST /v1/approvals/test` when connected)
-/// so the user can live-test the 350 ms dwell, HMAC signing, & F8 flow end-to-end.
+/// Opens a realistic local simulation Approval Popup so the user can test the 350 ms dwell,
+/// scroll-to-bottom lock, Enter/Space blocking, and F8 UX safely without touching the live broker.
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 fn trigger_test_approval(
     app: tauri::AppHandle,
     state: State<'_, ApprovalWindowState>,
     category: Option<String>,
 ) -> Result<ActiveApprovalPayload, String> {
-    let req = approval_window::build_live_or_fallback_test_approval_request(category);
+    let req = approval_window::build_test_approval_request(category.as_deref());
     approval_window::open_approval_popup_window(&app, &state, req)
 }
 
-/// Resolves the active approval challenge through `symbiosis-approval`'s `ApprovalPillMachine`,
-/// signs the `ApprovalAttestation`, forwards to `/v1/approvals/attest`, and closes the popup.
+/// Resolves the active approval challenge strictly from the `"approval"` window.
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn resolve_approval_physical(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, ApprovalWindowState>,
     challenge_id: String,
@@ -293,6 +394,7 @@ fn resolve_approval_physical(
     scrolled_to_end: Option<bool>,
 ) -> Result<ResolveApprovalResult, String> {
     approval_window::resolve_physical_approval(
+        window.label(),
         &app,
         &state,
         challenge_id,
@@ -303,18 +405,19 @@ fn resolve_approval_physical(
     )
 }
 
-/// Collects live host diagnostics (OS/display/capture/A11y/SecretStore/Audio, hotkeys, tray, broker).
+/// Collects live host diagnostics off the GUI thread (OS/display/capture/A11y/SecretStore/Audio,
+/// hotkeys, tray, broker, and optional `symbiosis-approval --check-self`).
 #[tauri::command]
-fn get_doctor_diagnostics(app: tauri::AppHandle) -> DoctorDiagnostics {
+#[allow(clippy::needless_pass_by_value)]
+async fn get_doctor_diagnostics(app: tauri::AppHandle) -> Result<DoctorDiagnostics, String> {
     let hotkeys = app
         .try_state::<HotkeyState>()
         .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
-        .unwrap_or_else(HotkeyRegistrationStatus::default);
+        .unwrap_or_default();
     let tray_ready = app
         .try_state::<AppLifecycleState>()
-        .map(|s| s.tray_ready.load(Ordering::SeqCst))
-        .unwrap_or(false);
-    broker_bridge::collect_doctor_diagnostics(hotkeys, tray_ready)
+        .is_some_and(|s| s.tray_ready.load(Ordering::SeqCst));
+    run_blocking(move || broker_bridge::collect_doctor_diagnostics(hotkeys, tray_ready)).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -326,7 +429,12 @@ pub fn run() {
         .manage(LocalBridgeFallbackState::default());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    let builder = if hotkeys::should_register_global_shortcut_plugin(hotkeys::is_wayland_session())
+    {
+        builder.plugin(tauri_plugin_global_shortcut::Builder::new().build())
+    } else {
+        builder
+    };
 
     builder
         .setup(|app| {

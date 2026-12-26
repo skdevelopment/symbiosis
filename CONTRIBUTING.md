@@ -18,8 +18,8 @@ Thank you for contributing to Symbiosis! Contributions are dual-licensed under *
 | `crates/symbiosis-approval` | Isolated confirmation pill binary & tamper-proof approval state machine. |
 | `crates/symbiosis-supervisor` | Crash watchdog binary with atomic `InputLedger` held-input journal. |
 | `crates/symbiosis-broker` | Core broker daemon wiring policy, decider, providers, OS drivers, loopback API, and IPC. |
-| `crates/symbiosis-cli` | `symbiosis` CLI (`doctor`, `status`, `mcp`, `serve`, `version`, `--json`). |
-| `apps/desktop` | Tauri v2 + React + TypeScript + Tailwind Studio console & Floating Island preview. |
+| `crates/symbiosis-cli` | `symbiosis` CLI (`up`, `run`, `accounts`, `config`, `connect`, `doctor`, `status`, `mcp`, `serve`, `version`, `--json`). |
+| `apps/desktop` | Tauri v2 + React + TypeScript + Tailwind Studio console, Floating Dynamic Island, and per-window capability-locked shell. |
 
 ## Cross-OS Development Setup
 
@@ -51,12 +51,17 @@ cargo test --workspace
 cargo test --doc
 ```
 
-And for the desktop app:
+And for the desktop app (both frontend and Tauri Rust shell):
 
 ```bash
 cd apps/desktop
+npm ci
 npm run typecheck
+npm run test
 npm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
 ## Licensing of Contributions

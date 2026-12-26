@@ -23,6 +23,7 @@ import type {
   PendingApprovalsResponse,
   ProviderAccountKind,
   ProviderAccountsReport,
+  ProviderKind,
   ProvidersResponse,
   ReplayResponse,
   ResolveApprovalResult,
@@ -70,6 +71,7 @@ interface StudioConsoleProps {
   accounts: ProviderAccountsReport;
   savedSecrets: Record<string, string>;
   onSelectAccount: (accountId: ProviderAccountKind, tosOptIn?: boolean) => Promise<void>;
+  onSelectLocalModel: (backend: ProviderKind, baseUrl: string, model: string) => Promise<void>;
   onRefreshAccounts: () => Promise<void>;
   onSaveSecret: (provider: string, secret: string) => Promise<SaveSecretResponse>;
   safetySettings: SafetySettings;
@@ -125,6 +127,7 @@ export function StudioConsole({
   accounts,
   savedSecrets,
   onSelectAccount,
+  onSelectLocalModel,
   onRefreshAccounts,
   onSaveSecret,
   safetySettings,
@@ -225,13 +228,14 @@ export function StudioConsole({
             <button
               key={id}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => onSelectTab(id)}
               className="flex items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-sm font-medium transition whitespace-nowrap"
               style={
                 active
                   ? {
                       backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-                      color: "var(--lg-accent)",
+                      color: "var(--lg-accent-ink)",
                     }
                   : undefined
               }
@@ -239,12 +243,18 @@ export function StudioConsole({
               <span className="flex items-center gap-2.5">
                 <Icon
                   className="h-4 w-4 shrink-0"
-                  style={{ color: active ? "var(--lg-accent)" : undefined }}
+                  style={{ color: active ? "var(--lg-accent-ink)" : undefined }}
                 />
                 <span>{label}</span>
               </span>
               {id === "safety" && approvals.pending.length > 0 && (
-                <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400">
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                    isLight
+                      ? "bg-amber-500/20 text-amber-800"
+                      : "bg-amber-500/20 text-amber-300"
+                  }`}
+                >
                   {approvals.pending.length}
                 </span>
               )}
@@ -258,7 +268,7 @@ export function StudioConsole({
           onClick={onOpenOnboarding}
           className="flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium opacity-80 transition hover:opacity-100 whitespace-nowrap"
         >
-          <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent)" }} />
+          <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent-ink)" }} />
           <span>Setup Wizard</span>
         </button>
       </nav>
@@ -293,7 +303,7 @@ export function StudioConsole({
                       surface === "foreground_primary"
                         ? {
                             backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                            color: "var(--lg-accent)",
+                            color: "var(--lg-accent-ink)",
                           }
                         : undefined
                     }
@@ -308,7 +318,7 @@ export function StudioConsole({
                       surface === "background_best_effort"
                         ? {
                             backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                            color: "var(--lg-accent)",
+                            color: "var(--lg-accent-ink)",
                           }
                         : undefined
                     }
@@ -351,10 +361,7 @@ export function StudioConsole({
 
             <LiveCommandPanel
               mode={mode}
-              onModeChange={(nextMode) => {
-                onModeChange(nextMode);
-                void onUpdateSafetySettings({ mode: nextMode });
-              }}
+              onModeChange={onModeChange}
               voiceListening={voiceListening}
               onToggleVoice={onToggleVoice}
               voiceMode={voiceState.voice_mode}
@@ -477,6 +484,7 @@ export function StudioConsole({
             accounts={accounts}
             savedSecrets={savedSecrets}
             onSelectAccount={onSelectAccount}
+            onSelectLocalModel={onSelectLocalModel}
             onRefreshAccounts={onRefreshAccounts}
             onSaveSecret={onSaveSecret}
             onSaveProviders={onSaveProviders}
@@ -488,6 +496,7 @@ export function StudioConsole({
           <VoicePanel
             voiceState={voiceState}
             waveformBars={waveformBars}
+            liveBroker={themeSyncedLive}
             onSetVoiceMode={onSetVoiceMode}
             onToggleListening={async () => onToggleVoice()}
             onSubmitTranscript={onSubmitVoiceTranscript}

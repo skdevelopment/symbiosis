@@ -1,5 +1,7 @@
 # Maintainer: Symbiosis Contributors <https://github.com/skdevelopment/symbiosis>
-# Arch Linux / Omarchy PKGBUILD template for Symbiosis
+# Arch Linux / Omarchy PKGBUILD template for Symbiosis.
+# TEMPLATE NOTICE: Replace `sha256sums` with the exact SHA-256 of the tagged release
+# tarball from `SHA256SUMS.txt` (auto-updated on release) before publishing to AUR.
 pkgname=symbiosis
 pkgver=0.1.0
 pkgrel=1
@@ -8,26 +10,28 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/skdevelopment/symbiosis"
 license=('MIT' 'Apache-2.0')
 depends=('gcc-libs' 'dbus')
-makedepends=('cargo' 'rust>=1.85')
+makedepends=('rust>=1.85')
 optdepends=(
   'xdg-desktop-portal: Wayland ScreenCast and RemoteDesktop support'
   'at-spi2-core: Linux accessibility tree grounding'
+  'pipewire: Low-latency Linux microphone capture'
+  'alsa-utils: ALSA audio utilities and fallback diagnostics'
+  'whisper.cpp: $0 offline local CPU speech-to-text (whisper-server / whisper-cli)'
   'ollama: 100% local offline LLM planning and System-1 logprobs'
 )
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/skdevelopment/symbiosis/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP') # Replace with exact SHA-256 from release tarball before publishing to AUR
+# TEMPLATE PLACEHOLDER — auto-updated from release SHA256SUMS.txt before AUR publish:
+sha256sums=('SKIP')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"
-  export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --target "$(rustc -vV | sed -n 's/host: //p')"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "${srcdir}/${pkgname}-${pkgver}"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --release --offline \
+  cargo build --release --frozen \
     -p symbiosis-cli \
     -p symbiosis-broker \
     -p symbiosis-approval \
@@ -36,9 +40,8 @@ build() {
 
 check() {
   cd "${srcdir}/${pkgname}-${pkgver}"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo test --offline -p symbiosis-policy
+  cargo test --frozen -p symbiosis-policy
 }
 
 package() {

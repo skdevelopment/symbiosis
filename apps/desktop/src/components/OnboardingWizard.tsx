@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -10,7 +10,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { LIQUID_GLASS_PRESETS, presetById } from "../theme";
+import { LIQUID_GLASS_PRESETS } from "../theme";
 import type {
   OnboardingState,
   OperatingMode,
@@ -31,7 +31,7 @@ export const DEFAULT_ONBOARDING_STATE: OnboardingState = {
   deciderTier: "gemini_decision2",
   cliBridgeOptIn: false,
   voicePipeline: "hybrid_local",
-  operatingMode: "confirm_risky",
+  operatingMode: "hands_free_auto",
   themePreset: "obsidian_glass",
   customAccentHex: "#34D399",
 };
@@ -176,6 +176,42 @@ export function OnboardingWizard({
     currentStep: initialState.completed ? 0 : initialState.currentStep,
   }));
   const [previewTheme, setPreviewTheme] = useState<ThemeSpec>(currentTheme);
+  const preOpenThemeRef = useRef<ThemeSpec>(currentTheme);
+  const wasOpenRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  // Reset step to 0, sync previewTheme, and snapshot pre-open theme whenever modal opens.
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      preOpenThemeRef.current = currentTheme;
+      setPreviewTheme(currentTheme);
+      setState({
+        ...initialState,
+        currentStep: 0,
+      });
+      dialogRef.current?.focus();
+    }
+    wasOpenRef.current = open;
+  }, [open, currentTheme, initialState]);
+
+  const handleDismissAndRestore = () => {
+    onPreviewTheme(preOpenThemeRef.current);
+    onDismiss();
+  };
+
+  // Support Escape key dismissal while modal is open.
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onPreviewTheme(preOpenThemeRef.current);
+        onDismiss();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onPreviewTheme, onDismiss]);
 
   if (!open) return null;
 
@@ -224,11 +260,18 @@ export function OnboardingWizard({
       aria-modal="true"
       aria-label="Symbiosis First-Run Setup Wizard"
     >
-      <div className="lg-glass w-full max-w-2xl rounded-3xl p-6 sm:p-7 space-y-6 max-h-[92vh] overflow-y-auto">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="lg-glass w-full max-w-2xl rounded-3xl p-6 sm:p-7 space-y-6 max-h-[92vh] overflow-y-auto outline-none"
+      >
         {/* Header + Step Pills */}
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest" style={{ color: "var(--lg-accent)" }}>
+            <div
+              className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest"
+              style={{ color: "var(--lg-accent-ink)" }}
+            >
               <Sparkles className="h-3.5 w-3.5" />
               Symbiosis Quick Setup ({state.currentStep + 1} / {STEPS.length})
             </div>
@@ -238,7 +281,7 @@ export function OnboardingWizard({
           </div>
           <button
             type="button"
-            onClick={onDismiss}
+            onClick={handleDismissAndRestore}
             aria-label="Close setup wizard"
             className="rounded-full p-1.5 opacity-70 hover:opacity-100 transition"
           >
@@ -262,7 +305,7 @@ export function OnboardingWizard({
                   active
                     ? {
                         borderColor: "var(--lg-accent)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.12)",
                       }
                     : done
@@ -282,8 +325,8 @@ export function OnboardingWizard({
           <div className="space-y-4">
             <p className={`text-sm leading-relaxed ${muted}`}>
               Symbiosis gives you hands-free voice and screen control with deterministic local safety
-              boundaries. Every privileged action stays behind a physical confirmation pill that
-              cannot be clicked by agents or captured in screenshots.
+              boundaries. Privileged actions stay behind the broker-isolated{" "}
+              <code>symbiosis-approval</code> process with live server-side TOCTOU checks.
             </p>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <FeatureTile
@@ -293,8 +336,8 @@ export function OnboardingWizard({
                 muted={muted}
               />
               <FeatureTile
-                title="Confirm-Risky Default"
-                detail="Standard navigation runs smoothly; consequential sends, payments, and deletes require 350ms physical confirmation."
+                title="Hands-Free Auto Default"
+                detail="Standard navigation runs smoothly; Delete, Pay, Shell, and Credentials always require physical confirmation."
                 cardBg={cardBg}
                 muted={muted}
               />
@@ -337,8 +380,8 @@ export function OnboardingWizard({
                   },
                   {
                     id: "cli_bridge" as ProviderKind,
-                    label: "Sandboxed CLI Bridge",
-                    detail: "Opt-in Codex/Claude CLI with built-in tools & MCP disabled.",
+                    label: "Signed-In CLI Bridge",
+                    detail: "Use agy / codex / acp (or opt-in claude) with built-in tools & MCP disabled.",
                     cliOptIn: true,
                   },
                 ].map((opt) => {
@@ -368,24 +411,24 @@ export function OnboardingWizard({
 
             <div className="space-y-2.5">
               <div className="text-xs font-semibold uppercase tracking-wider opacity-75">
-                System-1 Fast Decider (Zero-Token Routing)
+                System-1 Fast Decider (1-Token Logprobs)
               </div>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 {[
                   {
-                    id: "jev" as System1DeciderTier,
-                    label: "Free A11y + OCR",
-                    detail: "Zero-cost deterministic local accessibility & OCR scoring.",
-                  },
-                  {
                     id: "gemini_decision2" as System1DeciderTier,
-                    label: "Cloud Decision API",
-                    detail: "Sub-250ms bias-cancelled choice verification with logprobs.",
+                    label: "Gemini 2.5 Flash-Lite (Default)",
+                    detail: "Default cloud System-1 logprobs classifier with bias cancellation.",
                   },
                   {
                     id: "ollama_logprobs" as System1DeciderTier,
                     label: "Local Ollama Logprobs",
-                    detail: "Private local single-token logit ranking on your own GPU.",
+                    detail: "Private local single-token logit ranking fallback on your own GPU.",
+                  },
+                  {
+                    id: "jev" as System1DeciderTier,
+                    label: "Custom Decision URL (Opt-In)",
+                    detail: "Specialized decision endpoints when explicitly configured.",
                   },
                 ].map((opt) => {
                   const selected = state.deciderTier === opt.id;
@@ -425,15 +468,15 @@ export function OnboardingWizard({
                 {[
                   {
                     id: "hybrid_local" as VoicePipelineChoice,
-                    label: "Hybrid Local STT + AEC3 (Recommended)",
+                    label: "Local CPU Whisper + PBFDAF AEC (Default)",
                     detail:
-                      "cpal + WebRTC AEC3 + Silero VAD + idle-reclaimable sherpa-onnx. Private, low-latency, works offline.",
+                      "PipeWire / cpal + pure-Rust PBFDAF AEC + SpeechBandVAD + whisper.cpp. Private, $0 offline.",
                   },
                   {
                     id: "cloud_live_ws" as VoicePipelineChoice,
-                    label: "Cloud Live WebSocket",
+                    label: "Cloud Live WebSocket (Gemini Live)",
                     detail:
-                      "Gemini Live / OpenAI Realtime / Qwen Omni bidirectional streaming with VoiceGuard completion gating.",
+                      "Gemini Live / OpenAI Realtime bidirectional streaming with VoiceGuard completion gating.",
                   },
                 ].map((opt) => {
                   const selected = state.voicePipeline === opt.id;
@@ -464,12 +507,19 @@ export function OnboardingWizard({
               <div className="text-xs font-semibold uppercase tracking-wider opacity-75">
                 Default Autonomy &amp; Safety Mode
               </div>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {[
+                  {
+                    id: "hands_free_auto" as OperatingMode,
+                    label: "Hands-Free Auto (Recommended)",
+                    detail:
+                      "Runs normal clicks/typing/scrolling automatically; pops approval only for Delete, Pay, Shell, Credentials.",
+                  },
                   {
                     id: "confirm_risky" as OperatingMode,
                     label: "Confirm Risky",
-                    detail: "Auto-runs reversible steps; holds consequential actions for 350ms approval pill.",
+                    detail:
+                      "Auto-runs reversible steps; also confirms outbound messages/sends and system settings.",
                   },
                   {
                     id: "assist" as OperatingMode,
@@ -572,8 +622,9 @@ export function OnboardingWizard({
                 onToggleVoice={() => {}}
                 surface="foreground_primary"
                 waveformBars={[24, 58, 86, 62, 40, 78, 52, 28]}
-                statusText={`Ready · ${state.voicePipeline === "hybrid_local" ? "Local STT+AEC3" : "Cloud Live WS"}`}
+                statusText={`Ready · ${state.voicePipeline === "hybrid_local" ? "Local Whisper + AEC" : "Gemini Live WS"}`}
                 onEmergencyStop={() => {}}
+                liveBroker
                 framelessWindow={false}
                 isLight={previewTheme.mode === "light"}
               />
@@ -589,9 +640,7 @@ export function OnboardingWizard({
               if (state.currentStep > 0) {
                 update({ currentStep: state.currentStep - 1 });
               } else {
-                const base = presetById(state.themePreset === "custom" ? "obsidian_glass" : state.themePreset);
-                onPreviewTheme(base);
-                onDismiss();
+                handleDismissAndRestore();
               }
             }}
             className="flex items-center gap-1.5 rounded-full border border-current/15 px-4 py-2 text-xs font-medium transition hover:border-[var(--lg-accent)]"
@@ -641,7 +690,7 @@ function FeatureTile({
   return (
     <div className={`rounded-xl border p-3.5 space-y-1 ${cardBg}`}>
       <div className="flex items-center gap-1.5 text-xs font-semibold">
-        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent)" }} />
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent-ink)" }} />
         <span>{title}</span>
       </div>
       <p className={`text-[11px] leading-snug ${muted}`}>{detail}</p>

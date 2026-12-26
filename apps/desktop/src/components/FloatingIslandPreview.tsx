@@ -129,7 +129,7 @@ export function FloatingIslandPreview({
       {/* Sealed Safety Indicator */}
       <div
         className="flex items-center gap-1.5 text-xs font-medium"
-        style={{ color: "var(--lg-accent)" }}
+        style={{ color: "var(--lg-accent-ink)" }}
       >
         <ShieldCheck className="h-3.5 w-3.5" />
         <span>Sealed L0</span>

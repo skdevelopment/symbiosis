@@ -38,7 +38,7 @@ def infer_platform(filename: str) -> str:
     ):
         if candidate in lower:
             return candidate
-    if lower.endswith((".appimage", ".deb")):
+    if lower.endswith((".appimage", ".deb", ".rpm")):
         return "linux-aarch64" if ("aarch64" in lower or "arm64" in lower) else "linux-x86_64"
     if lower.endswith(".dmg"):
         return "macos-arm64" if ("aarch64" in lower or "arm64" in lower) else "macos-x86_64"
@@ -71,7 +71,8 @@ def sign_ed25519(private_key_hex: str, message: bytes) -> tuple[str, str]:
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
     except ImportError as exc:
         raise RuntimeError(
-            "Ed25519 signing requires the 'cryptography' Python package (`pip install cryptography`)"
+            "Ed25519 signing requires the 'cryptography' Python package "
+            "(install `python3-cryptography` via apt or inside a virtualenv)"
         ) from exc
 
     key = Ed25519PrivateKey.from_private_bytes(raw_seed)
@@ -89,6 +90,11 @@ def main() -> int:
     parser.add_argument("--sums-out", required=True, type=pathlib.Path, help="Output path for SHA256SUMS.txt")
     parser.add_argument("--manifest-out", required=True, type=pathlib.Path, help="Output path for manifest.json")
     parser.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Fail closed if SYMBIOSIS_RELEASE_SIGNING_KEY is unset",
+    )
+    parser.add_argument(
         "--published-at",
         default=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         help="UTC RFC 3339 publication timestamp",
@@ -101,6 +107,13 @@ def main() -> int:
         return 1
 
     signing_key_hex = os.environ.get("SYMBIOSIS_RELEASE_SIGNING_KEY", "").strip()
+    if args.require_signed and not signing_key_hex:
+        print(
+            "error: SYMBIOSIS_RELEASE_SIGNING_KEY is required for signed releases (--require-signed)",
+            file=sys.stderr,
+        )
+        return 1
+
     skip_names = {args.sums_out.name, args.manifest_out.name}
 
     files = sorted(

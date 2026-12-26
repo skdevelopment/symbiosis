@@ -19,17 +19,40 @@ cargo run -p symbiosis-cli -- run "scroll down" --fake-desktop --dry-run
 cargo run -p symbiosis-cli -- up --fake-desktop
 ```
 
-In a second terminal, launch the **Tauri v2 Liquid Glass Replay & Workflows Studio**:
+In a second terminal, launch the native **Tauri v2 Liquid Glass Replay & Workflows Studio**:
 
 ```bash
 cd apps/desktop
-npm install
-npm run dev
+npm ci
+npm run tauri:dev
 ```
 
-The Studio connects automatically to the loopback daemon on `127.0.0.1:47777` (using the Bearer token written to `bridge.json` with `0600` permissions).
+Inside the native Tauri desktop runtime (`npm run tauri:dev`), Studio automatically discovers and connects to the loopback daemon on `127.0.0.1:47777` via the `0600` `bridge.json` file (which contains only the loopback port and Bearer token—never `approval_key_hex`).
+
+> **Browser-Only Preview (`npm run dev`):** Running `npm run dev` opens Studio in a regular browser where `bridge.json` cannot be read automatically, so it starts in **Standalone Preview** mode. To connect a browser tab to a running broker manually, set `VITE_BROKER_URL=http://127.0.0.1:47777` and `VITE_BROKER_TOKEN=<token>` before running `npm run dev`.
 
 > **Emergency Stop Anytime:** Press **`Esc × 2`** or physically move the mouse (`MotionRing`) to preempt execution in `<5 ms`.
+
+### Recommended Operating Mode: `Hands-Free Auto`
+
+In Studio (**Safety & Approvals**) or via CLI (`symbiosis up --mode hands-free-auto`), **`Hands-Free Auto`** executes reversible clicks, typing, scrolling, and navigation automatically while keeping **Delete**, **Pay**, **Shell**, and **Credentials** permanently locked behind the isolated `symbiosis-approval` confirmation process.
+
+---
+
+## 1.5 Zero-API-Key Signed-In Accounts (`symbiosis accounts`)
+
+Symbiosis automatically detects existing signed-in agent CLIs on your host—including **`agy` (Antigravity)**, **`codex`**, **`opencode` / `acp`**, and opt-in **`claude`**—so you can start talking without configuring an API key:
+
+```bash
+# Inspect detected CLI accounts and active brain
+symbiosis accounts
+
+# Inspect or update persisted config.toml
+symbiosis config
+
+# Generate or write MCP client configs (Claude Code, Codex, Cursor, OpenCode, Antigravity)
+symbiosis connect
+```
 
 ---
 
@@ -50,21 +73,20 @@ Symbiosis ships zero vendor SDKs—every provider speaks direct pooled `reqwest`
 | **Cerebras** | OpenAI Compatible | `CEREBRAS_API_KEY` | `qwen-3-235b` |
 | **Qwen (DashScope)** | OpenAI Compatible | `DASHSCOPE_API_KEY` | `qwen3-vl-max` |
 
-### Supported System-1 Deciders (`output_tokens = 0`)
+### Supported System-1 Deciders (Default Cloud + Local Fallback)
 
 System-1 deciders return calibrated `[0, 1]` probabilities for `noul`, `choice`, and `score` queries behind `BiasCancelingDecider` (forward+reversed option averaging) and `FailClosedDecider` (250 ms hard timeout):
 
-- **Gemini Decision 2** (`GeminiDecision2Client`)
-- **OpenAI Decisions** (`OpenAiDecisionsClient`, e.g. `gpt-6-luna`)
-- **TypeSafe Jev / Liquid d1.3 / Cloudflare Clef** (`SystemOneJevClient`)
-- **Local First-Token Logprobs** (`OllamaLogprobsDecider` against Ollama / `llama.cpp`)
+- **Gemini 2.5 Flash-Lite Logprobs (Default Cloud):** 1-token `responseLogprobs` on `gemini-2.5-flash-lite` using your Google AI Studio key.
+- **Local Ollama / llama.cpp Logprobs (Default Local Fallback):** `OllamaLogprobsDecider` against `http://127.0.0.1:11434` (or `llama.cpp`).
+- **Opt-In Custom Decision Endpoints:** Specialized decision URLs (`GeminiDecision2Client`, `OpenAiDecisionsClient`, `SystemOneJevClient`) when explicitly configured with a custom URL.
 
 Example shell environment for BYOK cloud planning + live broker:
 
 ```bash
-export OPENAI_API_KEY="sk-..."          # or ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY
+export GEMINI_API_KEY="AIza..."         # or OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY
 export SYMBIOSIS_API_TOKEN="$(openssl rand -hex 32)"
-symbiosis up --port 47777 --mode confirm-risky
+symbiosis up --port 47777 --mode hands-free-auto
 ```
 
 ---
@@ -99,20 +121,21 @@ For Tier 3 visual-motor grounding without cloud VLMs, run a local OpenAI-compati
 ### Step 4: Local Voice & Speech Pipeline
 
 Symbiosis's `symbiosis-audio` crate runs:
-- **PBFDAF acoustic echo cancellation (AEC)** + **barge-in filter** + **triple-clap emergency stop**
-- **Local Whisper HTTP / `sherpa-onnx` speculative STT** (idle-reclaimable worker)
+- **Pure-Rust PBFDAF acoustic echo cancellation (AEC)** + **`SpeechBandVad`** + **barge-in filter** + **triple-clap emergency stop**
+- **Local `whisper.cpp` offline STT** (`whisper-server` HTTP or `whisper-cli` subprocess — `$0` offline CPU transcription)
 - **`VoiceGuard`** preventing hallucinated "Done!" speech unless an action genuinely succeeded
 
-> Note: Native microphone capture (`cpal`) is enabled via the optional `--features native-audio` Cargo feature when compiling `symbiosis-audio`.
+> Note: Linux uses PipeWire (`pw-record`) or `cpal`; cross-OS native `cpal` mic capture is enabled via `--features native-audio` when compiling `symbiosis-audio`.
 
 ---
 
-## 4. Mode C — Opt-In Sandboxed CLI Subscription Bridges
+## 4. Mode C — Sandboxed CLI Account Bridges (`agy`, `codex`, `acp`, opt-in `claude`)
 
-If you prefer using an existing CLI subscription (`codex` or `claude`) strictly as a **text-only planner**, Symbiosis provides `CliBridgeSandboxSpec` (`crates/symbiosis-providers/src/cli_bridge.rs`):
+If you prefer using an existing signed-in CLI (`agy`, `codex`, `acp`, or opt-in `claude`) strictly as a **text-only planner**, Symbiosis provides `CliBridgeSandboxSpec` (`crates/symbiosis-providers/src/cli_bridge.rs`):
 
-- **Codex preset:** `codex app-server --listen stdio:// --sandbox read-only --disable-mcp`
-- **Claude / ACP preset:** `claude -p --input-format stream-json --output-format stream-json --tools ""`
+- **Antigravity preset:** `agy acp` (zero-API-key default when detected)
+- **Codex preset:** `codex app-server --listen stdio://` (with read-only `codex exec` fallback)
+- **Claude preset (explicit ToS opt-in):** `claude -p --input-format stream-json --output-format stream-json --tools ""`
 
 **Hardened Sandbox Guarantees (OWASP ASI03 & ASI05):**
 1. **Environment Stripping:** Only `PATH`, `HOME`, and `LANG` pass through; all `*_API_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, and `*_PRIVATE_KEY` environment variables are stripped.

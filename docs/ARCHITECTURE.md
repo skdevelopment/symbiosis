@@ -24,9 +24,9 @@ flowchart LR
     Mcp["symbiosis-mcp / CLI\n(External Agent Bridge)"]
 
     Sup <-->|"Heartbeat + Held-Input Journal"| Broker
-    Broker <-->|"Peer-Cred IPC (SO_PEERCRED / NamedPipe / LOCAL_PEERCRED)"| Approval
-    Desktop <-->|"127.0.0.1 HTTP/WS + LocalOriginGuard + Bearer"| Broker
-    Mcp <-->|"stdio / Loopback Streamable HTTP"| Broker
+    Broker <-->|"Unix Socket (Linux/macOS) / Loopback TCP IPC (Windows) + ChallengeNonce"| Approval
+    Desktop <-->|"127.0.0.1 HTTP/WS/SSE + LocalOriginGuard + Bearer"| Broker
+    Mcp <-->|"stdio JSON-RPC 2.0"| Broker
 ```
 
 ### Process Responsibilities & Trust Boundaries
@@ -34,24 +34,23 @@ flowchart LR
 | Process | Trust Level | Responsibilities | Explicitly Denied |
 | :--- | :--- | :--- | :--- |
 | `symbiosis-broker` | High (execution & capture) | Orchestrates capture, A11y, System-1 `Decider`, `Planner`, `SafetyGate`, `ScopeGuard`, `CommitGuard`, audio pipeline, and loopback API. | Cannot mint `ReviewApproval` tokens without a verified challenge response from `symbiosis-approval`. |
-| `symbiosis-approval` | Highest (human-consent root) | Renders a capture-excluded, tamper-proof confirmation pill. Enforces 350 ms arming dwell, scroll-to-read unlock, Enter/Space suppression, physical press-release (optional `F8` 2FA), and timeout-denial. | Runs no LLM, no webview, no network client, and no input injection. |
+| `symbiosis-approval` | Highest (human-consent root) | Broker-spawned native confirmation process. Enforces 350 ms arming dwell, scroll-to-read unlock, Enter/Space suppression, physical press-release (optional `F8` 2FA), and timeout-denial. Capture-excluded on macOS (`NSWindowSharingNone`) and Windows (`WDA_EXCLUDEFROMCAPTURE`); Linux Wayland/X11 capture exclusion is compositor-dependent and honestly reported as unavailable. | Runs no LLM, no webview, no network client, and no input injection. |
 | `symbiosis-supervisor` | High (recovery root) | Supervises broker liveness and maintains an atomic `InputLedger` journal of held keys/buttons. On broker crash/hang, releases **only** Symbiosis-owned inputs without disturbing user-held keys. | Does not run inference or policy logic. |
-| `apps/desktop` | Low (presentation UI) | Tauri v2 (React + TypeScript + Tailwind) **Liquid Glass** **Replay & Workflows Studio** (Timeline/Frame Replay, Workflows, Providers & Decision Models, Voice & Audio, Safety & Audit, Settings/Appearance Theme Studio) + Floating Dynamic Island preview. Strict CSP, no `sandbox: false`. | Cannot bypass `SafetyGate`, cannot forge `ReviewApproval`, cannot invoke raw OS input APIs. |
+| `apps/desktop` | Low (presentation UI) | Tauri v2 (React + TypeScript + Tailwind) **Liquid Glass** **Replay & Workflows Studio** + Floating Dynamic Island. Enforces strict CSP, split per-window capabilities (`studio.json`, `island.json`, `approval.json`), and never receives `approval_key_hex`. | Cannot bypass `SafetyGate`, cannot read `approval_key_hex`, cannot forge `ReviewApproval` or `ToctouSnapshot`, cannot invoke raw OS input APIs. |
 
 ---
 
 ## 3. IPC & Peer-Credential Authentication
 
 ### Broker <-> Approval IPC
-- **Linux:** Unix domain socket (`0600` under `$XDG_RUNTIME_DIR/symbiosis/`) with `SO_PEERCRED` UID + PID verification against the spawned `symbiosis-approval` child process.
-- **macOS:** Unix domain socket under user runtime dir with `LOCAL_PEERCRED` / `LOCAL_PEERPID` audit verification.
-- **Windows:** Local named pipe (`\\.\pipe\symbiosis-approval-<uid>-<nonce>`) with strict owner-only DACL and `GetNamedPipeClientProcessId` verification.
-- **Cryptographic Challenge Binding:** The broker sends an `ApprovalChallenge` carrying a 256-bit `ChallengeNonce`, action digest, target window/bounds, and pre-capture `FrameSignature`. The approval process returns an attestation bound to the exact nonce + elapsed dwell + physical input proof; `ApprovalAuthority` verifies it and re-checks TOCTOU before sealing `ReviewApproval`.
+- **Linux / macOS:** Unix domain socket (`0600` under `$XDG_RUNTIME_DIR/symbiosis/` or user runtime dir) with `symbiosis-broker` spawning `symbiosis-approval` directly so the ephemeral HMAC key is never exposed in `bridge.json`.
+- **Windows:** Local authenticated loopback IPC (`--ipc-port`, strict `127.0.0.1` binding with ephemeral auth token + HMAC key; Named Pipe transport with `GetNamedPipeClientProcessId` is planned for a subsequent release).
+- **Cryptographic Challenge Binding & Server-Side TOCTOU:** The broker sends an `ApprovalChallenge` carrying a 256-bit `ChallengeNonce`, action digest, target window/bounds, and pre-capture `FrameSignature`. The approval process returns an attestation bound to the exact nonce + elapsed dwell + physical input proof; `symbiosis-broker` captures a live server-side `ToctouSnapshot` via `DesktopDriver` and `ApprovalAuthority` verifies it before sealing `ReviewApproval`.
 
 ### Broker <-> Studio / External Clients
-- Bound strictly to `127.0.0.1` (never `0.0.0.0`).
+- Bound strictly to `127.0.0.1` (never `0.0.0.0`). `bridge.json` (`0600`) carries only loopback connection info + Bearer token (never `approval_key_hex`).
 - Protected by `LocalOriginGuard` (validates `Host`, `Origin`, and `Sec-Fetch-Site` against browser drive-by CSRF, CSWSH, and DNS rebinding) and constant-time Bearer token comparison (`subtle::ConstantTimeEq`).
-- MCP clients use stdio or loopback Streamable HTTP (`2026-07-28` / `2024-11-05` compat) with Observe-First single-use 30 s epoch tokens.
+- MCP clients connect over **stdio JSON-RPC 2.0** (`symbiosis mcp`, `2026-07-28` / `2024-11-05` compat) with Observe-First single-use 30 s epoch tokens. (Streamable HTTP MCP is not exposed on the loopback API.)
 
 ---
 
@@ -66,8 +65,8 @@ All OS-specific logic is isolated inside `crates/symbiosis-os` behind trait boun
 | **Input Injection (Foreground Primary)** | `CGEventPostToPid` (tagged source ID) | Tagged `SendInput` (`dwExtraInfo` magic tag) | `zwlr_virtual_pointer` / `zwp_virtual_keyboard` + dynamic spare-keycode XKB Unicode; Portal `RemoteDesktop`/`libei` fallback | `XTest` |
 | **Background Acting (Best-Effort Bonus)** | `AXPress` / browser CDP | UIA `InvokePattern` / browser CDP | `AT-SPI2` `Action` / browser CDP | `AT-SPI2` `Action` / browser CDP |
 | **Hardware Preemption** | `CGEventTap` physical delta + `Esc×2` | Raw Input (`WM_INPUT`) excluding Symbiosis tag + `Esc×2` | `libinput`/portal physical motion + compositor `Esc×2` | `XInput2` raw motion excluding synthetic events |
-| **Click-Through HUD** | AppKit `NSPanel` (`ignoresMouseEvents`, `NSWindowSharingNone` for approval) | Win32 `UpdateLayeredWindow` (`WS_EX_TRANSPARENT`, `WDA_EXCLUDEFROMCAPTURE` for approval) | `wlr-layer-shell` (`empty input region`) | `XShape` empty input mask |
-| **GPU / Vector Render** | `tiny-skia` + `cosmic-text` / `wgpu` | `tiny-skia` + `cosmic-text` / `wgpu` | `tiny-skia` + `cosmic-text` / `wgpu` | `tiny-skia` + `cosmic-text` / `wgpu` |
+| **Click-Through HUD** | AppKit `NSPanel` (`ignoresMouseEvents`, `NSWindowSharingNone` for approval) | Win32 `UpdateLayeredWindow` (`WS_EX_TRANSPARENT`, `WDA_EXCLUDEFROMCAPTURE` for approval) | `wlr-layer-shell` (`empty input region`; Linux capture exclusion unavailable in GTK3/Wayland) | `XShape` empty input mask (capture exclusion unavailable in GTK3/X11) |
+| **Vector Render** | `tiny-skia` | `tiny-skia` | `tiny-skia` | `tiny-skia` |
 | **Secret Store** | Keychain Services | Windows Credential Manager | `org.freedesktop.secrets` (hard-rejects unencrypted plaintext collection fallback) | `org.freedesktop.secrets` (hard-rejects unencrypted plaintext collection fallback) |
 
 ### Deterministic Perception Primitives in `symbiosis-os`
@@ -81,9 +80,9 @@ All OS-specific logic is isolated inside `crates/symbiosis-os` behind trait boun
 
 Symbiosis defaults to a **hybrid local-first** audio pipeline with optional cloud full-duplex Live WebSockets:
 
-1. **Capture & AEC:** `cpal` microphone stream -> WebRTC AEC3 (`sonora-aec3`) echo cancellation.
-2. **Turn Detection:** Silero VAD + Smart Turn endpointing.
-3. **Speculative STT:** Local `sherpa-onnx` worker emits speculative transcripts 140–250 ms before end-of-pause and automatically reclaims worker memory when idle.
+1. **Capture & AEC:** Linux PipeWire (`pw-record`) or `cpal` (`--features native-audio`) microphone stream -> pure-Rust **PBFDAF AEC** (`crates/symbiosis-audio/src/aec.rs`) echo cancellation.
+2. **Turn Detection:** Pure-Rust **`SpeechBandVad`** energy/spectral-band voice activity & barge-in detector + triple-clap emergency stop.
+3. **Local Offline STT:** Local **`whisper.cpp`** (`whisper-server` HTTP or `whisper-cli` subprocess) for `$0` offline CPU transcription.
 4. **Optional Live Full-Duplex WS:** `Gemini Live`, `OpenAI Realtime`, `Qwen Omni Realtime`.
 5. **`VoiceGuard` Completion Audio Gate:** Buffers assistant completion utterances ("Done!", "Sent!") while an action is executing or awaiting confirmation. If the action fails, is preempted, or is denied, buffered completion speech is dropped so the agent never falsely claims success aloud.
 
@@ -94,7 +93,7 @@ Symbiosis defaults to a **hybrid local-first** audio pipeline with optional clou
 Symbiosis pairs a minimal, ambient **Floating Dynamic Island** HUD with a full **Replay & Workflows Studio** in `apps/desktop`, unified by a **Liquid Glass** aesthetic (translucent frosted/refractive surfaces, crisp hairline borders, subtle depth/glow, fluid motion, generous whitespace):
 
 - **Shared `ThemeSpec` Contract (`symbiosis-protocol` & `symbiosis-overlay`):** Defines `ThemeMode` (`Light`, `Dark`, `System`), curated presets (`ClearLiquid`, `ObsidianGlass`, `Aurora`, `Solar`, `Midnight`, `Custom`), custom accent/surface/text hex colors, and glass optical parameters (`surface_opacity`, `blur_radius_px`, `border_opacity`, `glow_intensity`).
-- **Native GPU HUD Synchronization:** `HudScene` carries both `ThemeSpec` and `DynamicIslandState` (live waveform levels, active mode, voice/action status, preemption badge) alongside the mandatory anti-spoofing watermark so the native `tiny-skia` / `wgpu` overlay mirrors the user's exact theme in real time.
+- **Native Vector HUD Synchronization:** `HudScene` carries both `ThemeSpec` and `DynamicIslandState` (live waveform levels, active mode, voice/action status, preemption badge) alongside the mandatory anti-spoofing watermark so the native `tiny-skia` overlay mirrors the user's exact theme in real time.
 - **Studio Appearance Engine (`apps/desktop`):** Maps `ThemeSpec` directly to reactive CSS custom properties (`--lg-accent`, `--lg-surface`, `--lg-blur`, `--lg-opacity`, `--lg-glow`) with live preset switching, color pickers, glass sliders, and an inline Dynamic Island preview.
 
 ---
@@ -110,7 +109,7 @@ Symbiosis pairs a minimal, ambient **Floating Dynamic Island** HUD with a full *
 | Pre-JPEG password/vault blackout + `PrivacyRedactor` | `< 3 ms` | SIMD/scanline masking on dirty rects |
 | Tier 2 System-1 `Decider` (local / cloud `0 output tokens`) | `15 – 120 ms` (hard cap `250 ms`) | Batched `noul`/`choice`/`score` with fail-closed timeout |
 | Tier 3 VLM / local VLA fallback | `250 – 1,200 ms` | Only invoked when Tiers 0–2 cannot resolve with high confidence |
-| Speculative pre-pause STT transcript | `140 – 250 ms` pre-pause | Local `sherpa-onnx` streaming decoder |
+| Local offline STT transcript (`whisper.cpp`) | `140 – 600 ms` (model-dependent) | Local `whisper-server` / `whisper-cli` CPU decoder |
 | Approval pill anti-clickjacking dwell | `>= 350 ms` (intentional safety floor) | Enforced inside `symbiosis-approval` + verified by `ApprovalAuthority` |
 
 ---
