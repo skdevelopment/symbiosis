@@ -266,31 +266,122 @@ export function resolveIsLight(theme: ThemeSpec): boolean {
   return false;
 }
 
-function hexToRgbTriplet(hex: string, fallback: string): string {
+function parseHexRgb(hex: string): [number, number, number] | null {
   const clean = hex.replace("#", "").trim();
-  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return fallback;
-  const r = Number.parseInt(clean.slice(0, 2), 16);
-  const g = Number.parseInt(clean.slice(2, 4), 16);
-  const b = Number.parseInt(clean.slice(4, 6), 16);
-  return `${r}, ${g}, ${b}`;
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    Number.parseInt(clean.slice(0, 2), 16),
+    Number.parseInt(clean.slice(2, 4), 16),
+    Number.parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return (
+    "#" +
+    [clampByte(r), clampByte(g), clampByte(b)]
+      .map((n) => n.toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase()
+  );
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+/** Computes WCAG 2.1 contrast ratio between two `#RRGGBB` hex colors (range `1..21`). */
+export function contrastRatio(hexA: string, hexB: string): number {
+  const rgbA = parseHexRgb(hexA);
+  const rgbB = parseHexRgb(hexB);
+  if (!rgbA || !rgbB) return 1;
+  const lumA = relativeLuminance(rgbA);
+  const lumB = relativeLuminance(rgbB);
+  const lighter = Math.max(lumA, lumB);
+  const darker = Math.min(lumA, lumB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Derives an accessible foreground ink color (`--lg-accent-ink`) from `accentHex` that
+ * meets WCAG AA (`>= 4.5:1`) against `surfaceHex` on both light and dark glass surfaces.
+ */
+export function computeAccessibleAccentInk(
+  accentHex: string,
+  surfaceHex: string,
+  isLight: boolean
+): string {
+  const targetRatio = 4.6;
+  const surface = parseHexRgb(surfaceHex)
+    ? surfaceHex
+    : isLight
+      ? "#F8FAFC"
+      : "#0B0F17";
+  const accentRgb = parseHexRgb(accentHex);
+  if (!accentRgb) return isLight ? "#0369A1" : "#34D399";
+
+  if (contrastRatio(accentHex, surface) >= targetRatio) {
+    return accentHex.toUpperCase();
+  }
+
+  // Blend toward deep slate/ink on light mode or bright tint on dark mode until AA passes.
+  const target: [number, number, number] = isLight ? [15, 23, 42] : [248, 250, 252];
+  for (let step = 1; step <= 40; step += 1) {
+    const t = step / 40;
+    const candidate = rgbToHex(
+      accentRgb[0] + (target[0] - accentRgb[0]) * t,
+      accentRgb[1] + (target[1] - accentRgb[1]) * t,
+      accentRgb[2] + (target[2] - accentRgb[2]) * t
+    );
+    if (contrastRatio(candidate, surface) >= targetRatio) {
+      return candidate;
+    }
+  }
+  return rgbToHex(target[0], target[1], target[2]);
+}
+
+function hexToRgbTriplet(hex: string, fallback: string): string {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return fallback;
+  return `${rgb[0]}, ${rgb[1]}, ${rgb[2]}`;
 }
 
 export function buildThemeCssVars(theme: ThemeSpec): CSSProperties {
   const isLight = resolveIsLight(theme);
   const accentRgb = hexToRgbTriplet(theme.accentHex, "52, 211, 153");
   const secondaryRgb = hexToRgbTriplet(theme.secondaryHex, "56, 189, 248");
+  const surfaceHex = isValidHexColor(theme.surfaceHex)
+    ? theme.surfaceHex
+    : isLight
+      ? "#F8FAFC"
+      : "#0B0F17";
   const surfaceRgb = hexToRgbTriplet(
-    theme.surfaceHex,
+    surfaceHex,
     isLight ? "248, 250, 252" : "11, 15, 23"
   );
+  const textHex = isValidHexColor(theme.textHex)
+    ? theme.textHex.toUpperCase()
+    : isLight
+      ? "#0F172A"
+      : "#F4F4F5";
   const borderRgb = isLight ? "15, 23, 42" : "255, 255, 255";
+  const accentInk = computeAccessibleAccentInk(theme.accentHex, surfaceHex, isLight);
+  const secondaryInk = computeAccessibleAccentInk(theme.secondaryHex, surfaceHex, isLight);
 
   return {
     "--lg-accent": theme.accentHex,
+    "--lg-accent-ink": accentInk,
     "--lg-accent-rgb": accentRgb,
     "--lg-secondary": theme.secondaryHex,
+    "--lg-secondary-ink": secondaryInk,
     "--lg-secondary-rgb": secondaryRgb,
     "--lg-surface-rgb": surfaceRgb,
+    "--lg-text": textHex,
     "--lg-border-rgb": borderRgb,
     "--lg-surface-opacity": String(theme.glass.surfaceOpacity),
     "--lg-blur": `${theme.glass.blurRadiusPx}px`,

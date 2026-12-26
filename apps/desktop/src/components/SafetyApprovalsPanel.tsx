@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ExternalLink,
@@ -121,15 +121,35 @@ export function SafetyApprovalsPanel({
   const [testCategory, setTestCategory] = useState<ApprovalCategory>("PAY");
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
   const cardBg = isLight
     ? "bg-slate-900/[0.04] border-slate-900/10"
     : "bg-white/[0.03] border-white/10";
+  const amberText = isLight ? "text-amber-800" : "text-amber-300";
+  const amberTitle = isLight ? "text-amber-700" : "text-amber-400";
+  const lockedItemBg = isLight
+    ? "border-amber-600/25 bg-amber-500/10"
+    : "border-amber-500/20 bg-black/15";
 
   const flash = (msg: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
     setSavedNotice(msg);
-    window.setTimeout(() => setSavedNotice(null), 2400);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setSavedNotice(null);
+    }, 2400);
   };
 
   const handlePatch = async (patch: SafetySettingsPatch, label: string) => {
@@ -147,7 +167,7 @@ export function SafetyApprovalsPanel({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight flex items-center gap-2">
-            <Shield className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
+            <Shield className="h-4 w-4" style={{ color: "var(--lg-accent-ink)" }} />
             Safety &amp; Approvals
           </h2>
           <p className={`text-sm ${muted}`}>
@@ -161,7 +181,7 @@ export function SafetyApprovalsPanel({
             className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
             style={{
               backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-              color: "var(--lg-accent)",
+              color: "var(--lg-accent-ink)",
             }}
           >
             <CheckCircle2 className="h-3.5 w-3.5" />
@@ -207,7 +227,7 @@ export function SafetyApprovalsPanel({
                   <div className="flex items-center gap-2">
                     <Icon
                       className="h-4 w-4 shrink-0"
-                      style={{ color: active ? "var(--lg-accent)" : undefined }}
+                      style={{ color: active ? "var(--lg-accent-ink)" : undefined }}
                     />
                     <span className="text-sm font-semibold">{opt.title}</span>
                   </div>
@@ -216,7 +236,7 @@ export function SafetyApprovalsPanel({
                       className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       style={{
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                       }}
                     >
                       {opt.badge}
@@ -226,7 +246,7 @@ export function SafetyApprovalsPanel({
                       className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       style={{
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                       }}
                     >
                       Active
@@ -301,35 +321,41 @@ export function SafetyApprovalsPanel({
         </div>
 
         {/* Locked Always-Protected Invariants */}
-        <div className="rounded-2xl border border-amber-500/25 bg-amber-500/[0.06] p-4 space-y-3">
+        <div
+          className={`rounded-2xl border p-4 space-y-3 ${
+            isLight
+              ? "border-amber-600/30 bg-amber-500/10"
+              : "border-amber-500/25 bg-amber-500/[0.06]"
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-amber-400">
+            <div className={`flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider ${amberTitle}`}>
               <Lock className="h-3.5 w-3.5" />
               Always Protected (Non-Negotiable)
             </div>
-            <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+            <span className={`rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold ${amberText}`}>
               Locked On
             </span>
           </div>
           <p className={`text-xs ${muted}`}>
             Even in <strong>Hands-Free Auto</strong>, these four high-impact categories always
-            open the capture-excluded Approval Popup with a 350 ms anti-clickjacking dwell.
+            open the isolated Approval Popup with a 350 ms anti-clickjacking dwell.
           </p>
 
           <div className="space-y-2">
             {LOCKED_SAFETY_CATEGORIES.map((cat) => (
               <div
                 key={cat.id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-black/15 px-3 py-2 text-xs"
+                className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs ${lockedItemBg}`}
               >
                 <div className="min-w-0">
                   <div className="font-semibold flex items-center gap-1.5">
-                    <ShieldAlert className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                    <ShieldAlert className={`h-3.5 w-3.5 shrink-0 ${amberTitle}`} />
                     <span>{cat.label}</span>
                   </div>
                   <div className={`text-[11px] truncate ${muted}`}>{cat.detail}</div>
                 </div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-300 shrink-0">
+                <span className={`inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold shrink-0 ${amberText}`}>
                   <Lock className="h-2.5 w-2.5" />
                   Always Protected
                 </span>
@@ -390,13 +416,17 @@ export function SafetyApprovalsPanel({
           <div
             className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
               lastResolution.approved
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                ? isLight
+                  ? "border-emerald-600/30 bg-emerald-500/15 text-emerald-800"
+                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : isLight
+                  ? "border-rose-600/30 bg-rose-500/15 text-rose-800"
+                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
             }`}
           >
             <span className="font-medium">Last Popup Result: {lastResolution.message}</span>
             <span className="font-mono text-[10px] opacity-80">
-              sig={lastResolution.signature_hex.slice(0, 12)}…
+              dwell={lastResolution.dwell_ms}ms
             </span>
           </div>
         )}
@@ -446,7 +476,7 @@ export function SafetyApprovalsPanel({
                 <button
                   type="button"
                   onClick={() => void onOpenPendingApproval(item)}
-                  className="flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/30 transition shrink-0"
+                  className={`flex items-center gap-1.5 rounded-xl border border-amber-500/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold hover:bg-amber-500/30 transition shrink-0 ${amberText}`}
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   Open Approval Window

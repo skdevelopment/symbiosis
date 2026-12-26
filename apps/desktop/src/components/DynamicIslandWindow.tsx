@@ -23,6 +23,8 @@ export interface DynamicIslandWindowProps {
   onModeChange: (mode: OperatingMode) => void;
   voiceListening: boolean;
   onToggleVoice: () => void;
+  onStartVoice?: () => void;
+  onStopVoice?: () => void;
   voiceMode?: VoiceEngineMode;
   onVoiceModeChange?: (next: VoiceEngineMode) => void;
   surface: ExecutionSurface;
@@ -33,6 +35,7 @@ export interface DynamicIslandWindowProps {
   onOpenApprovalPopup?: () => void;
   onSubmitCommand?: (text: string) => Promise<SessionCommandResponse | void>;
   onEmergencyStop: () => void;
+  liveBroker?: boolean;
   framelessWindow?: boolean;
   isLight: boolean;
 }
@@ -49,6 +52,42 @@ const VOICE_MODES: { id: VoiceEngineMode; shortLabel: string; detail: string }[]
   { id: "gemini_live", shortLabel: "Gemini Live", detail: "Gemini Live Full-Duplex" },
   { id: "openai_realtime", shortLabel: "OpenAI Realtime", detail: "OpenAI Realtime Full-Duplex" },
 ];
+
+/**
+ * Returns `true` when keyboard Spacebar should NOT be hijacked for Push-to-Talk
+ * because the user is focused on a typing input or interactive control.
+ */
+export function isInteractiveOrTypingTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = (el.tagName ?? "").toLowerCase();
+  if (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    tag === "button" ||
+    tag === "a" ||
+    Boolean(el.isContentEditable)
+  ) {
+    return true;
+  }
+  const role = el.getAttribute?.("role")?.toLowerCase();
+  if (role === "button" || role === "switch" || role === "checkbox" || role === "menuitem") {
+    return true;
+  }
+  if (
+    typeof el.closest === "function" &&
+    Boolean(el.closest('button, a, select, input, textarea, [role="button"], [role="switch"]'))
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /** Pure state derivation mapping runtime mode, voice, command busy state, and pending approvals to Island indicator state. */
 export function deriveIslandActivityState(input: {
@@ -146,6 +185,8 @@ export function DynamicIslandWindow({
   onModeChange,
   voiceListening,
   onToggleVoice,
+  onStartVoice,
+  onStopVoice,
   voiceMode = "local_whisper",
   onVoiceModeChange,
   surface: _surface,
@@ -156,6 +197,7 @@ export function DynamicIslandWindow({
   onOpenApprovalPopup,
   onSubmitCommand,
   onEmergencyStop,
+  liveBroker = false,
   framelessWindow = true,
   isLight,
 }: DynamicIslandWindowProps) {
@@ -166,8 +208,20 @@ export function DynamicIslandWindow({
   const [pttHeld, setPttHeld] = useState(false);
   const [lastEscAt, setLastEscAt] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const pttStartedCaptureRef = useRef(false);
+  const actingTimerRef = useRef<number | null>(null);
 
-  const mic = useMicAnalyser(voiceListening && mode !== "preempted");
+  useEffect(() => {
+    return () => {
+      if (actingTimerRef.current !== null) {
+        window.clearTimeout(actingTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Only open browser getUserMedia in standalone preview; when liveBroker is connected,
+  // drive waveforms strictly from broker /v1/events to prevent duplicate mic contention.
+  const mic = useMicAnalyser(!liveBroker && voiceListening && mode !== "preempted");
 
   const activity = deriveIslandActivityState({
     mode,
@@ -183,11 +237,11 @@ export function DynamicIslandWindow({
     statusText,
   });
 
-  // Merge live WebAudio mic 16-bar FFT with broker /v1/events waveform frames.
   const brokerBars16 = normalizeWaveform16(waveformBars);
-  const bars16 = mic.micActive
-    ? mic.bars.map((val, idx) => Math.max(val, Math.round((brokerBars16[idx] ?? 12) * 0.45)))
-    : brokerBars16;
+  const bars16 =
+    !liveBroker && mic.micActive
+      ? mic.bars.map((val, idx) => Math.max(val, Math.round((brokerBars16[idx] ?? 12) * 0.45)))
+      : brokerBars16;
 
   const activeVoiceInfo =
     VOICE_MODES.find((v) => v.id === voiceMode) ?? VOICE_MODES[0];
@@ -205,12 +259,21 @@ export function DynamicIslandWindow({
     }
   }, [inputExpanded]);
 
-  // Hold Space (when not typing) for Push-to-Talk + Double-Escape instant preemption.
+  // Hold Space (only when not on typing or interactive elements) for Push-to-Talk,
+  // release cleanly on window blur, and handle Double-Escape instant preemption.
   useEffect(() => {
-    const isTypingTarget = (target: EventTarget | null): boolean => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName.toLowerCase();
-      return tag === "input" || tag === "textarea" || target.isContentEditable;
+    const releasePtt = () => {
+      if (!pttStartedCaptureRef.current && !pttHeld) return;
+      const startedHere = pttStartedCaptureRef.current;
+      pttStartedCaptureRef.current = false;
+      setPttHeld(false);
+      if (startedHere) {
+        if (onStopVoice) {
+          onStopVoice();
+        } else if (voiceListening) {
+          onToggleVoice();
+        }
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -227,32 +290,51 @@ export function DynamicIslandWindow({
         return;
       }
 
-      if (e.code === "Space" && !e.repeat && !isTypingTarget(e.target) && !inputExpanded) {
+      if (
+        e.code === "Space" &&
+        !e.repeat &&
+        !isInteractiveOrTypingTarget(e.target) &&
+        !inputExpanded
+      ) {
         e.preventDefault();
         setPttHeld(true);
         if (!voiceListening && mode !== "preempted") {
-          onToggleVoice();
+          pttStartedCaptureRef.current = true;
+          if (onStartVoice) {
+            onStartVoice();
+          } else {
+            onToggleVoice();
+          }
         }
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space" && pttHeld) {
+      if (e.code === "Space" && (pttHeld || pttStartedCaptureRef.current)) {
         e.preventDefault();
-        setPttHeld(false);
-        if (voiceListening) {
-          onToggleVoice();
-        }
+        releasePtt();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", releasePtt);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releasePtt);
     };
-  }, [lastEscAt, inputExpanded, onEmergencyStop, pttHeld, voiceListening, mode, onToggleVoice]);
+  }, [
+    lastEscAt,
+    inputExpanded,
+    onEmergencyStop,
+    pttHeld,
+    voiceListening,
+    mode,
+    onToggleVoice,
+    onStartVoice,
+    onStopVoice,
+  ]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,7 +347,13 @@ export function DynamicIslandWindow({
       setIsThinking(false);
       if (res && res.executed) {
         setIsActing(true);
-        window.setTimeout(() => setIsActing(false), 1800);
+        if (actingTimerRef.current !== null) {
+          window.clearTimeout(actingTimerRef.current);
+        }
+        actingTimerRef.current = window.setTimeout(() => {
+          actingTimerRef.current = null;
+          setIsActing(false);
+        }, 1800);
       }
     } catch {
       setIsThinking(false);
@@ -371,7 +459,7 @@ export function DynamicIslandWindow({
             className="flex flex-col text-left min-w-0 group"
             title={
               activity === "confirm"
-                ? "Click to open isolated Approval Popup"
+                ? "Click to inspect pending approval"
                 : "Click to type a command silently"
             }
           >
@@ -385,7 +473,13 @@ export function DynamicIslandWindow({
               />
               <span className="text-xs font-semibold tracking-tight">{badge.label}</span>
               {activity === "confirm" && (
-                <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-300">
+                <span
+                  className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-bold ${
+                    isLight
+                      ? "bg-amber-500/20 text-amber-800"
+                      : "bg-amber-500/20 text-amber-300"
+                  }`}
+                >
                   <ShieldAlert className="h-2.5 w-2.5" />
                   {pendingApprovalCount}
                 </span>
@@ -405,7 +499,7 @@ export function DynamicIslandWindow({
             title={`Voice engine: ${activeVoiceInfo.detail} (click to switch)`}
             className={`hidden sm:inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-semibold transition ${subtleBtn}`}
           >
-            <Volume2 className="h-3 w-3" style={{ color: "var(--lg-accent)" }} />
+            <Volume2 className="h-3 w-3" style={{ color: "var(--lg-accent-ink)" }} />
             <span>{activeVoiceInfo.shortLabel}</span>
           </button>
 
@@ -419,7 +513,7 @@ export function DynamicIslandWindow({
               inputExpanded
                 ? {
                     backgroundColor: "rgba(var(--lg-accent-rgb), 0.22)",
-                    color: "var(--lg-accent)",
+                    color: "var(--lg-accent-ink)",
                   }
                 : undefined
             }
@@ -440,8 +534,12 @@ export function DynamicIslandWindow({
             title={mode === "preempted" ? "Resume session" : "Emergency Stop (Esc×2)"}
             className={`flex h-8 items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition ${
               mode === "preempted"
-                ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
-                : "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
+                ? isLight
+                  ? "bg-emerald-500/20 text-emerald-800 hover:bg-emerald-500/30"
+                  : "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                : isLight
+                  ? "bg-rose-500/15 text-rose-700 hover:bg-rose-500/25"
+                  : "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
             }`}
           >
             {mode === "preempted" ? (
@@ -479,7 +577,7 @@ export function DynamicIslandWindow({
             className="flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold transition disabled:opacity-40"
             style={{
               backgroundColor: "rgba(var(--lg-accent-rgb), 0.22)",
-              color: "var(--lg-accent)",
+              color: "var(--lg-accent-ink)",
             }}
           >
             <Send className="h-3 w-3" />

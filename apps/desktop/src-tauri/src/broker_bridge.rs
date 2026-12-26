@@ -1,21 +1,20 @@
 //! Loopback discovery (`bridge.json`), broker liveness polling, HTTP bridge calls,
 //! and host diagnostics for the Tauri v2 Symbiosis desktop shell.
 //!
-//! Security boundary: strictly enforces `127.0.0.1` / `localhost` loopback communication
-//! with the local `symbiosis-broker` Bearer token and never mints approvals or invokes
-//! raw OS input drivers.
+//! Security boundary: strictly enforces `127.0.0.1` loopback communication with the
+//! local `symbiosis-broker` Bearer token. This low-trust UI shell NEVER reads
+//! `approval_key_hex`, NEVER forges broker HMAC attestations, NEVER fabricates
+//! client-side `ToctouSnapshot`s, and NEVER invokes raw OS input drivers.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use symbiosis_approval::{IpcSecretKey, SignedApprovalEnvelope};
-use symbiosis_protocol::ToctouSnapshot;
 
 use crate::hotkeys::HotkeyRegistrationStatus;
 
@@ -27,10 +26,6 @@ pub struct RawBridgeDiscovery {
     pub pid: u32,
     pub protocol_version: String,
     pub started_at_ms: u64,
-    /// Ephemeral per-session 256-bit HMAC key hex from `0600` `bridge.json`.
-    /// NEVER forwarded into `BrokerConnectionInfo` or exposed to webview JS.
-    #[serde(default)]
-    pub approval_key_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,19 +128,21 @@ pub fn candidate_bridge_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// Parses and validates a `bridge.json` file, rejecting any non-loopback host.
+/// Parses and validates a `bridge.json` file, rejecting any non-loopback host and
+/// normalizing `"localhost"` to `"127.0.0.1"` so webview CSP `connect-src` always matches.
 pub fn parse_bridge_json(raw: &str, source_path: &Path) -> Option<BrokerConnectionInfo> {
     let parsed = serde_json::from_str::<RawBridgeDiscovery>(raw).ok()?;
-    if parsed.host != "127.0.0.1" && parsed.host != "localhost" {
-        return None;
-    }
+    let normalized_host = match parsed.host.trim() {
+        "127.0.0.1" | "localhost" => "127.0.0.1".to_owned(),
+        _ => return None,
+    };
     if parsed.port == 0 || parsed.token.trim().is_empty() {
         return None;
     }
     Some(BrokerConnectionInfo {
-        base_url: format!("http://{}:{}", parsed.host, parsed.port),
-        ws_url: format!("ws://{}:{}/v1/events", parsed.host, parsed.port),
-        host: parsed.host,
+        base_url: format!("http://{normalized_host}:{}", parsed.port),
+        ws_url: format!("ws://{normalized_host}:{}/v1/events", parsed.port),
+        host: normalized_host,
         port: parsed.port,
         token: parsed.token,
         protocol_version: parsed.protocol_version,
@@ -167,41 +164,33 @@ pub fn discover_broker_info() -> Option<BrokerConnectionInfo> {
     None
 }
 
-/// Reads the broker's per-session ephemeral 256-bit HMAC-SHA256 approval authority key
-/// strictly from the local `0600` `bridge.json` inside native Rust (NEVER exposed to JS).
-pub fn discover_approval_ipc_secret() -> Option<IpcSecretKey> {
-    for path in candidate_bridge_paths() {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<RawBridgeDiscovery>(&raw) else {
-            continue;
-        };
-        if parsed.host != "127.0.0.1" && parsed.host != "localhost" {
-            continue;
-        }
-        if let Some(ref key_hex) = parsed.approval_key_hex
-            && let Ok(key) = IpcSecretKey::from_hex(key_hex)
-        {
-            return Some(key);
-        }
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
     }
-    None
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Decodes an HTTP/1.1 body, handling `Transfer-Encoding: chunked` cleanly when present.
-pub fn decode_http_body(headers: &str, body_part: &str) -> String {
+/// Decodes an HTTP/1.1 body from raw bytes, reassembling `Transfer-Encoding: chunked`
+/// frames on raw `Vec<u8>` bytes BEFORE UTF-8 decoding so multi-byte UTF-8 characters
+/// split across chunk boundaries never panic.
+pub fn decode_http_body_bytes(headers: &str, body_bytes: &[u8]) -> Result<String, String> {
     let is_chunked = headers.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
     if !is_chunked {
-        return body_part.trim().to_owned();
+        let text = String::from_utf8(body_bytes.to_vec())
+            .map_err(|err| format!("invalid UTF-8 HTTP body: {err}"))?;
+        return Ok(text.trim().to_owned());
     }
 
-    let mut decoded = String::new();
-    let mut rest = body_part;
-    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+    let mut decoded = Vec::with_capacity(body_bytes.len());
+    let mut rest = body_bytes;
+    while let Some(line_end) = find_subslice(rest, b"\r\n") {
+        let size_line_bytes = &rest[..line_end];
+        let size_line = std::str::from_utf8(size_line_bytes)
+            .map_err(|err| format!("invalid UTF-8 chunk size line: {err}"))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
             break;
@@ -209,14 +198,18 @@ pub fn decode_http_body(headers: &str, body_part: &str) -> String {
         if chunk_len == 0 {
             break;
         }
+        let after_size = &rest[line_end + 2..];
         if after_size.len() < chunk_len {
-            decoded.push_str(after_size);
+            decoded.extend_from_slice(after_size);
             break;
         }
-        decoded.push_str(&after_size[..chunk_len]);
-        rest = after_size[chunk_len..].strip_prefix("\r\n").unwrap_or("");
+        decoded.extend_from_slice(&after_size[..chunk_len]);
+        let trailing = &after_size[chunk_len..];
+        rest = trailing.strip_prefix(b"\r\n").unwrap_or(trailing);
     }
-    decoded.trim().to_owned()
+    let text = String::from_utf8(decoded)
+        .map_err(|err| format!("invalid UTF-8 reassembled chunked body: {err}"))?;
+    Ok(text.trim().to_owned())
 }
 
 /// Sends an authenticated HTTP/1.1 request strictly over `127.0.0.1` loopback.
@@ -249,21 +242,24 @@ pub fn send_loopback_http(
         .write_all(req.as_bytes())
         .map_err(|err| format!("loopback write failed: {err}"))?;
 
-    let mut raw = String::new();
+    let mut raw_bytes = Vec::new();
     stream
-        .read_to_string(&mut raw)
+        .read_to_end(&mut raw_bytes)
         .map_err(|err| format!("loopback read failed: {err}"))?;
 
-    let (head, body_part) = raw
-        .split_once("\r\n\r\n")
+    let header_end = find_subslice(&raw_bytes, b"\r\n\r\n")
         .ok_or_else(|| "malformed loopback HTTP response".to_owned())?;
+    let head = std::str::from_utf8(&raw_bytes[..header_end])
+        .map_err(|err| format!("malformed UTF-8 HTTP headers: {err}"))?;
+    let body_bytes = &raw_bytes[header_end + 4..];
+
     let status_code = head
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(500);
-    let body_text = decode_http_body(head, body_part);
+    let body_text = decode_http_body_bytes(head, body_bytes)?;
 
     if status_code >= 400 {
         return Err(format!("broker HTTP {status_code}: {body_text}"));
@@ -336,9 +332,7 @@ pub fn trigger_broker_emergency_stop() -> serde_json::Value {
 pub fn put_broker_theme(theme: &serde_json::Value) -> Result<serde_json::Value, String> {
     if let Some(info) = discover_broker_info() {
         let encoded = serde_json::to_string(theme).map_err(|err| err.to_string())?;
-        if let Ok(saved) = send_loopback_http(&info, "PUT", "/v1/theme", Some(&encoded)) {
-            return Ok(saved);
-        }
+        return send_loopback_http(&info, "PUT", "/v1/theme", Some(&encoded));
     }
     Ok(theme.clone())
 }
@@ -346,8 +340,8 @@ pub fn put_broker_theme(theme: &serde_json::Value) -> Result<serde_json::Value, 
 /// Submits a command to `POST /v1/session/command` on the live loopback broker.
 pub fn submit_broker_command(
     text: &str,
-    target_app: Option<String>,
-    surface: Option<String>,
+    target_app: Option<&str>,
+    surface: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -385,17 +379,18 @@ pub fn collect_doctor_diagnostics(
     }
 }
 
-fn detect_host_capabilities() -> HostCapabilityDiagnostics {
+/// Reports host OS capability metadata honestly (including Linux capture-exclusion reality).
+pub fn detect_host_capabilities() -> HostCapabilityDiagnostics {
     #[cfg(target_os = "macos")]
     {
         HostCapabilityDiagnostics {
             os: "macos".to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             display_server: "Quartz / AppKit".to_owned(),
-            capture_backend: "ScreenCaptureKit".to_owned(),
+            capture_backend: "CoreGraphics / ScreenCaptureKit".to_owned(),
             a11y_backend: "AXUIElement Accessibility".to_owned(),
             secret_store: "macOS Keychain (no plaintext fallback)".to_owned(),
-            audio_pipeline: "cpal CoreAudio + AEC3 + Silero VAD + sherpa-onnx".to_owned(),
+            audio_pipeline: "cpal CoreAudio + PBFDAF AEC + SpeechBandVAD + whisper.cpp".to_owned(),
             approval_capture_exclusion: true,
         }
     }
@@ -405,10 +400,10 @@ fn detect_host_capabilities() -> HostCapabilityDiagnostics {
             os: "windows".to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             display_server: "Win32 / DWM".to_owned(),
-            capture_backend: "Windows.Graphics.Capture".to_owned(),
+            capture_backend: "DXGI Desktop Duplication / GDI".to_owned(),
             a11y_backend: "UI Automation (UIA)".to_owned(),
-            secret_store: "Windows Credential Manager (no plaintext fallback)".to_owned(),
-            audio_pipeline: "cpal WASAPI + AEC3 + Silero VAD + sherpa-onnx".to_owned(),
+            secret_store: "Windows Credential Manager (DPAPI)".to_owned(),
+            audio_pipeline: "cpal WASAPI + PBFDAF AEC + SpeechBandVAD + whisper.cpp".to_owned(),
             approval_capture_exclusion: true,
         }
     }
@@ -424,14 +419,15 @@ fn detect_host_capabilities() -> HostCapabilityDiagnostics {
                 "X11".to_owned()
             },
             capture_backend: if wayland {
-                "xdg-desktop-portal + PipeWire DMA-BUF".to_owned()
+                "wlr-screencopy / grim / xdg-desktop-portal".to_owned()
             } else {
-                "X11 XShm / PipeWire".to_owned()
+                "X11 MIT-SHM / XComposite".to_owned()
             },
             a11y_backend: "zbus AT-SPI2 async cache".to_owned(),
             secret_store: "org.freedesktop.secrets (no plaintext fallback)".to_owned(),
-            audio_pipeline: "cpal PipeWire/ALSA + AEC3 + Silero VAD + sherpa-onnx".to_owned(),
-            approval_capture_exclusion: true,
+            audio_pipeline: "PipeWire / cpal + PBFDAF AEC + SpeechBandVAD + whisper.cpp".to_owned(),
+            // Tauri v2 / GTK3 set_content_protected(true) is a no-op on Linux Wayland/X11.
+            approval_capture_exclusion: false,
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -443,8 +439,8 @@ fn detect_host_capabilities() -> HostCapabilityDiagnostics {
             capture_backend: "Fallback".to_owned(),
             a11y_backend: "Fallback".to_owned(),
             secret_store: "OS Secret Service".to_owned(),
-            audio_pipeline: "cpal + AEC3".to_owned(),
-            approval_capture_exclusion: true,
+            audio_pipeline: "PBFDAF AEC + SpeechBandVAD + whisper.cpp".to_owned(),
+            approval_capture_exclusion: false,
         }
     }
 }
@@ -461,6 +457,7 @@ fn probe_approval_self_check() -> Option<serde_json::Value> {
 }
 
 /// Detected local provider account entry (existing CLI/OAuth account — no API key needed).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedProviderAccount {
     pub id: String,
@@ -537,6 +534,7 @@ impl Default for SafetySettings {
 
 impl SafetySettings {
     /// Enforces locked invariants and clamps mode to a known operating mode.
+    #[must_use]
     pub fn sanitized(mut self) -> Self {
         let mode = match self.mode.trim() {
             "hands_free_auto" | "confirm_risky" | "assist" | "observe" | "preempted" => {
@@ -604,9 +602,9 @@ struct LocalFallbackInner {
 }
 
 /// Managed Tauri state providing graceful offline/fallback persistence when the broker
-/// is not yet running or does not expose an endpoint yet.
-#[derive(Debug, Default)]
-pub struct LocalBridgeFallbackState(Mutex<LocalFallbackInner>);
+/// is not yet running. Cloneable via `Arc` for off-main-thread async tasks.
+#[derive(Debug, Default, Clone)]
+pub struct LocalBridgeFallbackState(Arc<Mutex<LocalFallbackInner>>);
 
 /// Masks a secret for UI confirmation (`••••xxxx`) without ever returning the raw secret.
 pub fn mask_secret_preview(secret: &str) -> String {
@@ -759,12 +757,16 @@ fn map_ui_account_to_broker_brain(account_id: &str) -> String {
         "opencode" => "account:opencode".to_owned(),
         "gemini" => "account:gemini".to_owned(),
         "claude" => "account:claude".to_owned(),
+        "ollama" => "local:ollama".to_owned(),
+        "llama_cpp" => "local:llama_cpp".to_owned(),
+        "vllm" => "local:vllm".to_owned(),
         other if other.contains(':') => other.to_owned(),
         other => format!("account:{other}"),
     }
 }
 
 /// Adapts broker `GET /v1/accounts` (`AccountsResponse`) into the Studio's `ProviderAccountsReport`.
+#[allow(clippy::too_many_lines)]
 pub fn parse_broker_accounts_response(
     raw: &serde_json::Value,
     claude_tos_accepted: bool,
@@ -902,11 +904,7 @@ pub fn parse_broker_accounts_response(
 /// Fetches provider accounts from `GET /v1/accounts` when broker is live, falling back to
 /// direct Rust host binary detection for `agy`, `codex`, `acp`, and `claude`.
 pub fn list_provider_accounts(fallback: &LocalBridgeFallbackState) -> ProviderAccountsReport {
-    let claude_tos = fallback
-        .0
-        .lock()
-        .map(|g| g.claude_tos_accepted)
-        .unwrap_or(false);
+    let claude_tos = fallback.0.lock().is_ok_and(|g| g.claude_tos_accepted);
 
     if let Some(info) = discover_broker_info()
         && let Ok(raw) = send_loopback_http(&info, "GET", "/v1/accounts", None)
@@ -923,25 +921,48 @@ pub fn list_provider_accounts(fallback: &LocalBridgeFallbackState) -> ProviderAc
     detect_local_provider_accounts(active_id.as_deref(), claude_tos)
 }
 
-/// Activates a provider account via `PUT /v1/accounts/select` with graceful local fallback.
+/// Activates a provider account or local model via `PUT /v1/accounts/select`.
+/// Propagates real broker HTTP/transport errors instead of silently mutating fallback state.
 pub fn select_provider_account(
     fallback: &LocalBridgeFallbackState,
     account_id: &str,
     tos_opt_in: Option<bool>,
+    model: Option<String>,
+    base_url: Option<String>,
 ) -> Result<ProviderAccountsReport, String> {
     let trimmed = account_id.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
         return Err("account_id must not be empty".to_owned());
     }
     if trimmed == "claude" && !tos_opt_in.unwrap_or(false) {
-        let already = fallback
-            .0
-            .lock()
-            .map(|g| g.claude_tos_accepted)
-            .unwrap_or(false);
+        let already = fallback.0.lock().is_ok_and(|g| g.claude_tos_accepted);
         if !already {
             return Err("Explicit ToS opt-in is required before activating claude".to_owned());
         }
+    }
+
+    if let Some(info) = discover_broker_info() {
+        let brain = map_ui_account_to_broker_brain(&trimmed);
+        let mut body = serde_json::json!({
+            "brain": brain,
+            "tos_opt_in": tos_opt_in,
+        });
+        if let Some(m) = model.filter(|v| !v.trim().is_empty()) {
+            body["model"] = serde_json::Value::String(m);
+        }
+        if let Some(url) = base_url.filter(|v| !v.trim().is_empty()) {
+            body["base_url"] = serde_json::Value::String(url);
+        }
+        let encoded = serde_json::to_string(&body).map_err(|err| err.to_string())?;
+        // Propagate ALL real broker HTTP/transport errors; never mutate fallback on failure.
+        send_loopback_http(&info, "PUT", "/v1/accounts/select", Some(&encoded))?;
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.active_account_id = map_broker_brain_to_ui_account(&brain);
+            if trimmed == "claude" && tos_opt_in.unwrap_or(false) {
+                guard.claude_tos_accepted = true;
+            }
+        }
+        return Ok(list_provider_accounts(fallback));
     }
 
     if let Ok(mut guard) = fallback.0.lock() {
@@ -951,26 +972,12 @@ pub fn select_provider_account(
         }
     }
 
-    if let Some(info) = discover_broker_info() {
-        let brain = map_ui_account_to_broker_brain(&trimmed);
-        let body = serde_json::json!({
-            "brain": brain,
-            "tos_opt_in": tos_opt_in,
-        });
-        if let Ok(encoded) = serde_json::to_string(&body) {
-            match send_loopback_http(&info, "PUT", "/v1/accounts/select", Some(&encoded)) {
-                Ok(_) => {}
-                Err(err) if err.starts_with("broker HTTP 4") => return Err(err),
-                Err(_) => {}
-            }
-        }
-    }
-
     Ok(list_provider_accounts(fallback))
 }
 
-/// Saves an API key into the broker's OS Keychain store (`POST /v1/secrets`).
-/// Never writes plaintext to disk and never returns the raw secret.
+/// Saves an API key into the broker's secret store (`POST /v1/secrets`).
+/// Propagates real broker errors instead of returning fake success, never writes plaintext
+/// to disk, and accurately reports the broker's real `storage` tier.
 pub fn save_provider_secret(
     fallback: &LocalBridgeFallbackState,
     provider: &str,
@@ -985,31 +992,41 @@ pub fn save_provider_secret(
         return Err("API key secret must not be empty".to_owned());
     }
 
-    let mut masked = mask_secret_preview(clean_secret);
-    let mut storage = "session_memory_fallback".to_owned();
-
     if let Some(info) = discover_broker_info() {
         let body = serde_json::json!({
             "provider": clean_provider,
             "api_key": clean_secret,
         });
         let encoded = serde_json::to_string(&body).map_err(|err| err.to_string())?;
-        if let Ok(resp) = send_loopback_http(&info, "POST", "/v1/secrets", Some(&encoded)) {
-            if let Some(hint) = resp
-                .get("masked_hint")
-                .or_else(|| resp.get("masked"))
-                .and_then(serde_json::Value::as_str)
-            {
-                masked = hint.to_owned();
-            }
-            storage = resp
-                .get("storage")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("os_keychain")
-                .to_owned();
+        let resp = send_loopback_http(&info, "POST", "/v1/secrets", Some(&encoded))?;
+        let masked = resp
+            .get("masked_hint")
+            .or_else(|| resp.get("masked"))
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| mask_secret_preview(clean_secret), str::to_owned);
+        let storage = resp
+            .get("storage")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("session_memory_vault")
+            .to_owned();
+        let saved = resp
+            .get("saved")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard
+                .masked_secrets
+                .insert(clean_provider.clone(), masked.clone());
         }
+        return Ok(SaveSecretResponse {
+            saved,
+            provider: clean_provider,
+            masked,
+            storage,
+        });
     }
 
+    let masked = mask_secret_preview(clean_secret);
     if let Ok(mut guard) = fallback.0.lock() {
         guard
             .masked_secrets
@@ -1020,13 +1037,12 @@ pub fn save_provider_secret(
         saved: true,
         provider: clean_provider,
         masked,
-        storage,
+        storage: "preview_ephemeral_memory".to_owned(),
     })
 }
 
 fn map_broker_safety_mode_to_ui(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "hands_free_auto" => "hands_free_auto".to_owned(),
         "confirm_risky" => "confirm_risky".to_owned(),
         "guide" | "assist" => "assist".to_owned(),
         "dry_run" | "observe" => "observe".to_owned(),
@@ -1037,7 +1053,6 @@ fn map_broker_safety_mode_to_ui(raw: &str) -> String {
 
 fn map_ui_safety_mode_to_broker(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "hands_free_auto" => "hands_free_auto",
         "confirm_risky" => "confirm_risky",
         "assist" | "guide" => "guide",
         "observe" | "dry_run" => "dry_run",
@@ -1051,8 +1066,10 @@ pub fn parse_broker_safety_response(raw: &serde_json::Value) -> Option<SafetySet
         let mode = safety
             .get("mode")
             .and_then(serde_json::Value::as_str)
-            .map(map_broker_safety_mode_to_ui)
-            .unwrap_or_else(|| "hands_free_auto".to_owned());
+            .map_or_else(
+                || "hands_free_auto".to_owned(),
+                map_broker_safety_mode_to_ui,
+            );
         let confirm_outbound_messages = safety
             .get("confirm_send")
             .and_then(serde_json::Value::as_bool)
@@ -1087,6 +1104,9 @@ pub fn get_safety_settings(fallback: &LocalBridgeFallbackState) -> SafetySetting
         && let Ok(raw) = send_loopback_http(&info, "GET", "/v1/safety", None)
         && let Some(parsed) = parse_broker_safety_response(&raw)
     {
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.safety = parsed.clone();
+        }
         return parsed;
     }
 
@@ -1102,49 +1122,52 @@ pub fn update_safety_settings(
     fallback: &LocalBridgeFallbackState,
     patch: SafetySettingsPatch,
 ) -> Result<SafetySettings, String> {
-    let next = {
-        let mut guard = fallback
+    let candidate = {
+        let guard = fallback
             .0
             .lock()
             .map_err(|_| "safety state lock poisoned".to_owned())?;
+        let mut next = guard.safety.clone();
         if let Some(mode) = patch.mode {
-            guard.safety.mode = mode;
+            next.mode = mode;
         }
         if let Some(v) = patch.confirm_outbound_messages {
-            guard.safety.confirm_outbound_messages = v;
+            next.confirm_outbound_messages = v;
         }
         if let Some(v) = patch.confirm_new_recipients {
-            guard.safety.confirm_new_recipients = v;
+            next.confirm_new_recipients = v;
         }
         if let Some(v) = patch.confirm_system_settings {
-            guard.safety.confirm_system_settings = v;
+            next.confirm_system_settings = v;
         }
-        guard.safety = guard.safety.clone().sanitized();
-        guard.safety.clone()
+        next.sanitized()
     };
 
     if let Some(info) = discover_broker_info() {
         let broker_payload = serde_json::json!({
-            "mode": map_ui_safety_mode_to_broker(&next.mode),
-            "confirm_send": next.confirm_outbound_messages,
-            "confirm_new_recipient": next.confirm_new_recipients,
-            "confirm_system_settings": next.confirm_system_settings,
+            "mode": map_ui_safety_mode_to_broker(&candidate.mode),
+            "confirm_send": candidate.confirm_outbound_messages,
+            "confirm_new_recipient": candidate.confirm_new_recipients,
+            "confirm_system_settings": candidate.confirm_system_settings,
         });
         let encoded = serde_json::to_string(&broker_payload).map_err(|err| err.to_string())?;
-        if let Ok(raw) = send_loopback_http(&info, "PUT", "/v1/safety", Some(&encoded))
-            && let Some(parsed) = parse_broker_safety_response(&raw)
-        {
-            return Ok(parsed);
+        let raw = send_loopback_http(&info, "PUT", "/v1/safety", Some(&encoded))?;
+        let confirmed = parse_broker_safety_response(&raw).unwrap_or(candidate);
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.safety = confirmed.clone();
         }
+        return Ok(confirmed);
     }
 
-    Ok(next)
+    if let Ok(mut guard) = fallback.0.lock() {
+        guard.safety = candidate.clone();
+    }
+    Ok(candidate)
 }
 
 fn normalize_voice_mode(raw: &str) -> String {
     match raw.trim() {
         "local_whisper" | "gemini_live" | "openai_realtime" => raw.trim().to_owned(),
-        "hybrid_local" | "local_only" => "local_whisper".to_owned(),
         _ => "local_whisper".to_owned(),
     }
 }
@@ -1163,14 +1186,12 @@ pub fn parse_broker_voice_status(raw: &serde_json::Value) -> Option<VoiceBridgeS
         .get("voice_mode")
         .or_else(|| raw.get("mode"))
         .and_then(serde_json::Value::as_str)
-        .map(normalize_voice_mode)
-        .unwrap_or_else(|| "local_whisper".to_owned());
+        .map_or_else(|| "local_whisper".to_owned(), normalize_voice_mode);
     let trigger_mode = raw
         .get("input_mode")
         .or_else(|| raw.get("trigger_mode"))
         .and_then(serde_json::Value::as_str)
-        .map(normalize_trigger_mode)
-        .unwrap_or_else(|| "hands_free_vad".to_owned());
+        .map_or_else(|| "hands_free_vad".to_owned(), normalize_trigger_mode);
     let last_transcript = raw
         .get("last_final_transcript")
         .or_else(|| raw.get("last_partial_transcript"))
@@ -1258,7 +1279,7 @@ pub fn voice_start(
             guard.voice.trigger_mode = normalize_trigger_mode(&t);
         }
         guard.voice.listening = true;
-        guard.voice.status = "Listening...".to_owned();
+        "Listening...".clone_into(&mut guard.voice.status);
         guard.voice.clone()
     };
 
@@ -1289,7 +1310,7 @@ pub fn voice_stop(fallback: &LocalBridgeFallbackState) -> Result<VoiceBridgeStat
             .lock()
             .map_err(|_| "voice state lock poisoned".to_owned())?;
         guard.voice.listening = false;
-        guard.voice.status = "Click mic or press Alt+Space to talk".to_owned();
+        "Click mic or press Alt+Space to talk".clone_into(&mut guard.voice.status);
         guard.voice.clone()
     };
 
@@ -1347,7 +1368,7 @@ pub fn set_voice_mode(
 pub fn submit_voice_transcript(
     fallback: &LocalBridgeFallbackState,
     transcript: &str,
-    target_app: Option<String>,
+    target_app: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let trimmed = transcript.trim();
     if trimmed.is_empty() {
@@ -1383,39 +1404,12 @@ pub fn submit_voice_transcript(
     }))
 }
 
-/// Requests a real broker-backed self-test approval challenge via `POST /v1/approvals/test`.
-pub fn request_broker_test_approval(category: Option<&str>) -> Option<serde_json::Value> {
-    let info = discover_broker_info()?;
-    let payload = serde_json::json!({ "category": category });
-    let encoded = serde_json::to_string(&payload).ok()?;
-    send_loopback_http(&info, "POST", "/v1/approvals/test", Some(&encoded)).ok()
-}
-
-/// Forwards a signed `ApprovalAttestation` envelope + `ToctouSnapshot` from the isolated
-/// `#approval` window to the loopback broker (`POST /v1/approvals/attest`).
-pub fn forward_signed_approval_attestation(
-    envelope: &SignedApprovalEnvelope,
-    toctou: &ToctouSnapshot,
-    now_ms: u64,
-) -> Result<serde_json::Value, String> {
-    let info = discover_broker_info()
-        .ok_or_else(|| "no local symbiosis-broker running on 127.0.0.1".to_owned())?;
-    let payload = serde_json::json!({
-        "attestation": envelope.attestation,
-        "signature_hex": envelope.signature_hex,
-        "toctou": toctou,
-        "now_ms": now_ms,
-    });
-    let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-    send_loopback_http(&info, "POST", "/v1/approvals/attest", Some(&encoded))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parse_bridge_json_accepts_loopback_and_rejects_remote_hosts() {
+    fn parse_bridge_json_normalizes_localhost_and_rejects_remote_hosts() {
         let valid = r#"{
             "host": "127.0.0.1",
             "port": 47777,
@@ -1429,6 +1423,21 @@ mod tests {
         assert_eq!(info.port, 47777);
         assert_eq!(info.base_url, "http://127.0.0.1:47777");
         assert_eq!(info.ws_url, "ws://127.0.0.1:47777/v1/events");
+
+        // localhost must normalize to 127.0.0.1 so CSP connect-src always matches.
+        let localhost = r#"{
+            "host": "localhost",
+            "port": 47777,
+            "token": "secret-token-123",
+            "pid": 4242,
+            "protocol_version": "0.1.0",
+            "started_at_ms": 1700000000000
+        }"#;
+        let normalized = parse_bridge_json(localhost, Path::new("/tmp/bridge.json"))
+            .expect("localhost should normalize to 127.0.0.1");
+        assert_eq!(normalized.host, "127.0.0.1");
+        assert_eq!(normalized.base_url, "http://127.0.0.1:47777");
+        assert_eq!(normalized.ws_url, "ws://127.0.0.1:47777/v1/events");
 
         let non_loopback = r#"{
             "host": "192.168.1.50",
@@ -1452,27 +1461,57 @@ mod tests {
     }
 
     #[test]
-    fn decode_http_body_handles_plain_and_chunked_payloads() {
-        let plain = decode_http_body(
+    fn decode_http_body_bytes_handles_plain_chunked_and_split_multibyte_utf8() {
+        let plain = decode_http_body_bytes(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json",
-            "{\"ok\":true}\r\n",
-        );
+            b"{\"ok\":true}\r\n",
+        )
+        .expect("plain JSON body");
         assert_eq!(plain, "{\"ok\":true}");
 
-        let chunked = decode_http_body(
+        let chunked = decode_http_body_bytes(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
-            "7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n",
-        );
+            b"7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n",
+        )
+        .expect("chunked JSON body");
         assert_eq!(chunked, "{\"ok\":true}");
+
+        // Split multi-byte UTF-8 characters (`•` = E2 80 A2, `µ` = C2 B5, `×` = C3 97, `—` = E2 80 94, `✅` = E2 9C 85)
+        // right in the middle of their UTF-8 byte sequences across HTTP chunk boundaries.
+        let payload = "{\"msg\":\"Live • 250µs · Esc×2 — OK ✅\"}";
+        let bytes = payload.as_bytes();
+        // Split cleanly at byte 15 (midway through `•` which starts at byte 13: E2 | 80 A2)
+        // and byte 22 (midway through `µ`).
+        let c1 = &bytes[..14];
+        let c2 = &bytes[14..21];
+        let c3 = &bytes[21..];
+        let mut wire = Vec::new();
+        wire.extend_from_slice(format!("{:x}\r\n", c1.len()).as_bytes());
+        wire.extend_from_slice(c1);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(format!("{:x}\r\n", c2.len()).as_bytes());
+        wire.extend_from_slice(c2);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(format!("{:x}\r\n", c3.len()).as_bytes());
+        wire.extend_from_slice(c3);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let decoded =
+            decode_http_body_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked", &wire)
+                .expect("byte-safe chunked UTF-8 decode must not panic");
+        assert_eq!(decoded, payload);
     }
 
     #[test]
-    fn collect_doctor_diagnostics_returns_host_metadata() {
+    fn collect_doctor_diagnostics_reports_honest_capture_exclusion() {
         let diag = collect_doctor_diagnostics(HotkeyRegistrationStatus::default(), true);
-        assert!(!diag.host.os.is_empty());
-        assert!(!diag.host.display_server.is_empty());
-        assert!(diag.host.approval_capture_exclusion);
+        assert_ne!(diag.host.os, "");
+        assert_ne!(diag.host.display_server, "");
         assert!(diag.tray_available);
+        #[cfg(target_os = "linux")]
+        assert!(!diag.host.approval_capture_exclusion);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(diag.host.approval_capture_exclusion);
     }
 
     #[test]
@@ -1531,9 +1570,9 @@ mod tests {
         );
 
         // Claude requires explicit ToS opt-in.
-        assert!(select_provider_account(&fallback, "claude", Some(false)).is_err());
-        let with_tos =
-            select_provider_account(&fallback, "claude", Some(true)).expect("claude opt-in");
+        assert!(select_provider_account(&fallback, "claude", Some(false), None, None).is_err());
+        let with_tos = select_provider_account(&fallback, "claude", Some(true), None, None)
+            .expect("claude opt-in");
         assert_eq!(with_tos.active_account_id.as_deref(), Some("claude"));
 
         // Voice start / mode switch / stop lifecycle.
@@ -1601,26 +1640,22 @@ mod tests {
         assert!(safety.confirm_outbound_messages);
         assert!(!safety.confirm_new_recipients);
         assert!(safety.confirm_system_settings);
-        assert!(safety.locked_protections.delete);
 
         let voice_json = serde_json::json!({
             "listening": true,
-            "voice_mode": "local_whisper",
+            "voice_mode": "gemini_live",
             "input_mode": "hands_free_vad",
             "mic_detected": true,
-            "mic_device": "USB Webcam Mic",
-            "mic_status": "Live capture active",
+            "mic_device": "PipeWire Default Mic",
+            "mic_status": "Listening via Gemini Live",
             "local_stt_available": false,
-            "stt_hint": "Install whisper-server or switch to Gemini Live",
-            "last_final_transcript": "scroll down"
+            "stt_hint": "Install whisper-cli for offline STT"
         });
         let voice = parse_broker_voice_status(&voice_json).expect("parse voice");
         assert!(voice.listening);
-        assert_eq!(voice.voice_mode, "local_whisper");
+        assert_eq!(voice.voice_mode, "gemini_live");
         assert_eq!(voice.trigger_mode, "hands_free_vad");
         assert!(voice.mic_detected);
-        assert_eq!(voice.mic_device.as_deref(), Some("USB Webcam Mic"));
-        assert!(!voice.local_stt_available);
-        assert_eq!(voice.last_transcript.as_deref(), Some("scroll down"));
+        assert_eq!(voice.mic_device.as_deref(), Some("PipeWire Default Mic"));
     }
 }

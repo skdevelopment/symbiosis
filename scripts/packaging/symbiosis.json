@@ -1,4 +1,5 @@
 {
+  "##": "TEMPLATE MANIFEST: Replace REPLACE_WITH_WINDOWS_X86_64_SHA256 from the GitHub Release SHA256SUMS.txt (auto-updated via Scoop autoupdate when published to a bucket) before running `scoop install`.",
   "version": "0.1.0",
   "description": "Cross-platform, security-hardened voice-and-screen computer-use desktop agent",
   "homepage": "https://github.com/skdevelopment/symbiosis",
@@ -14,6 +15,9 @@
     "symbiosis-broker.exe",
     "symbiosis-approval.exe",
     "symbiosis-supervisor.exe"
+  ],
+  "notes": [
+    "Template manifest: ensure 'hash' matches SHA256SUMS.txt from the GitHub Release before installing."
   ],
   "checkver": {
     "github": "https://github.com/skdevelopment/symbiosis"

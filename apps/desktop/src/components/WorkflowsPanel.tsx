@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Play, Plus, Tag, CheckCircle2, X } from "lucide-react";
 import type {
   CreateWorkflowRequest,
@@ -31,6 +31,15 @@ export function WorkflowsPanel({
   const [scopeSummary, setScopeSummary] = useState("Active app · bounded by user ScopeGuard");
   const [saving, setSaving] = useState(false);
   const [lastTriggeredId, setLastTriggeredId] = useState<string | null>(null);
+  const triggerTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (triggerTimerRef.current !== null) {
+        window.clearTimeout(triggerTimerRef.current);
+      }
+    };
+  }, []);
 
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
   const cardBg = isLight
@@ -86,7 +95,13 @@ export function WorkflowsPanel({
   const handleRun = async (wf: WorkflowDefinition) => {
     setLastTriggeredId(wf.id);
     await onTriggerWorkflow(wf);
-    window.setTimeout(() => setLastTriggeredId((cur) => (cur === wf.id ? null : cur)), 2400);
+    if (triggerTimerRef.current !== null) {
+      window.clearTimeout(triggerTimerRef.current);
+    }
+    triggerTimerRef.current = window.setTimeout(() => {
+      triggerTimerRef.current = null;
+      setLastTriggeredId((cur) => (cur === wf.id ? null : cur));
+    }, 2400);
   };
 
   return (
@@ -106,7 +121,7 @@ export function WorkflowsPanel({
           className="flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition"
           style={{
             backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-            color: "var(--lg-accent)",
+            color: "var(--lg-accent-ink)",
           }}
         >
           {creating ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
@@ -228,7 +243,7 @@ export function WorkflowsPanel({
                   ? {
                       borderColor: "var(--lg-accent)",
                       backgroundColor: "rgba(var(--lg-accent-rgb), 0.15)",
-                      color: "var(--lg-accent)",
+                      color: "var(--lg-accent-ink)",
                     }
                   : undefined
               }
@@ -274,7 +289,7 @@ export function WorkflowsPanel({
                 type="button"
                 onClick={() => void handleRun(wf)}
                 className="flex items-center gap-1.5 self-start rounded-full border border-current/15 px-3.5 py-1.5 text-xs font-medium transition hover:opacity-90"
-                style={{ color: "var(--lg-accent)" }}
+                style={{ color: "var(--lg-accent-ink)" }}
               >
                 {lastTriggeredId === wf.id ? (
                   <>

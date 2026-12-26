@@ -13,6 +13,7 @@ import type {
   PendingApprovalsResponse,
   ProviderAccountKind,
   ProviderAccountsReport,
+  ProviderKind,
   ProvidersResponse,
   ReplayResponse,
   ReplayStep,
@@ -34,12 +35,49 @@ import type {
 } from "../types";
 
 const PREVIEW_THEME_STORAGE_KEY = "symbiosis.studio.theme.v1";
+const THEME_SYNC_DEBOUNCE_MS = 120;
+const SSE_INITIAL_BACKOFF_MS = 500;
+const SSE_MAX_BACKOFF_MS = 10_000;
 
 export function isTauriRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
     "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>)
   );
+}
+
+/**
+ * Pure SSE frame parser handling both `\r\n\r\n` and `\n\n` delimiters and concatenating
+ * multi-line `data:` fields per the HTML EventSource specification.
+ */
+export function parseSseBuffer(buffer: string): {
+  events: BrokerStreamEvent[];
+  remainder: string;
+} {
+  const normalized = buffer.replace(/\r\n/g, "\n");
+  const frames = normalized.split("\n\n");
+  const remainder = frames.pop() ?? "";
+  const events: BrokerStreamEvent[] = [];
+
+  for (const frame of frames) {
+    const dataLines: string[] = [];
+    for (const line of frame.split("\n")) {
+      if (line.startsWith("data:")) {
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const raw = dataLines.join("\n").trim();
+    if (!raw) continue;
+    try {
+      events.push(JSON.parse(raw) as BrokerStreamEvent);
+    } catch {
+      // ignore malformed JSON frames
+    }
+  }
+
+  return { events, remainder };
 }
 
 function loadPreviewTheme(): ThemeSpec {
@@ -128,7 +166,7 @@ function adaptBrokerAccountsResponse(
     return {
       ...base,
       binary: typeof entry?.id === "string" ? entry.id : base.binary,
-      detected: typeof entry?.available === "boolean" ? entry.available : base.detected,
+      detected: typeof entry?.available === "boolean" ? entry.available : false,
       binary_path: typeof entry?.binary_path === "string" ? entry.binary_path : null,
       active,
       tos_accepted: base.requires_tos_opt_in ? base.tos_accepted || active : true,
@@ -221,46 +259,49 @@ function adaptBrokerVoiceStatus(raw: Record<string, unknown>): VoiceBridgeState 
 function createDefaultProviderAccounts(): ProviderAccountsReport {
   return {
     active_account_id: "antigravity",
-    source: "local_probe",
+    source: "standalone_preview",
     accounts: [
       {
         id: "antigravity",
         name: "Antigravity",
         binary: "agy",
         detected: true,
-        binary_path: "/usr/local/bin/agy",
+        binary_path: "Preview Mock",
         active: true,
         requires_tos_opt_in: false,
         tos_accepted: true,
         tos_note: null,
-        description: "Use your signed-in Antigravity account directly — zero API key setup.",
-        badge: "Recommended",
+        description:
+          "Standalone Preview Mock — run `symbiosis up` + `npm run tauri:dev` to probe real host CLIs.",
+        badge: "Preview Mock",
       },
       {
         id: "codex",
         name: "ChatGPT / Codex",
         binary: "codex",
         detected: true,
-        binary_path: "/usr/local/bin/codex",
+        binary_path: "Preview Mock",
         active: false,
         requires_tos_opt_in: false,
         tos_accepted: true,
         tos_note: null,
-        description: "Use your ChatGPT subscription via the local sandboxed Codex app-server.",
-        badge: "Subscription",
+        description:
+          "Standalone Preview Mock — uses local sandboxed Codex app-server when broker is live.",
+        badge: "Preview Mock",
       },
       {
         id: "acp",
         name: "ACP Agent Bridge",
         binary: "acp",
         detected: true,
-        binary_path: "/usr/local/bin/acp",
+        binary_path: "Preview Mock",
         active: false,
         requires_tos_opt_in: false,
         tos_accepted: true,
         tos_note: null,
-        description: "Connect any Agent Client Protocol compatible account installed on your machine.",
-        badge: "Open Protocol",
+        description:
+          "Standalone Preview Mock — connects ACP-compatible accounts installed on your host.",
+        badge: "Preview Mock",
       },
       {
         id: "claude",
@@ -328,21 +369,21 @@ function createPreviewSnapshot(): {
     bind_policy: "127.0.0.1-only",
     capabilities: {
       target: "linux_wayland",
-      capture_backend: "xdg-desktop-portal + PipeWire DMA-BUF",
+      capture_backend: "wlr-screencopy / grim / xdg-desktop-portal",
       a11y_backend: "zbus AT-SPI2 async cache",
-      input_backend: "zwlr_virtual_pointer / libei",
+      input_backend: "zwlr_virtual_pointer / zwp_virtual_keyboard",
       background_bonus_backend: "AT-SPI2 Action / CDP",
       overlay_backend: "tiny-skia + wlr-layer-shell",
       secret_store_backend: "org.freedesktop.secrets (no plaintext fallback)",
       supports_foreground_control: true,
-      supports_approval_capture_exclusion: true,
+      supports_approval_capture_exclusion: false,
       rejects_plaintext_secret_fallback: true,
     },
     voice: {
       listening: false,
-      pipeline: "Local CPU Whisper ($0 Offline, Default) + AEC3 + Silero VAD",
+      pipeline: "Local CPU Whisper ($0 Offline) + PBFDAF AEC + SpeechBandVAD",
       voice_guard_armed: true,
-      waveform_bars: [16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18],
+      waveform_bars: [12, 16, 18, 14, 16, 20, 18, 14, 16, 18, 16, 14, 16, 18, 14, 12],
     },
     theme: toWireThemeSpec(theme),
     dynamic_island: {
@@ -350,14 +391,14 @@ function createPreviewSnapshot(): {
       surface: "foreground_primary",
       status_text: "Click mic or press Alt+Space to talk",
       voice_active: false,
-      waveform_bars: [16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18],
+      waveform_bars: [12, 16, 18, 14, 16, 20, 18, 14, 16, 18, 16, 14, 16, 18, 14, 12],
       preemption_hint: "Esc×2 <5ms",
     },
     spend: {
-      estimated_usd: 0.0042,
-      prompt_tokens: 1840,
-      completion_tokens: 162,
-      zero_token_decider_calls: 14,
+      estimated_usd: 0.0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      zero_token_decider_calls: 0,
     },
     pending_approval_count: 0,
   };
@@ -409,7 +450,7 @@ function createPreviewSnapshot(): {
           protocol: "gemini_generate_content",
           is_local: false,
           zero_data_retention: false,
-          default_model: "gemini-2.5-pro",
+          default_model: "gemini-2.5-flash-lite",
         },
         enabled: true,
         api_key_configured: false,
@@ -527,63 +568,6 @@ function createPreviewSnapshot(): {
           execution_ms: 0.8,
         },
       },
-      {
-        epoch: 103,
-        action_id: "act-103",
-        timestamp_ms: now - 4200,
-        app: "Slack",
-        surface: "background_best_effort",
-        action_summary: "Invoke 'Mark Thread Read' via AT-SPI Action bonus",
-        action_payload: {
-          kind: "a11y_action",
-          action: "press",
-          control_id: "ax-thread-read",
-          surface: "background_best_effort",
-        },
-        grounding_tier: "Tier 1 A11y",
-        risk_tier: "standard",
-        safety_verdict: "Allowed (BG best-effort bonus)",
-        masked_password_boxes: 0,
-        status: "Executed (BG Bonus)",
-        latency: {
-          capture_ms: 0.8,
-          vad_stt_ms: 11.2,
-          grounding_ms: 1.4,
-          planner_ms: 3.1,
-          safety_gate_ms: 0.2,
-          decider_ms: 8.4,
-          execution_ms: 0.8,
-        },
-      },
-      {
-        epoch: 104,
-        action_id: "act-104",
-        timestamp_ms: now - 1800,
-        app: "Mail",
-        surface: "foreground_primary",
-        action_summary: "Propose 'Send' to external recipient -> symbiosis-approval pill",
-        action_payload: {
-          kind: "click",
-          target_control: "button[name='Send']",
-          recipient: "finance@external.example",
-          requires_approval_dwell_ms: 350,
-          toctou_max_diff: 0.02,
-        },
-        grounding_tier: "Tier 2 System-1 Choice (p=0.96)",
-        risk_tier: "consequential",
-        safety_verdict: "Held for 350ms physical dwell + TOCTOU <= 2%",
-        masked_password_boxes: 0,
-        status: "Pending Approval Pill",
-        latency: {
-          capture_ms: 1.6,
-          vad_stt_ms: 16.4,
-          grounding_ms: 2.3,
-          planner_ms: 11.8,
-          safety_gate_ms: 0.3,
-          decider_ms: 36.8,
-          execution_ms: 0,
-        },
-      },
     ],
   };
 
@@ -619,36 +603,10 @@ function createPreviewSnapshot(): {
       scope_summary: "Browser (github.com), Terminal · read-only + cargo test",
       created_at_ms: now - 43200000,
     },
-    {
-      id: "wf-tab-cleanup",
-      name: "Quick Tab Cleanup",
-      voice_trigger: "Group research tabs and close duplicates",
-      tags: ["browser", "background"],
-      steps: [
-        "Enumerate open browser tabs via CDP/A11y",
-        "Detect exact duplicate URLs",
-        "Close duplicates with foreground fallback",
-      ],
-      surface: "background_best_effort",
-      max_risk_tier: "standard",
-      scope_summary: "Firefox / Chrome · best-effort CDP with foreground fallback",
-      created_at_ms: now - 12000000,
-    },
   ];
 
   const approvals: PendingApprovalsResponse = {
-    pending: [
-      {
-        action_id: "act-104",
-        summary: "Send email reply to external recipient in Mail",
-        target_window_id: "win-mail",
-        requires_scroll: false,
-        require_f8_2fa: false,
-        issued_at_ms: now - 1800,
-        expires_at_ms: now + 28200,
-        note: "Physical confirmation required in isolated symbiosis-approval pill",
-      },
-    ],
+    pending: [],
     api_approval_supported: false,
     security_notice:
       "Approvals are structurally read-only over HTTP/API and require physical confirmation in isolated symbiosis-approval.",
@@ -668,10 +626,26 @@ function createPreviewSnapshot(): {
   };
 }
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export class BrokerClient {
   private connection: BrokerConnectionInfo | null = null;
   private preview = createPreviewSnapshot();
   private previewSubscribers = new Set<(event: BrokerStreamEvent) => void>();
+  private themeSyncTimer: number | null = null;
 
   public isLive(): boolean {
     return this.connection !== null;
@@ -681,15 +655,7 @@ export class BrokerClient {
     return this.connection;
   }
 
-  public async connect(): Promise<{
-    live: boolean;
-    connection: BrokerConnectionInfo | null;
-    status: StatusResponse;
-    providers: ProvidersResponse;
-    replay: ReplayResponse;
-    workflows: WorkflowDefinition[];
-    approvals: PendingApprovalsResponse;
-  }> {
+  public async discoverConnection(): Promise<BrokerConnectionInfo | null> {
     let discovered: BrokerConnectionInfo | null = null;
 
     if (isTauriRuntime()) {
@@ -704,18 +670,38 @@ export class BrokerClient {
       const envUrl = import.meta.env.VITE_BROKER_URL as string | undefined;
       const envToken = import.meta.env.VITE_BROKER_TOKEN as string | undefined;
       if (envUrl && envToken) {
-        const parsed = new URL(envUrl);
-        discovered = {
-          host: parsed.hostname,
-          port: Number(parsed.port || 47777),
-          token: envToken,
-          base_url: envUrl.replace(/\/$/, ""),
-          ws_url: `${envUrl.replace(/^http/, "ws").replace(/\/$/, "")}/v1/events`,
-          protocol_version: "0.1.0",
-          pid: 0,
-        };
+        try {
+          const parsed = new URL(envUrl);
+          const host = parsed.hostname === "localhost" ? "127.0.0.1" : parsed.hostname;
+          const port = Number(parsed.port || 47777);
+          discovered = {
+            host,
+            port,
+            token: envToken,
+            base_url: `${parsed.protocol}//${host}:${port}`,
+            ws_url: `${parsed.protocol === "https:" ? "wss:" : "ws:"}//${host}:${port}/v1/events`,
+            protocol_version: "0.1.0",
+            pid: 0,
+          };
+        } catch {
+          discovered = null;
+        }
       }
     }
+
+    return discovered;
+  }
+
+  public async connect(): Promise<{
+    live: boolean;
+    connection: BrokerConnectionInfo | null;
+    status: StatusResponse;
+    providers: ProvidersResponse;
+    replay: ReplayResponse;
+    workflows: WorkflowDefinition[];
+    approvals: PendingApprovalsResponse;
+  }> {
+    const discovered = await this.discoverConnection();
 
     if (discovered) {
       try {
@@ -750,6 +736,13 @@ export class BrokerClient {
       workflows: this.preview.workflows,
       approvals: this.preview.approvals,
     };
+  }
+
+  public async fetchProviders(): Promise<ProvidersResponse> {
+    if (this.connection) {
+      return this.fetchJson<ProvidersResponse>("/v1/providers");
+    }
+    return this.preview.providers;
   }
 
   public async toggleNativeIsland(visible?: boolean): Promise<boolean | null> {
@@ -871,12 +864,11 @@ export class BrokerClient {
       hotkeys: {
         wayland_session: displayServer === "Wayland",
         summon_shortcut: "Alt+Space",
-        summon_registered: isTauriRuntime(),
+        summon_registered: false,
         emergency_stop_shortcut: "Alt+Shift+Escape",
-        emergency_stop_registered: isTauriRuntime(),
-        fallback_notice: isTauriRuntime()
-          ? null
-          : "Running in standalone browser preview; global OS hotkeys activate inside native Tauri desktop build.",
+        emergency_stop_registered: false,
+        fallback_notice:
+          "Running in standalone browser preview; global OS hotkeys activate inside native Tauri desktop builds (or via Wayland compositor shortcuts).",
       },
       tray_available: isTauriRuntime(),
       approval_self_check: {
@@ -893,33 +885,62 @@ export class BrokerClient {
     };
   }
 
-  public async saveTheme(theme: ThemeSpec): Promise<ThemeSpec> {
+  /**
+   * Saves the theme locally right away and debounces the single broker write (`120 ms`)
+   * without duplicating Tauri `sync_theme` + direct HTTP `PUT /v1/theme`.
+   */
+  public saveTheme(theme: ThemeSpec): Promise<ThemeSpec> {
     const wire = toWireThemeSpec(theme);
     savePreviewTheme(theme);
 
-    if (isTauriRuntime()) {
-      try {
-        await invoke("sync_theme", { theme: wire });
-      } catch {
-        // fallback to direct HTTP below
-      }
+    if (this.themeSyncTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.themeSyncTimer);
+      this.themeSyncTimer = null;
     }
 
-    if (this.connection) {
-      const saved = await this.fetchJson<WireThemeSpec>("/v1/theme", {
-        method: "PUT",
-        body: JSON.stringify(wire),
+    if (!isTauriRuntime() && !this.connection) {
+      this.preview.status = { ...this.preview.status, theme: wire };
+      this.emitPreview({
+        stream_event: "theme_updated",
+        theme: wire,
+        timestamp_ms: Date.now(),
       });
-      return fromWireThemeSpec(saved, theme.secondaryHex);
+      return Promise.resolve(theme);
     }
 
-    this.preview.status = { ...this.preview.status, theme: wire };
-    this.emitPreview({
-      stream_event: "theme_updated",
-      theme: wire,
-      timestamp_ms: Date.now(),
+    return new Promise((resolve) => {
+      const flush = async () => {
+        this.themeSyncTimer = null;
+        if (isTauriRuntime()) {
+          try {
+            const saved = await invoke<WireThemeSpec>("sync_theme", { theme: wire });
+            resolve(fromWireThemeSpec(saved, theme.secondaryHex));
+            return;
+          } catch {
+            // fall through to direct HTTP only if Tauri invoke fails
+          }
+        }
+        if (this.connection) {
+          try {
+            const saved = await this.fetchJson<WireThemeSpec>("/v1/theme", {
+              method: "PUT",
+              body: JSON.stringify(wire),
+            });
+            resolve(fromWireThemeSpec(saved, theme.secondaryHex));
+            return;
+          } catch {
+            // keep local theme on transient broker error
+          }
+        }
+        resolve(theme);
+      };
+
+      if (typeof window !== "undefined") {
+        this.themeSyncTimer = window.setTimeout(() => void flush(), THEME_SYNC_DEBOUNCE_MS);
+      } else {
+        void flush();
+      }
     });
-    return theme;
   }
 
   public async saveProviders(update: UpdateProvidersRequest): Promise<ProvidersResponse> {
@@ -971,51 +992,43 @@ export class BrokerClient {
       }
     }
     if (this.connection) {
-      try {
-        const raw = await this.fetchJson<Record<string, unknown>>("/v1/accounts");
-        return adaptBrokerAccountsResponse(raw, this.preview.accounts);
-      } catch {
-        // fall through when broker predates /v1/accounts
-      }
+      const raw = await this.fetchJson<Record<string, unknown>>("/v1/accounts");
+      return adaptBrokerAccountsResponse(raw, this.preview.accounts);
     }
     return this.preview.accounts;
   }
 
+  /**
+   * Activates a provider account via `PUT /v1/accounts/select` and propagates real broker
+   * errors rather than silently mutating preview state.
+   */
   public async selectProviderAccount(
     accountId: ProviderAccountKind,
     tosOptIn?: boolean
   ): Promise<ProviderAccountsReport> {
     if (isTauriRuntime()) {
-      try {
-        return await invoke<ProviderAccountsReport>("select_provider_account", {
-          accountId,
-          tosOptIn: tosOptIn ?? null,
-        });
-      } catch (err) {
-        if (accountId === "claude" && !tosOptIn) {
-          throw err;
-        }
-      }
+      return invoke<ProviderAccountsReport>("select_provider_account", {
+        accountId,
+        tosOptIn: tosOptIn ?? null,
+        model: null,
+        baseUrl: null,
+      });
     }
     if (this.connection) {
-      try {
-        await this.fetchJson<Record<string, unknown>>("/v1/accounts/select", {
-          method: "PUT",
-          body: JSON.stringify({
-            brain: mapUiAccountToBrokerBrain(accountId),
-            tos_opt_in: tosOptIn ?? undefined,
-          }),
-        });
-        return await this.listProviderAccounts();
-      } catch (err) {
-        if (accountId === "claude" && !tosOptIn) {
-          throw err;
-        }
-        // fallback below
-      }
+      await this.fetchJson<Record<string, unknown>>("/v1/accounts/select", {
+        method: "PUT",
+        body: JSON.stringify({
+          brain: mapUiAccountToBrokerBrain(accountId),
+          tos_opt_in: tosOptIn ?? undefined,
+        }),
+      });
+      return this.listProviderAccounts();
     }
 
     const existing = this.preview.accounts.accounts.find((a) => a.id === accountId);
+    if (existing && !existing.detected) {
+      throw new Error(`${existing.name} (${existing.binary}) is not installed on this machine`);
+    }
     if (existing?.requires_tos_opt_in && !tosOptIn && !existing.tos_accepted) {
       throw new Error("Explicit ToS opt-in is required before activating claude");
     }
@@ -1026,13 +1039,78 @@ export class BrokerClient {
       accounts: this.preview.accounts.accounts.map((acc) => ({
         ...acc,
         active: acc.id === accountId,
-        tos_accepted:
-          acc.id === accountId && tosOptIn ? true : acc.tos_accepted,
+        tos_accepted: acc.id === accountId && tosOptIn ? true : acc.tos_accepted,
       })),
     };
     return this.preview.accounts;
   }
 
+  /**
+   * Routes local model selection (`Ollama`, `llama.cpp`, `vLLM`) through `PUT /v1/accounts/select`
+   * with `model` and `base_url` so the live broker persists `config.toml` and hot-reloads.
+   */
+  public async selectLocalModel(
+    backend: ProviderKind,
+    baseUrl: string,
+    model: string
+  ): Promise<{ accounts: ProviderAccountsReport; providers: ProvidersResponse }> {
+    const cleanUrl = baseUrl.trim();
+    const cleanModel = model.trim();
+    if (!cleanUrl || !cleanModel) {
+      throw new Error("Local model base URL and model name are required");
+    }
+    const brain = `local:${backend}`;
+
+    if (isTauriRuntime()) {
+      const accounts = await invoke<ProviderAccountsReport>("select_provider_account", {
+        accountId: brain,
+        tosOptIn: null,
+        model: cleanModel,
+        baseUrl: cleanUrl,
+      });
+      const providers = await this.fetchProviders();
+      return { accounts, providers };
+    }
+
+    if (this.connection) {
+      await this.fetchJson<Record<string, unknown>>("/v1/accounts/select", {
+        method: "PUT",
+        body: JSON.stringify({
+          brain,
+          model: cleanModel,
+          base_url: cleanUrl,
+        }),
+      });
+      const [accounts, providers] = await Promise.all([
+        this.listProviderAccounts(),
+        this.fetchProviders(),
+      ]);
+      return { accounts, providers };
+    }
+
+    const providers = await this.saveProviders({
+      active_planner: backend,
+      provider_updates: [
+        {
+          kind: backend,
+          base_url: cleanUrl,
+          default_model: cleanModel,
+          enabled: true,
+        },
+      ],
+    });
+    this.preview.accounts = {
+      ...this.preview.accounts,
+      active_account_id: null,
+      accounts: this.preview.accounts.accounts.map((acc) => ({ ...acc, active: false })),
+    };
+    return { accounts: this.preview.accounts, providers };
+  }
+
+  /**
+   * Saves a BYOK provider secret via `POST /v1/secrets`. Propagates real broker errors
+   * instead of swallowing failures and returns honest `storage` values.
+   */
   public async saveProviderSecret(
     provider: string,
     secret: string
@@ -1043,35 +1121,27 @@ export class BrokerClient {
     }
 
     if (isTauriRuntime()) {
-      try {
-        return await invoke<SaveSecretResponse>("save_provider_secret", {
-          provider,
-          secret: cleanSecret,
-        });
-      } catch {
-        // fall through
-      }
+      return invoke<SaveSecretResponse>("save_provider_secret", {
+        provider,
+        secret: cleanSecret,
+      });
     }
     if (this.connection) {
-      try {
-        const resp = await this.fetchJson<Record<string, unknown>>("/v1/secrets", {
-          method: "POST",
-          body: JSON.stringify({ provider, api_key: cleanSecret }),
-        });
-        return {
-          saved: Boolean(resp.saved ?? true),
-          provider: typeof resp.provider === "string" ? resp.provider : provider,
-          masked:
-            typeof resp.masked_hint === "string"
-              ? resp.masked_hint
-              : typeof resp.masked === "string"
-                ? resp.masked
-                : maskSecretPreview(cleanSecret),
-          storage: typeof resp.storage === "string" ? resp.storage : "os_keychain",
-        };
-      } catch {
-        // fallback to local preview when broker predates /v1/secrets
-      }
+      const resp = await this.fetchJson<Record<string, unknown>>("/v1/secrets", {
+        method: "POST",
+        body: JSON.stringify({ provider, api_key: cleanSecret }),
+      });
+      return {
+        saved: Boolean(resp.saved ?? true),
+        provider: typeof resp.provider === "string" ? resp.provider : provider,
+        masked:
+          typeof resp.masked_hint === "string"
+            ? resp.masked_hint
+            : typeof resp.masked === "string"
+              ? resp.masked
+              : maskSecretPreview(cleanSecret),
+        storage: typeof resp.storage === "string" ? resp.storage : "session_memory_vault",
+      };
     }
 
     const masked = maskSecretPreview(cleanSecret);
@@ -1091,7 +1161,7 @@ export class BrokerClient {
       saved: true,
       provider,
       masked,
-      storage: "os_keychain",
+      storage: "preview_ephemeral_memory",
     };
   }
 
@@ -1116,11 +1186,7 @@ export class BrokerClient {
 
   public async updateSafetySettings(patch: SafetySettingsPatch): Promise<SafetySettings> {
     if (isTauriRuntime()) {
-      try {
-        return await invoke<SafetySettings>("update_safety_settings", { patch });
-      } catch {
-        // fall through
-      }
+      return invoke<SafetySettings>("update_safety_settings", { patch });
     }
     const next: SafetySettings = {
       ...this.preview.safety,
@@ -1133,29 +1199,25 @@ export class BrokerClient {
       },
     };
     if (this.connection) {
-      try {
-        const brokerMode =
-          next.mode === "assist"
-            ? "guide"
-            : next.mode === "observe"
-              ? "dry_run"
-              : next.mode === "confirm_risky"
-                ? "confirm_risky"
-                : "hands_free_auto";
-        const saved = await this.fetchJson<Record<string, unknown>>("/v1/safety", {
-          method: "PUT",
-          body: JSON.stringify({
-            mode: brokerMode,
-            confirm_send: next.confirm_outbound_messages,
-            confirm_new_recipient: next.confirm_new_recipients,
-            confirm_system_settings: next.confirm_system_settings,
-          }),
-        });
-        this.preview.safety = adaptBrokerSafetyResponse(saved);
-        return this.preview.safety;
-      } catch {
-        // fallback to local preview state
-      }
+      const brokerMode =
+        next.mode === "assist"
+          ? "guide"
+          : next.mode === "observe"
+            ? "dry_run"
+            : next.mode === "confirm_risky"
+              ? "confirm_risky"
+              : "hands_free_auto";
+      const saved = await this.fetchJson<Record<string, unknown>>("/v1/safety", {
+        method: "PUT",
+        body: JSON.stringify({
+          mode: brokerMode,
+          confirm_send: next.confirm_outbound_messages,
+          confirm_new_recipient: next.confirm_new_recipients,
+          confirm_system_settings: next.confirm_system_settings,
+        }),
+      });
+      this.preview.safety = adaptBrokerSafetyResponse(saved);
+      return this.preview.safety;
     }
     this.preview.safety = next;
     this.preview.status = {
@@ -1220,6 +1282,7 @@ export class BrokerClient {
       voice_mode: voiceMode ?? this.preview.voice.voice_mode,
       trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
       listening: true,
+      last_transcript: null,
       status: "Listening...",
     };
     this.preview.status = {
@@ -1395,6 +1458,8 @@ export class BrokerClient {
       shown_at_ms: now,
       expires_at_ms: now + (payload.expires_in_ms ?? 30000),
       is_test: Boolean(payload.is_test),
+      broker_backed: Boolean(payload.broker_backed),
+      capture_excluded: false,
     };
     this.preview.activeApproval = challenge;
     return challenge;
@@ -1449,6 +1514,7 @@ export class BrokerClient {
       summary: spec.text,
       requires_scroll: spec.scroll,
       is_test: true,
+      broker_backed: false,
     });
   }
 
@@ -1470,6 +1536,17 @@ export class BrokerClient {
     }
 
     const active = this.preview.activeApproval;
+    if (approved && active?.broker_backed) {
+      throw new Error(
+        "Broker-backed approvals must be confirmed in the isolated native symbiosis-approval process"
+      );
+    }
+    if (approved && active && !active.toctou_fresh) {
+      throw new Error("confirm blocked: target screen changed since challenge was captured");
+    }
+    if (approved && active?.require_f8_2fa && !viaF8) {
+      throw new Error("confirm blocked: F8 hardware 2FA key required before approving");
+    }
     if (approved && dwellMs < 350) {
       throw new Error(`confirm blocked: arming dwell not yet met (${dwellMs} ms < 350 ms)`);
     }
@@ -1493,7 +1570,6 @@ export class BrokerClient {
       dwell_ms: dwellMs,
       via_f8: viaF8,
       timed_out: false,
-      signature_hex: `preview-hmac-${challengeId}`,
       forwarded_to_broker: false,
       message: approved
         ? `Allowed once after ${dwellMs} ms dwell${viaF8 ? " via F8" : ""}`
@@ -1663,12 +1739,15 @@ export class BrokerClient {
     };
   }
 
+  /**
+   * Triggers emergency stop without issuing duplicate Tauri + direct HTTP POSTs.
+   */
   public async emergencyStop(): Promise<StopResponse> {
     if (isTauriRuntime()) {
       try {
-        await invoke("emergency_stop");
+        return await invoke<StopResponse>("emergency_stop");
       } catch {
-        // continue with HTTP/preview stop
+        // fall through to direct HTTP only if Tauri invoke fails
       }
     }
     if (this.connection) {
@@ -1699,20 +1778,28 @@ export class BrokerClient {
   }
 
   /**
-   * Subscribes to real-time broker events via authenticated SSE (`GET /v1/events`) when
-   * connected, or drives smooth local waveform updates in standalone preview mode.
+   * Subscribes to real-time broker events via authenticated SSE (`GET /v1/events`) with
+   * cancellable exponential-backoff reconnect (`500 ms -> 10 s`) and live `bridge.json`
+   * rediscovery on broker restart/late start.
    */
-  public subscribeEvents(onEvent: (event: BrokerStreamEvent) => void): () => void {
-    const conn = this.connection;
-    if (!conn) {
+  public subscribeEvents(
+    onEvent: (event: BrokerStreamEvent) => void,
+    onConnectionChange?: (live: boolean, connection: BrokerConnectionInfo | null) => void
+  ): () => void {
+    const canDiscoverLive =
+      this.connection !== null ||
+      isTauriRuntime() ||
+      Boolean(import.meta.env.VITE_BROKER_URL && import.meta.env.VITE_BROKER_TOKEN);
+
+    if (!canDiscoverLive) {
       this.previewSubscribers.add(onEvent);
       let tick = 0;
       const timer = window.setInterval(() => {
         tick += 1;
         if (!this.preview.status.voice.listening) return;
-        const levels = Array.from({ length: 8 }, (_, idx) => {
-          const wave = Math.sin(tick * 0.55 + idx * 0.85) * 32 + 46;
-          return Math.round(Math.max(14, Math.min(96, wave)));
+        const levels = Array.from({ length: 16 }, (_, idx) => {
+          const wave = Math.sin(tick * 0.55 + idx * 0.6) * 28 + 44;
+          return Math.round(Math.max(12, Math.min(92, wave)));
         });
         onEvent({
           stream_event: "waveform",
@@ -1729,43 +1816,76 @@ export class BrokerClient {
     }
 
     const controller = new AbortController();
-    void (async () => {
-      try {
-        const res = await fetch(`${conn.base_url}/v1/events`, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${conn.token}`,
-            Accept: "text/event-stream",
-          },
-          signal: controller.signal,
-        });
-        if (!res.ok || !res.body) return;
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
+    let backoffMs = SSE_INITIAL_BACKOFF_MS;
+    let wasLive = this.connection !== null;
 
-        while (!controller.signal.aborted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split("\n\n");
-          buffer = frames.pop() ?? "";
-          for (const frame of frames) {
-            const dataLine = frame
-              .split("\n")
-              .find((line) => line.startsWith("data:"));
-            if (!dataLine) continue;
-            const raw = dataLine.slice(5).trim();
-            if (!raw) continue;
-            try {
-              onEvent(JSON.parse(raw) as BrokerStreamEvent);
-            } catch {
-              // ignore malformed chunks
+    void (async () => {
+      while (!controller.signal.aborted) {
+        let conn = this.connection;
+        if (!conn) {
+          conn = await this.discoverConnection();
+          if (controller.signal.aborted) break;
+          if (!conn) {
+            if (wasLive) {
+              wasLive = false;
+              onConnectionChange?.(false, null);
+            }
+            const keptWaiting = await abortableSleep(backoffMs, controller.signal);
+            if (!keptWaiting) break;
+            backoffMs = Math.min(SSE_MAX_BACKOFF_MS, backoffMs * 2);
+            continue;
+          }
+          this.connection = conn;
+        }
+
+        try {
+          const res = await fetch(`${conn.base_url}/v1/events`, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${conn.token}`,
+              Accept: "text/event-stream",
+            },
+            signal: controller.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`SSE HTTP ${res.status}`);
+          }
+
+          backoffMs = SSE_INITIAL_BACKOFF_MS;
+          if (!wasLive) {
+            wasLive = true;
+            onConnectionChange?.(true, conn);
+          }
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+
+          while (!controller.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const parsed = parseSseBuffer(buffer);
+            buffer = parsed.remainder;
+            for (const evt of parsed.events) {
+              onEvent(evt);
             }
           }
+        } catch {
+          // stream aborted, network drop, or broker restarted
         }
-      } catch {
-        // stream aborted or broker restarted
+
+        if (controller.signal.aborted) break;
+
+        this.connection = null;
+        if (wasLive) {
+          wasLive = false;
+          onConnectionChange?.(false, null);
+        }
+
+        const keptWaiting = await abortableSleep(backoffMs, controller.signal);
+        if (!keptWaiting) break;
+        backoffMs = Math.min(SSE_MAX_BACKOFF_MS, backoffMs * 2);
       }
     })();
 

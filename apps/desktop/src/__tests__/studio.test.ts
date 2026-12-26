@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   LIQUID_GLASS_PRESETS,
   buildThemeCssVars,
+  contrastRatio,
   exportThemeJson,
   fromWireThemeSpec,
   importThemeJson,
@@ -91,6 +92,16 @@ describe("Liquid Glass Theme Engine & JSON Import/Export", () => {
     const vars = buildThemeCssVars(roundTrip) as Record<string, string>;
     expect(vars["--lg-accent"]).toBe(aurora.accentHex);
     expect(vars["--lg-secondary"]).toBe("#EC4899");
+    expect(vars["--lg-text"]).toBe(aurora.textHex);
+    expect(vars["--lg-accent-ink"]).toBeTruthy();
+
+    // Verify WCAG AA (>= 4.5:1) contrast for --lg-accent-ink on ALL presets including Solar & Clear Liquid.
+    for (const preset of LIQUID_GLASS_PRESETS) {
+      const css = buildThemeCssVars(preset) as Record<string, string>;
+      expect(css["--lg-text"]).toBe(preset.textHex.toUpperCase());
+      const ratio = contrastRatio(css["--lg-accent-ink"], preset.surfaceHex);
+      expect(ratio).toBeGreaterThanOrEqual(4.5);
+    }
 
     const invalid = importThemeJson(JSON.stringify({ accentHex: "not-hex", surfaceHex: "#000000" }));
     expect(invalid.ok).toBe(false);
@@ -299,7 +310,7 @@ describe("BrokerClient Standalone Fallback, Safety & Diagnostics", () => {
 
     const diag = await client.getDoctorDiagnostics();
     expect(diag.broker_connected).toBe(false);
-    expect(diag.host.approval_capture_exclusion).toBe(true);
+    expect(diag.host.approval_capture_exclusion).toBe(false);
     expect(diag.hotkeys.summon_shortcut).toBe("Alt+Space");
 
     // Non-Tauri IPC helpers return clean null/false fallbacks without throwing.

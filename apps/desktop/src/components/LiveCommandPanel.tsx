@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Mic,
   MicOff,
@@ -125,13 +125,22 @@ export function LiveCommandPanel({
   const [targetApp, setTargetApp] = useState("Desktop");
   const [submitting, setSubmitting] = useState(false);
   const [simulatingVoice, setSimulatingVoice] = useState(false);
-  const [holdTalking, setHoldTalking] = useState(false);
   const [lastResult, setLastResult] = useState<SessionCommandResponse | null>(null);
+  const sampleTimerRef = useRef<number | null>(null);
 
-  const activeListening = (voiceListening || holdTalking) && mode !== "preempted";
-  const mic = useMicAnalyser(activeListening);
+  useEffect(() => {
+    return () => {
+      if (sampleTimerRef.current !== null) {
+        window.clearTimeout(sampleTimerRef.current);
+      }
+    };
+  }, []);
+
+  const activeListening = voiceListening && mode !== "preempted";
+  // Drive waveforms from broker /v1/events when connected; only open browser mic in preview.
+  const mic = useMicAnalyser(!liveBroker && activeListening);
   const brokerBars16 = normalizeWaveform16(waveformBars);
-  const bars16 = mic.micActive ? mic.bars : brokerBars16;
+  const bars16 = !liveBroker && mic.micActive ? mic.bars : brokerBars16;
 
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
   const cardBg = isLight
@@ -164,13 +173,23 @@ export function LiveCommandPanel({
   const handleSimulateVoice = async () => {
     if (simulatingVoice) return;
     setSimulatingVoice(true);
-    if (!voiceListening) onToggleVoice();
+    const startedHere = !voiceListening;
+    if (startedHere) onToggleVoice();
     const spoken = "Scroll down and focus the search bar in Firefox";
     setCommandText(spoken);
-    await new Promise((resolve) => window.setTimeout(resolve, 350));
+    await new Promise<void>((resolve) => {
+      sampleTimerRef.current = window.setTimeout(() => {
+        sampleTimerRef.current = null;
+        resolve();
+      }, 350);
+    });
     setCommandText("");
-    await dispatchCommand(spoken, "Firefox");
-    setSimulatingVoice(false);
+    try {
+      await dispatchCommand(spoken, "Firefox");
+    } finally {
+      if (startedHere) onToggleVoice();
+      setSimulatingVoice(false);
+    }
   };
 
   const voiceEngineLabel =
@@ -185,7 +204,7 @@ export function LiveCommandPanel({
       {/* Talk & Act Hero Control Strip */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3.5 min-w-0">
-          {/* Prominent Hold-to-Talk / Start Listening Button */}
+          {/* Prominent Start Listening / Talk Button (clean click-to-toggle without conflicting pointer handlers) */}
           <button
             type="button"
             onClick={() => {
@@ -195,19 +214,12 @@ export function LiveCommandPanel({
                 onToggleVoice();
               }
             }}
-            onPointerDown={() => {
-              if (!voiceListening && mode !== "preempted") {
-                setHoldTalking(true);
-              }
-            }}
-            onPointerUp={() => setHoldTalking(false)}
-            onPointerLeave={() => setHoldTalking(false)}
             className="relative flex items-center gap-2.5 rounded-2xl px-4 py-3 text-xs font-bold transition-all shrink-0"
             style={{
               background: activeListening
                 ? "linear-gradient(135deg, var(--lg-accent), var(--lg-secondary))"
                 : "rgba(var(--lg-accent-rgb), 0.16)",
-              color: activeListening ? "#071018" : "var(--lg-accent)",
+              color: activeListening ? "#071018" : "var(--lg-accent-ink)",
               boxShadow: activeListening
                 ? "0 0 26px -2px rgba(var(--lg-accent-rgb), 0.6)"
                 : "inset 0 0 0 1px rgba(var(--lg-accent-rgb), 0.4)",
@@ -256,7 +268,7 @@ export function LiveCommandPanel({
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
                 style={{
                   backgroundColor: "rgba(var(--lg-accent-rgb), 0.14)",
-                  color: "var(--lg-accent)",
+                  color: "var(--lg-accent-ink)",
                 }}
               >
                 <Radio className="h-2.5 w-2.5" />
@@ -304,7 +316,7 @@ export function LiveCommandPanel({
                   active
                     ? {
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                       }
                     : undefined
                 }
@@ -320,7 +332,7 @@ export function LiveCommandPanel({
           onClick={() => void handleSimulateVoice()}
           disabled={simulatingVoice || submitting}
           className="flex items-center gap-1.5 rounded-full border border-current/15 px-3 py-1 text-xs font-medium transition hover:border-[var(--lg-accent)] disabled:opacity-45"
-          style={{ color: "var(--lg-secondary)" }}
+          style={{ color: "var(--lg-secondary-ink)" }}
         >
           <Sparkles className="h-3.5 w-3.5" />
           {simulatingVoice ? "Speaking…" : "Try Sample Voice Command"}
@@ -394,7 +406,11 @@ export function LiveCommandPanel({
             </div>
 
             {lastResult && (
-              <div className="rounded-lg border border-current/10 bg-black/15 px-2.5 py-1.5 space-y-1">
+              <div
+                className={`rounded-lg border border-current/10 px-2.5 py-1.5 space-y-1 ${
+                  isLight ? "bg-slate-900/[0.05]" : "bg-black/20"
+                }`}
+              >
                 <p className="font-medium">{lastResult.verdict}</p>
                 <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
                   <span className="rounded-full bg-current/[0.07] px-2 py-0.5">
@@ -444,7 +460,7 @@ export function LiveCommandPanel({
                             : ev.tone === "warn"
                               ? "#F59E0B"
                               : ev.tone === "accent"
-                                ? "var(--lg-accent)"
+                                ? "var(--lg-accent-ink)"
                                 : undefined,
                       }}
                     >

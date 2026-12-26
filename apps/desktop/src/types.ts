@@ -114,6 +114,8 @@ export interface ActiveApprovalPayload {
   shown_at_ms: number;
   expires_at_ms: number;
   is_test: boolean;
+  broker_backed?: boolean;
+  capture_excluded?: boolean;
 }
 
 export interface OpenApprovalRequest {
@@ -141,7 +143,6 @@ export interface ResolveApprovalResult {
   dwell_ms: number;
   via_f8: boolean;
   timed_out: boolean;
-  signature_hex: string;
   forwarded_to_broker: boolean;
   message: string;
 }
@@ -411,6 +412,50 @@ export interface StopResponse {
   latency_us: number;
 }
 
+/** Matches `symbiosis_protocol::SessionEvent` (`#[serde(tag = "event", rename_all = "snake_case")]`). */
+export type BrokerSessionEvent =
+  | {
+      event: "mode_changed";
+      session_id: string;
+      mode: OperatingMode | "guide" | "dry_run";
+      timestamp_ms: number;
+    }
+  | {
+      event: "observation_captured";
+      session_id: string;
+      frame_epoch: number;
+      control_count: number;
+      timestamp_ms: number;
+    }
+  | {
+      event: "action_proposed";
+      session_id: string;
+      action: Record<string, unknown>;
+      risk_tier: RiskTier;
+      timestamp_ms: number;
+    }
+  | {
+      event: "approval_requested";
+      session_id: string;
+      action_id: string;
+      nonce: string;
+      timestamp_ms: number;
+    }
+  | {
+      event: "action_executed";
+      session_id: string;
+      action_id: string;
+      succeeded: boolean;
+      timestamp_ms: number;
+    }
+  | {
+      event: "preempted";
+      session_id: string;
+      reason: string;
+      latency_us: number;
+      timestamp_ms: number;
+    };
+
 export type BrokerStreamEvent =
   | {
       stream_event: "connected";
@@ -475,7 +520,7 @@ export type BrokerStreamEvent =
     }
   | {
       stream_event: "session";
-      event: Record<string, unknown>;
+      event: BrokerSessionEvent;
     };
 
 export interface BrokerConnectionInfo {

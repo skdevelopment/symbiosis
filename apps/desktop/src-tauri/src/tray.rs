@@ -7,7 +7,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, CloseRequestApi, Emitter, Manager, Window};
 
-use crate::broker_bridge;
+use crate::approval_window;
+use crate::broker_bridge::{self, LocalBridgeFallbackState, SafetySettingsPatch};
 
 pub const MENU_OPEN_STUDIO: &str = "open_studio";
 pub const MENU_TOGGLE_ISLAND: &str = "toggle_island";
@@ -31,7 +32,7 @@ impl Default for AppLifecycleState {
         Self {
             quitting: AtomicBool::new(false),
             tray_ready: AtomicBool::new(false),
-            active_mode: Mutex::new("confirm_risky".to_owned()),
+            active_mode: Mutex::new("hands_free_auto".to_owned()),
         }
     }
 }
@@ -175,7 +176,12 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
         }
         MENU_EMERGENCY_STOP => {
             let _ = app.emit("symbiosis:emergency-stop", true);
-            let _ = broker_bridge::trigger_broker_emergency_stop();
+            tauri::async_runtime::spawn(async {
+                let _ = tauri::async_runtime::spawn_blocking(
+                    broker_bridge::trigger_broker_emergency_stop,
+                )
+                .await;
+            });
         }
         MENU_MODE_HANDS_FREE_AUTO => update_operating_mode(app, "hands_free_auto"),
         MENU_MODE_CONFIRM_RISKY => update_operating_mode(app, "confirm_risky"),
@@ -191,34 +197,75 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
     }
 }
 
+/// Updates the operating mode on the live broker (`PUT /v1/safety`) asynchronously off
+/// the GUI thread, then emits the broker-confirmed safety & mode events to all windows.
 fn update_operating_mode(app: &AppHandle, mode: &str) {
-    if let Some(state) = app.try_state::<AppLifecycleState>()
-        && let Ok(mut guard) = state.active_mode.lock()
-    {
-        *guard = mode.to_owned();
-    }
-    let _ = app.emit("symbiosis:mode-changed", mode);
+    let app_handle = app.clone();
+    let target_mode = mode.to_owned();
+    let fallback = app
+        .try_state::<LocalBridgeFallbackState>()
+        .map(|s| s.inner().clone())
+        .unwrap_or_default();
+
+    tauri::async_runtime::spawn(async move {
+        let patch = SafetySettingsPatch {
+            mode: Some(target_mode),
+            confirm_outbound_messages: None,
+            confirm_new_recipients: None,
+            confirm_system_settings: None,
+        };
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            broker_bridge::update_safety_settings(&fallback, patch)
+        })
+        .await;
+
+        match result {
+            Ok(Ok(confirmed)) => {
+                if let Some(state) = app_handle.try_state::<AppLifecycleState>()
+                    && let Ok(mut guard) = state.active_mode.lock()
+                {
+                    (*guard).clone_from(&confirmed.mode);
+                }
+                let _ = app_handle.emit("symbiosis:safety-updated", &confirmed);
+                let _ = app_handle.emit("symbiosis:mode-changed", &confirmed.mode);
+            }
+            Ok(Err(err)) => {
+                let _ = app_handle.emit("symbiosis:safety-error", err);
+            }
+            Err(join_err) => {
+                let _ = app_handle.emit("symbiosis:safety-error", join_err.to_string());
+            }
+        }
+    });
 }
 
-/// Intercepts window close on `studio` (hide-to-tray) and `approval` (hide without destroying).
+/// Intercepts window close on:
+/// - `approval`: denies/clears any active challenge and hides without destroying the window.
+/// - `island`: hides and emits `symbiosis:island-visibility: false` without destroying it.
+/// - `studio`: hides to system tray unless explicitly quitting.
 pub fn handle_window_close_requested(window: &Window, api: &CloseRequestApi) {
+    let app = window.app_handle();
     if window.label() == "approval" {
         api.prevent_close();
+        approval_window::deny_active_on_close(app);
         let _ = window.hide();
+        return;
+    }
+    if window.label() == "island" {
+        api.prevent_close();
+        let _ = window.hide();
+        let _ = app.emit("symbiosis:island-visibility", false);
         return;
     }
     if window.label() != "studio" {
         return;
     }
-    let app = window.app_handle();
     let is_quitting = app
         .try_state::<AppLifecycleState>()
-        .map(|s| s.quitting.load(Ordering::SeqCst))
-        .unwrap_or(false);
+        .is_some_and(|s| s.quitting.load(Ordering::SeqCst));
     let tray_ready = app
         .try_state::<AppLifecycleState>()
-        .map(|s| s.tray_ready.load(Ordering::SeqCst))
-        .unwrap_or(false);
+        .is_some_and(|s| s.tray_ready.load(Ordering::SeqCst));
 
     if !is_quitting && tray_ready {
         api.prevent_close();

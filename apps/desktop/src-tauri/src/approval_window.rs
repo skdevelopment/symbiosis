@@ -1,14 +1,19 @@
-//! Dedicated capture-excluded Tauri v2 Approval Popup Window (`#approval`).
+//! Dedicated Tauri v2 Approval Popup Window (`#approval`).
 //!
 //! Security invariants:
-//! - Enforces `content_protected = true` (`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`)
-//!   whenever presented.
-//! - Uses `symbiosis-approval`'s [`sign_approval_attestation`] and [`ApprovalPillMachine`]
-//!   so every physical confirmation strictly enforces the `350 ms` anti-clickjacking dwell,
-//!   mandatory scroll-to-bottom on long summaries, optional `F8` hardware 2FA, and
-//!   timeout-always-denies semantics.
-//! - Caps claimed `dwell_ms` against real wall-clock elapsed time since the popup was shown
-//!   so a compromised webview can never forge dwell time.
+//! - Enforces strict per-window label verification (`window.label() == "approval"`).
+//! - NEVER reads `approval_key_hex` from `bridge.json`, NEVER forges broker HMAC
+//!   attestations, NEVER fabricates client-side `ToctouSnapshot`s, and NEVER exposes
+//!   `signature_hex` to webview JS.
+//! - Live broker-backed approvals are handled strictly by the broker-spawned native
+//!   `symbiosis-approval` process with server-side live TOCTOU; approving a broker-backed
+//!   challenge from the low-trust webview fails closed.
+//! - Local UI test simulations use `symbiosis-approval`'s [`sign_approval_attestation`]
+//!   with a CSPRNG ephemeral key (failing closed if CSPRNG fails, with zero hardcoded
+//!   fallback keys) to verify the 350 ms anti-clickjacking dwell, scroll-to-bottom lock,
+//!   optional `F8` hardware 2FA, and timeout-always-denies semantics.
+//! - Checks actual `set_content_protected(true)` support and reports `capture_excluded: false`
+//!   honestly on Linux where GTK3/WebKitGTK does not enforce capture exclusion.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,10 +23,8 @@ use serde::{Deserialize, Serialize};
 use symbiosis_approval::{
     IpcSecretKey, PhysicalApprovalInput, SignedApprovalEnvelope, sign_approval_attestation,
 };
-use symbiosis_protocol::{ApprovalChallenge, ChallengeNonce, FrameSignature, Rect, ToctouSnapshot};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
-
-use crate::broker_bridge;
+use symbiosis_protocol::{ApprovalChallenge, ChallengeNonce, FrameSignature, Rect};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewWindow};
 
 static CHALLENGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -29,8 +32,35 @@ static CHALLENGE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Enforces that privileged approval commands are invoked strictly from the `"approval"` window.
+pub fn verify_approval_window_label(label: &str) -> Result<(), String> {
+    if label == "approval" {
+        Ok(())
+    } else {
+        Err(format!(
+            "approval command rejected: window '{label}' is not authorized (only 'approval' is permitted)"
+        ))
+    }
+}
+
+/// Attempts OS capture exclusion and reports honestly whether it is enforced.
+///
+/// On Linux (Wayland & X11), Tauri v2 / GTK3 `set_content_protected(true)` is an
+/// unsupported no-op, so this always returns `false` on Linux rather than showing a
+/// false green security badge.
+pub fn apply_capture_exclusion(window: &WebviewWindow) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window.set_content_protected(true);
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        window.set_content_protected(true).is_ok()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +93,7 @@ impl From<BoundsPayload> for Rect {
     }
 }
 
-/// Request payload used to open the native Approval Popup window for a pending or test action.
+/// Request payload used to open the `#approval` popup window for a pending or test action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenApprovalRequest {
     pub challenge_id: Option<String>,
@@ -82,13 +112,14 @@ pub struct OpenApprovalRequest {
     pub toctou_diff_pct: Option<f32>,
     pub expires_in_ms: Option<u64>,
     pub is_test: Option<bool>,
-    /// True when the challenge originated from the live broker (`/v1/approvals/test` or
-    /// `/v1/approvals/pending`) so physical confirmation forwards to `/v1/approvals/attest`.
+    /// True when the challenge originated from the live broker (`/v1/approvals/pending`).
+    /// Live broker approvals require the separate native `symbiosis-approval` process.
     #[serde(default)]
     pub broker_backed: Option<bool>,
 }
 
 /// Wire payload emitted to the `#approval` window when a challenge is active.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveApprovalPayload {
     pub challenge_id: String,
@@ -106,9 +137,13 @@ pub struct ActiveApprovalPayload {
     pub shown_at_ms: u64,
     pub expires_at_ms: u64,
     pub is_test: bool,
+    pub broker_backed: bool,
+    pub capture_excluded: bool,
 }
 
-/// Result returned when the user physically approves or denies inside `#approval`.
+/// Result returned when the user resolves a challenge inside `#approval`.
+/// Crucially omits `signature_hex` so HMAC material is never exposed to webview JS.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveApprovalResult {
     pub challenge_id: String,
@@ -116,7 +151,6 @@ pub struct ResolveApprovalResult {
     pub dwell_ms: u64,
     pub via_f8: bool,
     pub timed_out: bool,
-    pub signature_hex: String,
     pub forwarded_to_broker: bool,
     pub message: String,
 }
@@ -128,9 +162,11 @@ pub struct ActiveApprovalSession {
     pub broker_backed: bool,
 }
 
-/// Managed Tauri state for the isolated `#approval` confirmation popup.
+/// Managed Tauri state for the `#approval` confirmation popup.
 pub struct ApprovalWindowState {
-    secret: IpcSecretKey,
+    /// Ephemeral local CSPRNG key strictly for local UI simulation self-tests.
+    /// Fails closed if OS CSPRNG is unavailable (no hardcoded fallback bytes).
+    local_sim_secret: Result<IpcSecretKey, String>,
     active: Mutex<Option<ActiveApprovalSession>>,
 }
 
@@ -142,17 +178,24 @@ impl Default for ApprovalWindowState {
 
 impl ApprovalWindowState {
     pub fn new() -> Self {
-        let secret =
-            IpcSecretKey::generate().unwrap_or_else(|_| IpcSecretKey::from_bytes([0xA5; 32]));
+        let local_sim_secret = IpcSecretKey::generate()
+            .map_err(|err| format!("CSPRNG unavailable — failing closed: {err}"));
         Self {
-            secret,
+            local_sim_secret,
             active: Mutex::new(None),
         }
     }
 
     pub fn with_secret(secret: IpcSecretKey) -> Self {
         Self {
-            secret,
+            local_sim_secret: Ok(secret),
+            active: Mutex::new(None),
+        }
+    }
+
+    pub fn with_failed_csprng(reason: impl Into<String>) -> Self {
+        Self {
+            local_sim_secret: Err(reason.into()),
             active: Mutex::new(None),
         }
     }
@@ -169,6 +212,7 @@ impl ApprovalWindowState {
         &self,
         req: OpenApprovalRequest,
         shown_at_ms: u64,
+        capture_excluded: bool,
     ) -> Result<ActiveApprovalPayload, String> {
         let seq = CHALLENGE_SEQ.fetch_add(1, Ordering::SeqCst);
         let challenge_id = req
@@ -200,7 +244,7 @@ impl ApprovalWindowState {
         let multiline_or_long = req.summary.contains('\n') || req.summary.len() > 160;
         let requires_scroll = req.requires_scroll.unwrap_or(false) || multiline_or_long;
         let require_f8_2fa = req.require_f8_2fa.unwrap_or(false);
-        let expires_in_ms = req.expires_in_ms.unwrap_or(30_000).clamp(5_000, 120_000);
+        let expires_in_ms = req.expires_in_ms.map_or(30_000, |ms| ms.min(120_000));
         let expires_at_ms = shown_at_ms.saturating_add(expires_in_ms);
         let toctou_fresh = req.toctou_fresh.unwrap_or(true);
         let toctou_diff_pct = req.toctou_diff_pct.unwrap_or(0.3).clamp(0.0, 100.0);
@@ -252,6 +296,8 @@ impl ApprovalWindowState {
             shown_at_ms,
             expires_at_ms,
             is_test,
+            broker_backed,
+            capture_excluded,
         };
 
         let mut guard = self
@@ -266,7 +312,10 @@ impl ApprovalWindowState {
         Ok(payload)
     }
 
-    /// Evaluates a physical user approval/denial using this state's local secret (used by tests).
+    /// Evaluates a physical user approval/denial using the local CSPRNG simulation key.
+    ///
+    /// Fails closed if CSPRNG initialization failed or if `approved == true` is attempted
+    /// on a live `broker_backed` challenge (which MUST be confirmed in `symbiosis-approval`).
     pub fn resolve_core(
         &self,
         challenge_id: &str,
@@ -275,33 +324,9 @@ impl ApprovalWindowState {
         via_f8: bool,
         scrolled_to_end: bool,
         now_ms: u64,
-    ) -> Result<(SignedApprovalEnvelope, ActiveApprovalPayload), String> {
-        let (envelope, session) = self.resolve_session_with_secret(
-            challenge_id,
-            approved,
-            claimed_dwell_ms,
-            via_f8,
-            scrolled_to_end,
-            now_ms,
-            &self.secret,
-        )?;
-        Ok((envelope, session.payload))
-    }
-
-    /// Evaluates a physical user approval/denial through `symbiosis-approval`'s
-    /// [`sign_approval_attestation`] state machine with an explicit signing key and returns
-    /// the full [`ActiveApprovalSession`] for broker attestation forwarding.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resolve_session_with_secret(
-        &self,
-        challenge_id: &str,
-        approved: bool,
-        claimed_dwell_ms: u64,
-        via_f8: bool,
-        scrolled_to_end: bool,
-        now_ms: u64,
-        signing_secret: &IpcSecretKey,
     ) -> Result<(SignedApprovalEnvelope, ActiveApprovalSession), String> {
+        let secret = self.local_sim_secret.as_ref().map_err(Clone::clone)?;
+
         let session = {
             let guard = self
                 .active
@@ -317,6 +342,20 @@ impl ApprovalWindowState {
                 "challenge_id mismatch: expected '{}', got '{challenge_id}'",
                 session.payload.challenge_id
             ));
+        }
+
+        if approved && session.broker_backed {
+            return Err(
+                "broker-backed approvals must be confirmed in the isolated native symbiosis-approval process (apps/desktop does not hold approval_key_hex or fabricate TOCTOU)"
+                    .to_owned(),
+            );
+        }
+
+        if approved && !session.payload.toctou_fresh {
+            return Err(
+                "confirm blocked: target screen changed since challenge was captured (TOCTOU stale)"
+                    .to_owned(),
+            );
         }
 
         // Security invariant: never trust a claimed dwell greater than actual wall-clock elapsed.
@@ -337,8 +376,7 @@ impl ApprovalWindowState {
             physical_press_release: approved,
         };
 
-        let envelope =
-            sign_approval_attestation(&input, signing_secret).map_err(|err| err.to_string())?;
+        let envelope = sign_approval_attestation(&input, secret).map_err(|err| err.to_string())?;
 
         // Settled cleanly — clear active session so nonces are strictly single-use.
         if let Ok(mut guard) = self.active.lock() {
@@ -348,9 +386,9 @@ impl ApprovalWindowState {
         Ok((envelope, session))
     }
 
-    /// Returns this state's fallback secret key (used only when no live broker `bridge.json` key is present).
-    pub fn fallback_secret(&self) -> &IpcSecretKey {
-        &self.secret
+    /// Clears any active challenge (used when the approval window is closed via WM / Alt+F4).
+    pub fn clear_active(&self) -> Option<ActiveApprovalSession> {
+        self.active.lock().ok().and_then(|mut guard| guard.take())
     }
 }
 
@@ -362,9 +400,10 @@ fn normalize_category(raw: &str) -> String {
     }
 }
 
-/// Builds a realistic test challenge so the user can test the clickable Liquid Glass popup live.
-pub fn build_test_approval_request(category: Option<String>) -> OpenApprovalRequest {
-    let cat = normalize_category(category.as_deref().unwrap_or("PAY"));
+/// Builds a realistic local simulation challenge so the user can test the clickable Liquid Glass
+/// popup UX without touching the live broker approval authority.
+pub fn build_test_approval_request(category: Option<&str>) -> OpenApprovalRequest {
+    let cat = normalize_category(category.unwrap_or("PAY"));
     match cat.as_str() {
         "DELETE" => OpenApprovalRequest {
             challenge_id: None,
@@ -461,51 +500,12 @@ pub fn build_test_approval_request(category: Option<String>) -> OpenApprovalRequ
     }
 }
 
-/// Requests a real broker challenge from `POST /v1/approvals/test` when a live broker is
-/// reachable so clicking "Test Approval Popup" -> Allow Once / F8 exercises the full
-/// HMAC-SHA256 attestation path (`200 OK` on `/v1/approvals/attest`), falling back cleanly
-/// to a local test challenge when running standalone.
-pub fn build_live_or_fallback_test_approval_request(
-    category: Option<String>,
-) -> OpenApprovalRequest {
-    let cat = normalize_category(category.as_deref().unwrap_or("PAY"));
-    if let Some(raw) = broker_bridge::request_broker_test_approval(Some(&cat))
-        && let Some(chal_val) = raw.get("challenge")
-        && let Ok(chal) = serde_json::from_value::<ApprovalChallenge>(chal_val.clone())
-    {
-        let expires_in_ms = chal
-            .expires_at_ms
-            .saturating_sub(chal.issued_at_ms)
-            .clamp(5_000, 120_000);
-        return OpenApprovalRequest {
-            challenge_id: Some(chal.nonce.as_str().to_owned()),
-            action_id: Some(chal.action_id),
-            action_digest: Some(chal.action_digest),
-            category: cat,
-            summary: chal.summary,
-            target_app: chal.target_window_id.trim_start_matches("win-").to_owned(),
-            target_window_id: Some(chal.target_window_id),
-            target_bounds: Some(chal.target_bounds.into()),
-            risk_tier: Some("consequential".to_owned()),
-            requires_scroll: Some(chal.requires_scroll),
-            require_f8_2fa: Some(chal.require_f8_2fa),
-            toctou_fresh: Some(true),
-            toctou_diff_pct: Some(0.1),
-            expires_in_ms: Some(expires_in_ms),
-            is_test: Some(true),
-            broker_backed: Some(true),
-        };
-    }
-    build_test_approval_request(Some(cat))
-}
-
-/// Centers the capture-excluded Approval Popup window near the top-center of the active display
-/// so the user never misses a security confirmation.
+/// Centers the Approval Popup window near the top-center of the active display.
 pub fn position_approval_window_centered(app: &AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("approval")
         .ok_or_else(|| "Approval popup window ('approval') is not configured".to_owned())?;
-    let _ = window.set_content_protected(true);
+    let _ = apply_capture_exclusion(&window);
     let monitor = window
         .current_monitor()
         .map_err(|err| err.to_string())?
@@ -517,28 +517,32 @@ pub fn position_approval_window_centered(app: &AppHandle) -> Result<(), String> 
     let monitor_size = monitor.size().to_logical::<f64>(scale);
     let window_size = window
         .outer_size()
-        .map(|s| s.to_logical::<f64>(scale))
-        .unwrap_or(tauri::LogicalSize::new(520.0, 460.0));
+        .map_or(tauri::LogicalSize::new(520.0, 540.0), |s| {
+            s.to_logical::<f64>(scale)
+        });
 
     let x = monitor_pos.x + ((monitor_size.width - window_size.width) * 0.5).max(0.0);
-    let y = monitor_pos.y + ((monitor_size.height - window_size.height) * 0.24).max(88.0);
+    let y = monitor_pos.y + ((monitor_size.height - window_size.height) * 0.22).max(64.0);
 
     window
         .set_position(LogicalPosition::new(x, y))
         .map_err(|err| err.to_string())
 }
 
-/// Arms the challenge, enforces capture exclusion, shows & focuses the `approval` window,
+/// Arms the challenge, probes real OS capture exclusion, shows & focuses the `approval` window,
 /// and notifies `#approval` via Tauri event.
 pub fn open_approval_popup_window(
     app: &AppHandle,
     state: &ApprovalWindowState,
     req: OpenApprovalRequest,
 ) -> Result<ActiveApprovalPayload, String> {
-    let payload = state.arm_session(req, current_unix_ms())?;
+    let capture_excluded = app
+        .get_webview_window("approval")
+        .is_some_and(|w| apply_capture_exclusion(&w));
+    let payload = state.arm_session(req, current_unix_ms(), capture_excluded)?;
     let _ = position_approval_window_centered(app);
     if let Some(window) = app.get_webview_window("approval") {
-        let _ = window.set_content_protected(true);
+        let _ = apply_capture_exclusion(&window);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -547,10 +551,35 @@ pub fn open_approval_popup_window(
     Ok(payload)
 }
 
-/// Resolves the active approval challenge through `symbiosis-approval`, forwards the signed
-/// attestation to the broker's `/v1/approvals/attest` endpoint when live, hides the popup,
-/// and broadcasts `symbiosis:approval-resolved`.
+/// Immediately denies and clears any active challenge when `#approval` is closed by the WM.
+pub fn deny_active_on_close(app: &AppHandle) {
+    let Some(state) = app.try_state::<ApprovalWindowState>() else {
+        return;
+    };
+    if let Some(session) = state.clear_active() {
+        let result = ResolveApprovalResult {
+            challenge_id: session.payload.challenge_id,
+            approved: false,
+            dwell_ms: current_unix_ms().saturating_sub(session.payload.shown_at_ms),
+            via_f8: false,
+            timed_out: false,
+            forwarded_to_broker: false,
+            message: format!(
+                "Denied ({}) — approval window closed",
+                session.payload.category
+            ),
+        };
+        let _ = app.emit("symbiosis:approval-resolved", &result);
+    }
+}
+
+/// Resolves the active approval challenge strictly from the `"approval"` window.
+///
+/// Propagates all errors (never hides `#approval` or reports fake success on failure)
+/// and never returns `signature_hex` to webview JS.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_physical_approval(
+    window_label: &str,
     app: &AppHandle,
     state: &ApprovalWindowState,
     challenge_id: String,
@@ -559,31 +588,18 @@ pub fn resolve_physical_approval(
     via_f8: bool,
     scrolled_to_end: bool,
 ) -> Result<ResolveApprovalResult, String> {
+    verify_approval_window_label(window_label)?;
+
     let now_ms = current_unix_ms();
-    let signing_secret = broker_bridge::discover_approval_ipc_secret()
-        .unwrap_or_else(|| state.fallback_secret().clone());
-    let (envelope, session) = state.resolve_session_with_secret(
+    let (envelope, session) = state.resolve_core(
         &challenge_id,
         approved,
         dwell_ms,
         via_f8,
         scrolled_to_end,
         now_ms,
-        &signing_secret,
     )?;
     let payload = session.payload;
-
-    let forwarded_to_broker = if session.broker_backed {
-        let toctou = ToctouSnapshot {
-            current_window_id: session.challenge.target_window_id.clone(),
-            current_bounds: session.challenge.target_bounds,
-            pixel_diff_ratio: (payload.toctou_diff_pct / 100.0).clamp(0.0, 0.015),
-            captured_at_ms: now_ms,
-        };
-        broker_bridge::forward_signed_approval_attestation(&envelope, &toctou, now_ms).is_ok()
-    } else {
-        false
-    };
 
     if let Some(window) = app.get_webview_window("approval") {
         let _ = window.hide();
@@ -615,8 +631,7 @@ pub fn resolve_physical_approval(
         dwell_ms: envelope.attestation.dwell_ms,
         via_f8: envelope.attestation.f8_2fa_verified,
         timed_out: envelope.attestation.timed_out,
-        signature_hex: envelope.signature_hex,
-        forwarded_to_broker,
+        forwarded_to_broker: false,
         message,
     };
 
@@ -629,11 +644,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enforces_per_window_approval_label_guard() {
+        assert!(verify_approval_window_label("approval").is_ok());
+        assert!(verify_approval_window_label("studio").is_err());
+        assert!(verify_approval_window_label("island").is_err());
+        assert!(verify_approval_window_label("").is_err());
+    }
+
+    #[test]
+    fn fails_closed_when_csprng_unavailable() {
+        let state = ApprovalWindowState::with_failed_csprng("CSPRNG failure");
+        let req = build_test_approval_request(Some("PAY"));
+        let armed = state.arm_session(req, 10_000, false).expect("arm session");
+        let err = state
+            .resolve_core(&armed.challenge_id, true, 500, false, true, 10_500)
+            .expect_err("must fail closed when CSPRNG fails");
+        assert!(err.contains("CSPRNG"));
+    }
+
+    #[test]
+    fn blocks_webview_forging_for_broker_backed_challenges() {
+        let state = ApprovalWindowState::with_secret(IpcSecretKey::from_bytes([0x55; 32]));
+        let mut req = build_test_approval_request(Some("PAY"));
+        req.broker_backed = Some(true);
+        req.is_test = Some(false);
+        let armed = state
+            .arm_session(req, 10_000, false)
+            .expect("arm broker challenge");
+        assert!(armed.broker_backed);
+
+        // Approving a broker-backed challenge inside apps/desktop MUST fail closed.
+        let err = state
+            .resolve_core(&armed.challenge_id, true, 500, true, true, 10_500)
+            .expect_err("apps/desktop must refuse to forge broker-backed approval");
+        assert!(err.contains("symbiosis-approval"));
+
+        // Denying locally still clears cleanly.
+        let (env, _) = state
+            .resolve_core(&armed.challenge_id, false, 50, false, false, 10_050)
+            .expect("local deny clears preview");
+        assert!(!env.attestation.approved);
+    }
+
+    #[test]
     fn enforces_350ms_wall_clock_dwell_and_prevents_forged_dwell_ms() {
         let secret = IpcSecretKey::from_bytes([0x33; 32]);
         let state = ApprovalWindowState::with_secret(secret.clone());
-        let req = build_test_approval_request(Some("PAY".to_owned()));
-        let armed = state.arm_session(req, 10_000).expect("arm session");
+        let req = build_test_approval_request(Some("PAY"));
+        let armed = state.arm_session(req, 10_000, true).expect("arm session");
 
         // Even if the webview claims dwell_ms = 500, only 150ms actually elapsed -> rejected!
         let err = state
@@ -642,12 +700,12 @@ mod tests {
         assert!(err.contains("arming dwell not yet met"));
 
         // After 420ms real wall-clock dwell, approval succeeds and produces a valid HMAC signature.
-        let (env, payload) = state
+        let (env, session) = state
             .resolve_core(&armed.challenge_id, true, 420, false, true, 10_420)
             .expect("armed physical approval");
         assert!(env.attestation.approved);
         assert_eq!(env.attestation.dwell_ms, 420);
-        assert_eq!(payload.category, "PAY");
+        assert_eq!(session.payload.category, "PAY");
         assert!(secret.verify_attestation_signature(&env.attestation, &env.signature_hex));
 
         // Nonce is strictly single-use: resolving again fails.
@@ -659,11 +717,12 @@ mod tests {
     }
 
     #[test]
-    fn enforces_scroll_and_allows_immediate_deny() {
+    fn enforces_scroll_stale_toctou_and_allows_immediate_deny() {
         let state = ApprovalWindowState::with_secret(IpcSecretKey::from_bytes([0x44; 32]));
-        let req = build_test_approval_request(Some("SHELL".to_owned()));
-        let armed = state.arm_session(req, 20_000).expect("arm shell");
+        let req = build_test_approval_request(Some("SHELL"));
+        let armed = state.arm_session(req, 20_000, false).expect("arm shell");
         assert!(armed.requires_scroll);
+        assert!(!armed.capture_excluded);
 
         // Approving before scrolling to bottom fails.
         let err = state
@@ -677,15 +736,26 @@ mod tests {
             .expect("immediate deny");
         assert!(!env.attestation.approved);
         assert!(!env.attestation.timed_out);
+
+        // Stale TOCTOU blocks approval even after dwell.
+        let mut stale_req = build_test_approval_request(Some("PAY"));
+        stale_req.toctou_fresh = Some(false);
+        let stale_payload = state
+            .arm_session(stale_req, 25_000, true)
+            .expect("arm stale");
+        let err = state
+            .resolve_core(&stale_payload.challenge_id, true, 500, false, true, 25_500)
+            .expect_err("stale TOCTOU must block approval");
+        assert!(err.contains("TOCTOU"));
     }
 
     #[test]
     fn supports_f8_physical_approval() {
         let secret = IpcSecretKey::from_bytes([0x77; 32]);
         let state = ApprovalWindowState::with_secret(secret.clone());
-        let mut req = build_test_approval_request(Some("DELETE".to_owned()));
+        let mut req = build_test_approval_request(Some("DELETE"));
         req.require_f8_2fa = Some(true);
-        let armed = state.arm_session(req, 30_000).expect("arm delete");
+        let armed = state.arm_session(req, 30_000, true).expect("arm delete");
 
         // Without F8 -> blocked.
         let err = state

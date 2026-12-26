@@ -25,25 +25,25 @@ Every System-1 backend implements three core primitives (batchable in a single r
 
 ## 3. Supported Backends & Wire Protocols
 
-### Cloud Decision APIs (Zero-SDK `reqwest` `rustls-tls`)
+### Default Cloud & Local Logprobs Backends (Zero-SDK `reqwest` `rustls-tls`)
 
-| Backend | Endpoint | Model Examples | Wire Shape |
+| Backend | Endpoint | Default Model | Wire Strategy |
 | :--- | :--- | :--- | :--- |
-| **Gemini Decision 2** | `POST /v1beta/decisions` | `gemini-decision-2` | Typed `requests[]` with `mode` (`noul`/`choice`/`score`), `prompt`, `options`, returning calibrated `probabilities[]` with zero generated tokens. |
-| **OpenAI Decisions** | `POST /v1/decisions` | `gpt-6-luna` | OpenAI Decisions API payload (`model`, `input`, `decision_type`, `choices`), returning calibrated `scores` and `selected_index`. |
-| **TypeSafe Jev** | `POST /v1/systemone` | `jev-1` | SystemOne typed decision request (`task`, `context`, `candidates`), returning calibrated logit-derived probabilities. |
-| **Liquid d1.3** | `POST /v1/decisions` | `liquid-d1.3` | Compact sub-50 ms decision endpoint compatible with `choice`/`noul` schemas. |
-| **Cloudflare Clef** | Workers AI edge endpoint | `clef-1` | Edge-deployed low-latency calibrated classifier for `noul`/`choice` prompts. |
+| **Gemini 2.5 Flash-Lite Logprobs (Default Cloud)** | `POST /v1beta/models/gemini-2.5-flash-lite:generateContent` | `gemini-2.5-flash-lite` | Requests `maxOutputTokens: 1`, `responseLogprobs: true`, `temperature: 0`, extracts candidate option logprobs, and normalizes via log-sum-exp into calibrated `[0, 1]` probabilities. |
+| **Universal Ollama / llama.cpp Logprobs (Default Local Fallback)** | `POST /v1/chat/completions` | User's local Ollama / `llama.cpp` model | Sends `max_tokens: 1`, `logprobs: true`, `top_logprobs: 20`, `temperature: 0`. Extracts exact logprobs for candidate option labels (`A`, `B`, `C`, ... or `YES`/`NO`) and normalizes via log-sum-exp into calibrated `[0, 1]` probabilities. |
+| **OpenAI / OpenRouter Logprobs** | `POST /v1/chat/completions` | Configured OpenAI / OpenRouter model | Standard single-token logprobs (`max_tokens: 1`, `logprobs: true`, `top_logprobs: 20`) over constrained option labels. |
+| **NVIDIA Nemotron 8B (Local)** | Local vLLM / SGLang / llama.cpp | `nvidia/Llama-3.1-Nemotron-8B` | Single-token logprob extraction over constrained choice tokens. |
+| **Deterministic L0 Local Floor** | In-process `LocalDecider` | None (zero network) | Zero-network heuristic/keyword baseline used in offline tests and as a deterministic floor alongside `SafetyGate`. |
 
-### Local Open-Weights & Universal First-Token Logprobs
+### Opt-In Custom Decision API URLs
 
-| Backend | Runtime | Wire Strategy |
+Dedicated zero-output-token decision endpoints remain supported strictly as **opt-in custom URLs** when explicitly configured by the user:
+
+| Opt-In Backend | Custom Endpoint | Wire Shape |
 | :--- | :--- | :--- |
-| **NVIDIA Nemotron 3.5 Decision 8B** | Local vLLM / SGLang / llama.cpp | Native decision head or single-token logprob extraction over constrained choice tokens. |
-| **VLX-Decide-2B** | Local ONNX / llama.cpp | Vision-language System-1 decider for compact screen crops + candidate controls. |
-| **Universal Ollama / llama.cpp Logprobs** | `POST /v1/chat/completions` | Sends `max_tokens: 1`, `top_logprobs: 20`, `temperature: 0`, `think: false` (disabling reasoning preambles). Extracts exact logprobs for candidate option labels (`A`, `B`, `C`, ... or `YES`/`NO`), exponentiates, and normalizes via log-sum-exp into calibrated `[0, 1]` probabilities. |
-| **Main-Provider Fallback** | Configured Planner provider | Used only if no dedicated cloud/local decider is configured, constrained to single-token logprobs or strict structured output. |
-| **Deterministic L0 Local Floor** | In-process `LocalDecider` | Zero-network heuristic/keyword baseline used in offline tests and as a deterministic floor alongside `SafetyGate`. |
+| **Gemini Decision 2 (Custom URL)** | Custom `/v1beta/decisions` | Typed `requests[]` with `mode` (`noul`/`choice`/`score`), `prompt`, `options`, returning calibrated `probabilities[]`. |
+| **OpenAI Decisions (Custom URL)** | Custom `/v1/decisions` | Decision payload (`model`, `input`, `decision_type`, `choices`), returning calibrated `scores` and `selected_index`. |
+| **TypeSafe Jev / Liquid d1.3 / Cloudflare Clef (Custom URL)** | Custom `/v1/systemone` or `/v1/decisions` | Typed decision request (`task`, `context`, `candidates`), returning calibrated logit-derived probabilities. |
 
 ---
 

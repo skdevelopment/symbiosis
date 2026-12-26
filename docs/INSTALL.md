@@ -1,8 +1,8 @@
 # Installing Symbiosis
 
-Symbiosis distributes stripped native CLI/daemon binaries (`symbiosis`, `symbiosis-broker`, `symbiosis-approval`, `symbiosis-supervisor`) and **Tauri v2 Studio** desktop installers for **Linux**, **macOS**, and **Windows**.
+Symbiosis distributes stripped native CLI/daemon binaries (`symbiosis`, `symbiosis-broker`, `symbiosis-approval`, `symbiosis-supervisor`) and **Tauri v2 Studio** desktop installers (with all four daemon binaries bundled as Tauri `externalBin` sidecars) for **Linux**, **macOS**, and **Windows**.
 
-> **Zero Unverified `curl | sh`:** Symbiosis never asks you to pipe an unsigned remote script into a shell. Every release ships `SHA256SUMS.txt` and an Ed25519-signed `manifest.json` verified offline by `symbiosis_policy::SignedUpdateVerifier`.
+> **Zero Unverified `curl | sh`:** Symbiosis never asks you to pipe an unsigned remote script into a shell. Tagged `v*.*.*` GitHub Releases fail closed unless `SYMBIOSIS_RELEASE_SIGNING_KEY` is configured, shipping `SHA256SUMS.txt` and an Ed25519-signed `manifest.json` verified offline by `symbiosis_policy::SignedUpdateVerifier`.
 
 ---
 
@@ -42,23 +42,24 @@ In-app and programmatic updates use `symbiosis_policy::SignedUpdateVerifier` (`c
 
 ## 2. Package Manager Templates
 
-Templates for downstream package repositories live in [`scripts/packaging/`](../scripts/packaging/):
+> **Template Notice:** The files under [`scripts/packaging/`](../scripts/packaging/) contain placeholder SHA-256 values (`SKIP` / `REPLACE_WITH_*_SHA256`) and are **packaging templates**—not directly installable from a raw git checkout until populated from a tagged GitHub Release's `SHA256SUMS.txt` (or published to a tap/AUR/Scoop bucket).
 
 ### Homebrew (macOS & Linuxbrew)
 
-Template: [`scripts/packaging/symbiosis.rb`](../scripts/packaging/symbiosis.rb)
+Template: [`scripts/packaging/symbiosis.rb`](../scripts/packaging/symbiosis.rb) (uses `on_arm` / `on_intel` blocks)
 
 ```bash
-# From a tap repository hosting scripts/packaging/symbiosis.rb:
+# After updating the template's sha256 values from SHA256SUMS.txt in your Homebrew tap:
 brew tap skdevelopment/symbiosis
 brew install symbiosis
 ```
 
 ### Arch Linux / Omarchy (AUR / `PKGBUILD`)
 
-Template: [`scripts/packaging/PKGBUILD`](../scripts/packaging/PKGBUILD)
+Template: [`scripts/packaging/PKGBUILD`](../scripts/packaging/PKGBUILD) (`--locked` / `--frozen`)
 
 ```bash
+# After replacing sha256sums=('SKIP') with the release tarball SHA-256:
 cd scripts/packaging
 makepkg -si
 ```
@@ -68,6 +69,7 @@ makepkg -si
 Template: [`scripts/packaging/symbiosis.json`](../scripts/packaging/symbiosis.json)
 
 ```powershell
+# After replacing REPLACE_WITH_WINDOWS_X86_64_SHA256 with the hash from SHA256SUMS.txt:
 scoop install .\scripts\packaging\symbiosis.json
 ```
 
@@ -105,20 +107,22 @@ cargo build --release \
 ```
 
 Stripped binaries are written to `target/release/`:
-- `symbiosis` (CLI: `up`, `run`, `doctor`, `status`, `mcp`, `serve`, `version`)
-- `symbiosis-broker` (core daemon + loopback HTTP/WS API)
-- `symbiosis-approval` (privilege-separated confirmation pill)
+- `symbiosis` (CLI: `up`, `run`, `accounts`, `config`, `connect`, `doctor`, `status`, `mcp`, `serve`, `version`)
+- `symbiosis-broker` (core daemon + loopback HTTP/WS/SSE API)
+- `symbiosis-approval` (privilege-separated native confirmation pill)
 - `symbiosis-supervisor` (crash-recovery watchdog + atomic `InputLedger`)
 
 ### Build the Tauri v2 Studio Desktop App
 
 ```bash
 cd apps/desktop
-npm install
+npm ci
 npm run typecheck
 npm run test
-npx @tauri-apps/cli@^2 build
+npm run tauri:build
 ```
+
+*(To bundle the four daemon binaries as Tauri `externalBin` sidecars locally—matching `.github/workflows/release.yml`—copy them to `apps/desktop/src-tauri/binaries/<bin>-<target-triple>[.exe]` and pass `--config src-tauri/tauri.release.conf.json` to `npm run tauri -- build`.)*
 
 ---
 

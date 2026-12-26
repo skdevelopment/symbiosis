@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   ExternalLink,
@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import { ApprovalPopupWindow } from "./components/ApprovalPopupWindow";
 import { DynamicIslandWindow } from "./components/DynamicIslandWindow";
-import { FloatingIslandPreview } from "./components/FloatingIslandPreview";
 import { LiveCommandPanel, type StreamFeedItem } from "./components/LiveCommandPanel";
 import { OnboardingWizard, loadOnboardingState } from "./components/OnboardingWizard";
 import { StudioConsole } from "./components/StudioConsole";
@@ -20,6 +19,7 @@ import { buildThemeCssVars, fromWireThemeSpec, presetById, resolveIsLight } from
 import type {
   ActiveApprovalPayload,
   ApprovalCategory,
+  BrokerSessionEvent,
   CapabilitiesView,
   CreateWorkflowRequest,
   ExecutionSurface,
@@ -29,6 +29,7 @@ import type {
   PendingApprovalsResponse,
   ProviderAccountKind,
   ProviderAccountsReport,
+  ProviderKind,
   ProvidersResponse,
   ReplayResponse,
   ResolveApprovalResult,
@@ -66,6 +67,62 @@ function inferCategoryFromSummary(summary: string): ApprovalCategory {
   return "SEND";
 }
 
+function mapBrokerModeToUi(raw: string): OperatingMode {
+  switch (raw) {
+    case "guide":
+    case "assist":
+      return "assist";
+    case "dry_run":
+    case "observe":
+      return "observe";
+    case "confirm_risky":
+      return "confirm_risky";
+    case "preempted":
+      return "preempted";
+    case "hands_free_auto":
+    default:
+      return "hands_free_auto";
+  }
+}
+
+export interface SessionEventAction {
+  refreshReplay?: boolean;
+  refreshApprovals?: boolean;
+  autoOpenApproval?: { actionId: string; nonce: string };
+  preempted?: { reason: string };
+  modeChanged?: OperatingMode;
+}
+
+/**
+ * Pure dispatcher for `symbiosis_protocol::SessionEvent` frames tagged with `inner.event`
+ * (fixing the dead `inner.type` bug).
+ */
+export function routeBrokerSessionEvent(
+  inner: BrokerSessionEvent,
+  windowRoute: "studio" | "island" | "approval"
+): SessionEventAction {
+  switch (inner.event) {
+    case "action_executed":
+      return { refreshReplay: true, refreshApprovals: true };
+    case "approval_requested":
+      return {
+        refreshApprovals: true,
+        autoOpenApproval:
+          windowRoute === "studio"
+            ? { actionId: inner.action_id, nonce: inner.nonce }
+            : undefined,
+      };
+    case "preempted":
+      return { preempted: { reason: inner.reason } };
+    case "mode_changed":
+      return { modeChanged: mapBrokerModeToUi(inner.mode) };
+    case "observation_captured":
+    case "action_proposed":
+    default:
+      return {};
+  }
+}
+
 export function App() {
   const [windowRoute, setWindowRoute] = useState<"studio" | "island" | "approval">(
     detectHashWindowRoute
@@ -89,10 +146,11 @@ export function App() {
     last_transcript: null,
   });
   const [waveformBars, setWaveformBars] = useState<number[]>([
-    16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18,
+    12, 16, 18, 14, 16, 20, 18, 14, 16, 18, 16, 14, 16, 18, 14, 12,
   ]);
   const [statusText, setStatusText] = useState("Click mic or press Alt+Space to talk");
   const [theme, setTheme] = useState<ThemeSpec>(() => presetById("obsidian_glass"));
+  const [, setSystemThemeTick] = useState(0);
   const [liveBroker, setLiveBroker] = useState(false);
   const [brokerPort, setBrokerPort] = useState<number | null>(null);
   const [capabilities, setCapabilities] = useState<CapabilitiesView | null>(null);
@@ -116,7 +174,7 @@ export function App() {
   });
   const [accounts, setAccounts] = useState<ProviderAccountsReport>({
     active_account_id: null,
-    source: "local_probe",
+    source: "standalone_preview",
     accounts: [],
   });
   const [savedSecrets, setSavedSecrets] = useState<Record<string, string>>({});
@@ -136,11 +194,12 @@ export function App() {
     pending: [],
     api_approval_supported: false,
     security_notice:
-      "Approvals require physical confirmation inside the capture-excluded Approval Popup.",
+      "Approvals require physical confirmation inside the isolated symbiosis-approval process.",
   });
   const [activeApproval, setActiveApproval] = useState<ActiveApprovalPayload | null>(null);
   const [lastApprovalResolution, setLastApprovalResolution] =
     useState<ResolveApprovalResult | null>(null);
+  const openApprovalRef = useRef<((item: PendingApprovalView) => Promise<void>) | null>(null);
 
   const pushStreamEvent = (
     kind: string,
@@ -163,6 +222,18 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
+  // Subscribe to OS prefers-color-scheme changes so "System" mode stays live.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => setSystemThemeTick((n) => n + 1);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+
   useEffect(() => {
     if (windowRoute === "island" || windowRoute === "approval") {
       document.body.classList.add("island-transparent");
@@ -172,18 +243,62 @@ export function App() {
     return () => document.body.classList.remove("island-transparent");
   }, [windowRoute]);
 
+  const isLight = resolveIsLight(theme);
+  const themeVars = useMemo(() => buildThemeCssVars(theme), [theme]);
+
+  // Dynamically toggle `<html class="dark">` so scrollbars and native selects match theme.
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", !isLight);
+    document.documentElement.style.colorScheme = isLight ? "light" : "dark";
+  }, [isLight]);
+
   useEffect(() => {
     let unsubscribe = () => {};
     const unlisteners: (() => void)[] = [];
     let cancelled = false;
 
-    void (async () => {
-      const [snapshot, accs, safety, voiceStatus, pendingActive] = await Promise.all([
+    // Short-circuit full broker bootstrap & SSE connection inside the hidden #approval window.
+    if (windowRoute === "approval") {
+      void (async () => {
+        const pendingActive = await brokerClient.getActiveApproval();
+        if (cancelled) return;
+        if (pendingActive) setActiveApproval(pendingActive);
+
+        if (isTauriRuntime()) {
+          try {
+            unlisteners.push(
+              await listen<WireThemeSpec>("symbiosis:theme-updated", (event) => {
+                setTheme((prev) => fromWireThemeSpec(event.payload, prev.secondaryHex));
+              })
+            );
+            unlisteners.push(
+              await listen<ActiveApprovalPayload>("symbiosis:approval-challenge", (event) => {
+                setActiveApproval(event.payload);
+              })
+            );
+            unlisteners.push(
+              await listen<ResolveApprovalResult>("symbiosis:approval-resolved", () => {
+                setActiveApproval(null);
+              })
+            );
+          } catch {
+            // ignore if Tauri event plugin is unavailable
+          }
+        }
+      })();
+
+      return () => {
+        cancelled = true;
+        for (const unlisten of unlisteners) unlisten();
+      };
+    }
+
+    const hydrateBrokerSnapshot = async () => {
+      const [snapshot, accs, safety, voiceStatus] = await Promise.all([
         brokerClient.connect(),
         brokerClient.listProviderAccounts(),
         brokerClient.getSafetySettings(),
         brokerClient.getVoiceStatus(),
-        brokerClient.getActiveApproval(),
       ]);
       if (cancelled) return;
       setLiveBroker(snapshot.live);
@@ -205,7 +320,6 @@ export function App() {
       setApprovals(snapshot.approvals);
       setAccounts(accs);
       setSafetySettings(safety);
-      if (pendingActive) setActiveApproval(pendingActive);
 
       pushStreamEvent(
         "connected",
@@ -214,6 +328,11 @@ export function App() {
           : "Standalone Liquid Glass preview active",
         "accent"
       );
+    };
+
+    void (async () => {
+      await hydrateBrokerSnapshot();
+      if (cancelled) return;
 
       if (isTauriRuntime()) {
         try {
@@ -231,9 +350,15 @@ export function App() {
           );
           unlisteners.push(
             await listen<OperatingMode>("symbiosis:mode-changed", (event) => {
-              setMode(event.payload);
-              setSafetySettings((prev) => ({ ...prev, mode: event.payload }));
-              setStatusText(`Mode switched to ${event.payload.replace(/_/g, " ")}`);
+              const nextMode = mapBrokerModeToUi(event.payload);
+              setMode(nextMode);
+              setSafetySettings((prev) => ({ ...prev, mode: nextMode }));
+              setStatusText(`Mode switched to ${nextMode.replace(/_/g, " ")}`);
+            })
+          );
+          unlisteners.push(
+            await listen<string>("symbiosis:safety-error", (event) => {
+              pushStreamEvent("safety", `Safety update failed: ${event.payload}`, "danger");
             })
           );
           unlisteners.push(
@@ -244,6 +369,7 @@ export function App() {
                   setVoiceState((prev) => ({
                     ...prev,
                     listening: true,
+                    last_transcript: null,
                     status: "Listening...",
                   }));
                   setStatusText("Listening...");
@@ -254,11 +380,6 @@ export function App() {
           unlisteners.push(
             await listen<boolean>("symbiosis:island-visibility", (event) => {
               setNativeIslandVisible(Boolean(event.payload));
-            })
-          );
-          unlisteners.push(
-            await listen<ActiveApprovalPayload>("symbiosis:approval-challenge", (event) => {
-              setActiveApproval(event.payload);
             })
           );
           unlisteners.push(
@@ -295,84 +416,122 @@ export function App() {
         }
       }
 
-      unsubscribe = brokerClient.subscribeEvents((evt) => {
-        if (evt.stream_event === "waveform") {
-          setWaveformBars(evt.levels);
-          setVoiceState((prev) => ({ ...prev, listening: prev.listening || evt.voice_active }));
-        } else if (evt.stream_event === "transcript") {
-          setVoiceState((prev) => ({
-            ...prev,
-            last_transcript: evt.text,
-            status: `Heard: ${evt.text}`,
-          }));
-          setStatusText(`Heard: ${evt.text}`);
-          pushStreamEvent(
-            evt.is_final ? "voice" : "hearing",
-            `${evt.is_final ? "Heard" : "Hearing"}: "${evt.text}"`,
-            "accent"
-          );
-          if (evt.is_final) {
-            void brokerClient.fetchReplay().then(setReplay);
+      unsubscribe = brokerClient.subscribeEvents(
+        (evt) => {
+          if (evt.stream_event === "waveform") {
+            setWaveformBars(evt.levels);
+            setVoiceState((prev) => ({ ...prev, listening: prev.listening || evt.voice_active }));
+          } else if (evt.stream_event === "transcript") {
+            setVoiceState((prev) => ({
+              ...prev,
+              last_transcript: evt.text,
+              status: `Heard: ${evt.text}`,
+            }));
+            setStatusText(`Heard: ${evt.text}`);
+            pushStreamEvent(
+              evt.is_final ? "voice" : "hearing",
+              `${evt.is_final ? "Heard" : "Hearing"}: "${evt.text}"`,
+              "accent"
+            );
+            if (evt.is_final) {
+              void brokerClient.fetchReplay().then(setReplay);
+            }
+          } else if (evt.stream_event === "island_updated") {
+            setMode(evt.island.mode);
+            setSurface(evt.island.surface);
+            setVoiceState((prev) => ({ ...prev, listening: evt.island.voice_active }));
+            setWaveformBars(evt.island.waveform_bars);
+            setStatusText(evt.island.status_text);
+            pushStreamEvent(
+              "island",
+              `${evt.island.mode} · ${evt.island.status_text}`,
+              evt.island.mode === "preempted" ? "danger" : "accent"
+            );
+          } else if (evt.stream_event === "theme_updated") {
+            setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
+            pushStreamEvent("theme", `Synced preset '${evt.theme.preset}'`, "accent");
+          } else if (evt.stream_event === "safety_policy_updated") {
+            const uiMode = mapBrokerModeToUi(evt.safety.mode);
+            setMode(uiMode);
+            setSafetySettings({
+              mode: uiMode,
+              confirm_outbound_messages: evt.safety.confirm_send,
+              confirm_new_recipients: evt.safety.confirm_new_recipient,
+              confirm_system_settings: evt.safety.confirm_system_settings,
+              locked_protections: { delete: true, pay: true, shell: true, credentials: true },
+            });
+          } else if (evt.stream_event === "account_selected") {
+            pushStreamEvent("account", `Active brain: ${evt.provider_name}`, "accent");
+            void brokerClient.listProviderAccounts().then(setAccounts);
+            void brokerClient.fetchProviders().then(setProviders);
+          } else if (evt.stream_event === "safety_verdict") {
+            pushStreamEvent(
+              "safety",
+              `${evt.action_id} (${evt.risk_tier}): ${evt.reasons[0] ?? "evaluated"}`,
+              !evt.allowed ? "danger" : evt.requires_human_approval ? "warn" : "accent"
+            );
+          } else if (evt.stream_event === "session") {
+            const routed = routeBrokerSessionEvent(evt.event, windowRoute);
+            if (routed.refreshReplay) {
+              void brokerClient.fetchReplay().then(setReplay);
+            }
+            if (routed.refreshApprovals) {
+              void brokerClient.fetchPendingApprovals().then((nextApprovals) => {
+                setApprovals(nextApprovals);
+                if (routed.autoOpenApproval && openApprovalRef.current) {
+                  const target =
+                    nextApprovals.pending.find(
+                      (item) =>
+                        item.action_id === routed.autoOpenApproval?.actionId ||
+                        item.nonce === routed.autoOpenApproval?.nonce
+                    ) ?? nextApprovals.pending[nextApprovals.pending.length - 1];
+                  if (target) {
+                    pushStreamEvent(
+                      "approval",
+                      `Approval requested: ${target.summary}`,
+                      "warn"
+                    );
+                    void openApprovalRef.current(target);
+                  }
+                }
+              });
+            }
+            if (routed.preempted) {
+              setMode("preempted");
+              setVoiceState((prev) => ({ ...prev, listening: false }));
+              setStatusText(`Stopped · ${routed.preempted.reason || "Emergency Stop"}`);
+              pushStreamEvent(
+                "stop",
+                `Preempted: ${routed.preempted.reason || "Hardware Stop"}`,
+                "danger"
+              );
+            }
+            if (routed.modeChanged) {
+              setMode(routed.modeChanged);
+              setSafetySettings((prev) => ({ ...prev, mode: routed.modeChanged! }));
+            }
+          } else if (evt.stream_event === "connected") {
+            setMode(evt.mode);
+            setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
+            setWaveformBars(evt.island.waveform_bars);
+            setStatusText(evt.island.status_text);
           }
-        } else if (evt.stream_event === "island_updated") {
-          setMode(evt.island.mode);
-          setSurface(evt.island.surface);
-          setVoiceState((prev) => ({ ...prev, listening: evt.island.voice_active }));
-          setWaveformBars(evt.island.waveform_bars);
-          setStatusText(evt.island.status_text);
-          pushStreamEvent(
-            "island",
-            `${evt.island.mode} · ${evt.island.status_text}`,
-            evt.island.mode === "preempted" ? "danger" : "accent"
-          );
-        } else if (evt.stream_event === "theme_updated") {
-          setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
-          pushStreamEvent("theme", `Synced preset '${evt.theme.preset}'`, "accent");
-        } else if (evt.stream_event === "safety_policy_updated") {
-          const uiMode: OperatingMode =
-            evt.safety.mode === "guide"
-              ? "assist"
-              : evt.safety.mode === "dry_run"
-                ? "observe"
-                : evt.safety.mode === "confirm_risky"
-                  ? "confirm_risky"
-                  : "hands_free_auto";
-          setMode(uiMode);
-          setSafetySettings({
-            mode: uiMode,
-            confirm_outbound_messages: evt.safety.confirm_send,
-            confirm_new_recipients: evt.safety.confirm_new_recipient,
-            confirm_system_settings: evt.safety.confirm_system_settings,
-            locked_protections: { delete: true, pay: true, shell: true, credentials: true },
-          });
-        } else if (evt.stream_event === "account_selected") {
-          pushStreamEvent("account", `Active brain: ${evt.provider_name}`, "accent");
-          void brokerClient.listProviderAccounts().then(setAccounts);
-        } else if (evt.stream_event === "safety_verdict") {
-          pushStreamEvent(
-            "safety",
-            `${evt.action_id} (${evt.risk_tier}): ${evt.reasons[0] ?? "evaluated"}`,
-            !evt.allowed ? "danger" : evt.requires_human_approval ? "warn" : "accent"
-          );
-        } else if (evt.stream_event === "session") {
-          const inner = evt.event;
-          if (inner.type === "action_executed") {
-            void brokerClient.fetchReplay().then(setReplay);
-            void brokerClient.fetchPendingApprovals().then(setApprovals);
-          } else if (inner.type === "approval_requested") {
-            void brokerClient.fetchPendingApprovals().then(setApprovals);
-          } else if (inner.type === "preempted") {
-            setMode("preempted");
-            setVoiceState((prev) => ({ ...prev, listening: false }));
-            setStatusText("Stopped · Emergency Stop");
+        },
+        (connected, conn) => {
+          if (cancelled) return;
+          setLiveBroker(connected);
+          setBrokerPort(conn?.port ?? null);
+          if (connected) {
+            void hydrateBrokerSnapshot();
+          } else {
+            pushStreamEvent(
+              "disconnected",
+              "Broker stream disconnected — reconnecting automatically…",
+              "warn"
+            );
           }
-        } else if (evt.stream_event === "connected") {
-          setMode(evt.mode);
-          setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
-          setWaveformBars(evt.island.waveform_bars);
-          setStatusText(evt.island.status_text);
         }
-      });
+      );
     })();
 
     return () => {
@@ -380,24 +539,43 @@ export function App() {
       unsubscribe();
       for (const unlisten of unlisteners) unlisten();
     };
-  }, []);
-
-  const isLight = resolveIsLight(theme);
-  const themeVars = useMemo(() => buildThemeCssVars(theme), [theme]);
+  }, [windowRoute]);
 
   const handleThemeChange = (next: ThemeSpec) => {
     setTheme(next);
     void brokerClient.saveTheme(next);
   };
 
-  const handleToggleVoice = () => {
+  const handleStartVoice = () => {
     void (async () => {
-      const next = voiceState.listening
-        ? await brokerClient.voiceStop()
-        : await brokerClient.voiceStart(voiceState.voice_mode, voiceState.trigger_mode);
+      // Clear stale "Heard:" copy when starting a fresh listening turn.
+      setVoiceState((prev) => ({
+        ...prev,
+        listening: true,
+        last_transcript: null,
+        status: "Listening...",
+      }));
+      setStatusText("Listening...");
+      const next = await brokerClient.voiceStart(voiceState.voice_mode, voiceState.trigger_mode);
+      setVoiceState({ ...next, last_transcript: null });
+      setStatusText(next.status);
+    })();
+  };
+
+  const handleStopVoice = () => {
+    void (async () => {
+      const next = await brokerClient.voiceStop();
       setVoiceState(next);
       setStatusText(next.status);
     })();
+  };
+
+  const handleToggleVoice = () => {
+    if (voiceState.listening) {
+      handleStopVoice();
+    } else {
+      handleStartVoice();
+    }
   };
 
   const handleSetVoiceMode = async (
@@ -423,6 +601,17 @@ export function App() {
     pushStreamEvent("account", `Active provider account: ${accountId}`, "accent");
   };
 
+  const handleSelectLocalModel = async (
+    backend: ProviderKind,
+    baseUrl: string,
+    model: string
+  ) => {
+    const res = await brokerClient.selectLocalModel(backend, baseUrl, model);
+    setAccounts(res.accounts);
+    setProviders(res.providers);
+    pushStreamEvent("account", `Active local model: ${backend} (${model})`, "accent");
+  };
+
   const handleRefreshAccounts = async () => {
     const report = await brokerClient.listProviderAccounts();
     setAccounts(report);
@@ -434,7 +623,21 @@ export function App() {
   ): Promise<SaveSecretResponse> => {
     const resp = await brokerClient.saveProviderSecret(provider, secret);
     setSavedSecrets((prev) => ({ ...prev, [provider]: resp.masked }));
-    pushStreamEvent("secret", `Saved ${provider} key (${resp.masked}) to OS Keychain`, "accent");
+    try {
+      const refreshed = await brokerClient.fetchProviders();
+      setProviders(refreshed);
+    } catch {
+      // keep current provider list if refresh fails
+    }
+    const storageLabel =
+      resp.storage === "os_keychain"
+        ? "in OS Keychain"
+        : `in ${resp.storage} (session RAM only)`;
+    pushStreamEvent(
+      "secret",
+      `Saved ${provider} key (${resp.masked}) ${storageLabel}`,
+      resp.storage === "os_keychain" ? "accent" : "warn"
+    );
     return resp;
   };
 
@@ -445,15 +648,21 @@ export function App() {
     pushStreamEvent("safety", `Safety mode: ${updated.mode}`, "accent");
   };
 
+  const handleModeChange = (nextMode: OperatingMode) => {
+    setMode(nextMode);
+    void handleUpdateSafetySettings({ mode: nextMode });
+  };
+
   const handleTriggerTestApproval = async (category: ApprovalCategory) => {
     const challenge = await brokerClient.triggerTestApproval(category);
     if (!isTauriRuntime()) {
       setActiveApproval(challenge);
     }
-    pushStreamEvent("approval", `Opened test Approval Popup (${category})`, "warn");
+    pushStreamEvent("approval", `Opened local test Approval Popup (${category})`, "warn");
   };
 
   const handleOpenPendingApproval = async (item: PendingApprovalView) => {
+    const remainingMs = Math.max(0, item.expires_at_ms - Date.now());
     const challenge = await brokerClient.openApprovalPopup({
       challenge_id: item.nonce,
       action_id: item.action_id,
@@ -465,6 +674,7 @@ export function App() {
       target_bounds: item.target_bounds,
       requires_scroll: item.requires_scroll,
       require_f8_2fa: item.require_f8_2fa,
+      expires_in_ms: remainingMs,
       is_test: false,
       broker_backed: true,
     });
@@ -472,6 +682,8 @@ export function App() {
       setActiveApproval(challenge);
     }
   };
+
+  openApprovalRef.current = handleOpenPendingApproval;
 
   const handleResolveApproval = async (
     challengeId: string,
@@ -513,7 +725,6 @@ export function App() {
     setReplay(nextReplay);
     setApprovals(nextApprovals);
 
-    // Automatically pop the isolated Approval Popup when a pending approval arrives!
     if (res.requires_human_approval) {
       const pendingItem =
         nextApprovals.pending.find((p) => p.action_id === res.action_id) ??
@@ -584,6 +795,9 @@ export function App() {
     setMode(result.operatingMode);
     handleThemeChange(chosenTheme);
     void handleUpdateSafetySettings({ mode: result.operatingMode });
+    void handleSetVoiceMode(
+      result.voicePipeline === "cloud_live_ws" ? "gemini_live" : "local_whisper"
+    );
     void handleSaveProviders({
       active_planner: result.plannerKind,
       active_decider: result.deciderTier,
@@ -591,12 +805,12 @@ export function App() {
     });
     pushStreamEvent(
       "onboarding",
-      `Configured ${result.plannerKind} + ${result.deciderTier} (${result.operatingMode})`,
+      `Configured ${result.plannerKind} + ${result.deciderTier} (${result.operatingMode}, ${result.voicePipeline})`,
       "accent"
     );
   };
 
-  // Dedicated Capture-Excluded Approval Popup Window Route (`index.html#approval`).
+  // Dedicated Approval Popup Window Route (`index.html#approval`).
   if (windowRoute === "approval") {
     return (
       <div style={themeVars}>
@@ -612,15 +826,14 @@ export function App() {
   // Dedicated Floating Dynamic Island Window Route (`index.html#island`).
   if (windowRoute === "island") {
     return (
-      <div style={themeVars} className={isLight ? "text-slate-900" : "text-zinc-100"}>
+      <div style={{ ...themeVars, color: "var(--lg-text)" }}>
         <DynamicIslandWindow
           mode={mode}
-          onModeChange={(nextMode) => {
-            setMode(nextMode);
-            void handleUpdateSafetySettings({ mode: nextMode });
-          }}
+          onModeChange={handleModeChange}
           voiceListening={voiceState.listening}
           onToggleVoice={handleToggleVoice}
+          onStartVoice={handleStartVoice}
+          onStopVoice={handleStopVoice}
           voiceMode={voiceState.voice_mode}
           onVoiceModeChange={(nextEngine) => void handleSetVoiceMode(nextEngine)}
           surface={surface}
@@ -635,6 +848,7 @@ export function App() {
           }}
           onSubmitCommand={async (text) => handleSubmitCommand(text)}
           onEmergencyStop={handleEmergencyStop}
+          liveBroker={liveBroker}
           framelessWindow
           isLight={isLight}
         />
@@ -648,10 +862,8 @@ export function App() {
 
   return (
     <div
-      style={{ ...themeVars, backgroundImage: backdropGradient }}
-      className={`min-h-screen transition-colors duration-300 ${
-        isLight ? "text-slate-900" : "text-zinc-100"
-      }`}
+      style={{ ...themeVars, color: "var(--lg-text)", backgroundImage: backdropGradient }}
+      className="min-h-screen transition-colors duration-300"
     >
       <header className="sticky top-0 z-20 px-4 pt-4 sm:px-6">
         <div className="lg-glass mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
@@ -663,7 +875,7 @@ export function App() {
                 boxShadow: "inset 0 0 0 1px rgba(var(--lg-accent-rgb), 0.35)",
               }}
             >
-              <ShieldCheck className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
+              <ShieldCheck className="h-4 w-4" style={{ color: "var(--lg-accent-ink)" }} />
             </div>
             <div>
               <div className="flex items-center gap-2">
@@ -676,7 +888,7 @@ export function App() {
                       : isLight
                         ? "rgba(15, 23, 42, 0.07)"
                         : "rgba(255, 255, 255, 0.08)",
-                    color: liveBroker ? "var(--lg-accent)" : undefined,
+                    color: liveBroker ? "var(--lg-accent-ink)" : undefined,
                   }}
                 >
                   <Radio className="h-2.5 w-2.5" />
@@ -705,7 +917,7 @@ export function App() {
                   viewMode === "studio"
                     ? {
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                       }
                     : undefined
                 }
@@ -721,7 +933,7 @@ export function App() {
                   viewMode === "island"
                     ? {
                         backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
+                        color: "var(--lg-accent-ink)",
                       }
                     : undefined
                 }
@@ -736,7 +948,7 @@ export function App() {
               onClick={() => setOnboardingOpen(true)}
               className="flex items-center gap-1 rounded-full border border-current/15 px-3 py-1.5 text-xs font-medium transition hover:border-[var(--lg-accent)]"
             >
-              <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
+              <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--lg-accent-ink)" }} />
               Setup
             </button>
 
@@ -745,7 +957,7 @@ export function App() {
                 type="button"
                 onClick={() => void handleToggleNativeIsland()}
                 className="flex items-center gap-1 rounded-full border border-current/15 px-3 py-1.5 text-xs font-medium transition hover:border-[var(--lg-accent)]"
-                style={nativeIslandVisible ? { color: "var(--lg-accent)" } : undefined}
+                style={nativeIslandVisible ? { color: "var(--lg-accent-ink)" } : undefined}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 {nativeIslandVisible ? "Hide Island HUD" : "Pop Out Island"}
@@ -755,7 +967,11 @@ export function App() {
             <button
               type="button"
               onClick={handleEmergencyStop}
-              className="flex items-center gap-1 rounded-full bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/25 transition"
+              className={`flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                isLight
+                  ? "bg-rose-500/15 text-rose-700 hover:bg-rose-500/25"
+                  : "bg-rose-500/15 text-rose-400 hover:bg-rose-500/25"
+              }`}
             >
               <PauseCircle className="h-3.5 w-3.5" />
               Stop
@@ -770,7 +986,7 @@ export function App() {
             activeTab={activeTab}
             onSelectTab={setActiveTab}
             mode={mode}
-            onModeChange={setMode}
+            onModeChange={handleModeChange}
             surface={surface}
             onSurfaceChange={setSurface}
             voiceListening={voiceState.listening}
@@ -788,6 +1004,7 @@ export function App() {
             accounts={accounts}
             savedSecrets={savedSecrets}
             onSelectAccount={handleSelectAccount}
+            onSelectLocalModel={handleSelectLocalModel}
             onRefreshAccounts={handleRefreshAccounts}
             onSaveSecret={handleSaveSecret}
             safetySettings={safetySettings}
@@ -813,12 +1030,11 @@ export function App() {
           <div className="space-y-6">
             <DynamicIslandWindow
               mode={mode}
-              onModeChange={(nextMode) => {
-                setMode(nextMode);
-                void handleUpdateSafetySettings({ mode: nextMode });
-              }}
+              onModeChange={handleModeChange}
               voiceListening={voiceState.listening}
               onToggleVoice={handleToggleVoice}
+              onStartVoice={handleStartVoice}
+              onStopVoice={handleStopVoice}
               voiceMode={voiceState.voice_mode}
               onVoiceModeChange={(nextEngine) => void handleSetVoiceMode(nextEngine)}
               surface={surface}
@@ -833,30 +1049,14 @@ export function App() {
               }}
               onSubmitCommand={async (text) => handleSubmitCommand(text)}
               onEmergencyStop={handleEmergencyStop}
+              liveBroker={liveBroker}
               framelessWindow={false}
-              isLight={isLight}
-            />
-            <FloatingIslandPreview
-              mode={mode}
-              onModeChange={setMode}
-              voiceListening={voiceState.listening}
-              onToggleVoice={handleToggleVoice}
-              surface={surface}
-              waveformBars={waveformBars}
-              statusText={statusText}
-              onEmergencyStop={handleEmergencyStop}
-              onSubmitCommand={async (text) => {
-                await handleSubmitCommand(text);
-              }}
               isLight={isLight}
             />
             <div className="mx-auto max-w-4xl">
               <LiveCommandPanel
                 mode={mode}
-                onModeChange={(nextMode) => {
-                  setMode(nextMode);
-                  void handleUpdateSafetySettings({ mode: nextMode });
-                }}
+                onModeChange={handleModeChange}
                 voiceListening={voiceState.listening}
                 onToggleVoice={handleToggleVoice}
                 voiceMode={voiceState.voice_mode}

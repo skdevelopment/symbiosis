@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Palette,
   Sun,
@@ -53,6 +53,15 @@ export function AppearancePanel({
   const [showJsonTools, setShowJsonTools] = useState(false);
   const [importDraft, setImportDraft] = useState("");
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
   const panelBg = isLight ? "bg-slate-900/[0.04]" : "bg-white/[0.03]";
@@ -61,8 +70,14 @@ export function AppearancePanel({
     : "bg-black/30 border-white/15 text-zinc-100";
 
   const flash = (kind: "ok" | "err", text: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
     setNotice({ kind, text });
-    window.setTimeout(() => setNotice(null), 3200);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setNotice(null);
+    }, 3200);
   };
 
   const updateCustom = (patch: Partial<ThemeSpec>) => {
@@ -133,7 +148,7 @@ export function AppearancePanel({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h2 className="text-lg font-semibold tracking-tight flex items-center gap-2">
-            <Palette className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
+            <Palette className="h-4 w-4" style={{ color: "var(--lg-accent-ink)" }} />
             Liquid Glass Theme Studio
           </h2>
           <p className={`text-sm ${muted}`}>
@@ -148,7 +163,7 @@ export function AppearancePanel({
             className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
             style={{
               backgroundColor: "rgba(var(--lg-accent-rgb), 0.14)",
-              color: "var(--lg-accent)",
+              color: "var(--lg-accent-ink)",
             }}
           >
             <CheckCircle2 className="h-3 w-3" />
@@ -169,7 +184,7 @@ export function AppearancePanel({
                     active
                       ? {
                           backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                          color: "var(--lg-accent)",
+                          color: "var(--lg-accent-ink)",
                         }
                       : undefined
                   }
@@ -187,8 +202,12 @@ export function AppearancePanel({
         <div
           className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${
             notice.kind === "ok"
-              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-              : "border-rose-500/30 bg-rose-500/10 text-rose-400"
+              ? isLight
+                ? "border-emerald-600/30 bg-emerald-500/15 text-emerald-800"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+              : isLight
+                ? "border-rose-600/30 bg-rose-500/15 text-rose-800"
+                : "border-rose-500/30 bg-rose-500/10 text-rose-400"
           }`}
         >
           {notice.kind === "ok" ? (
@@ -312,7 +331,7 @@ export function AppearancePanel({
                   }
                 }}
                 className="flex items-center gap-1.5 rounded-lg border border-current/15 px-3 py-1.5 text-xs font-medium transition hover:border-[var(--lg-accent)]"
-                style={{ color: "var(--lg-accent)" }}
+                style={{ color: "var(--lg-accent-ink)" }}
               >
                 <Upload className="h-3.5 w-3.5" />
                 Import JSON
