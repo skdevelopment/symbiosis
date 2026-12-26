@@ -1,6 +1,8 @@
 //! Loopback HTTP/REST + WebSocket + SSE router protected by [`LocalOriginGuard`] and
 //! constant-time Bearer token authentication.
 
+pub mod config;
+pub mod mcp_connect;
 pub mod models;
 pub mod store;
 
@@ -25,14 +27,24 @@ use symbiosis_protocol::{Mode, PROTOCOL_VERSION, ThemeSpec};
 use thiserror::Error;
 use tokio::sync::broadcast::error::RecvError;
 
+pub use config::{
+    CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
+    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceMode,
+    default_env_var_for_provider, default_excluded_apps, default_secret_key_for_provider,
+    looks_like_plaintext_secret, parse_provider_preset,
+};
+pub use mcp_connect::{
+    McpAgentKind, McpConnectRequest, McpConnectResponse, apply_mcp_config_merge,
+    generate_mcp_connect_response, merge_json_config_preserving_bom,
+};
 pub use models::{
     BridgeDiscovery, BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView,
-    CreateWorkflowRequest, LatencyBreakdown, PendingApprovalView, PendingApprovalsResponse,
-    ProviderPatch, ProviderView, ProvidersResponse, ReplayResponse, ReplayStep,
-    SessionCommandRequest, SessionCommandResponse, SessionSpend, StatusResponse, StopResponse,
-    System1DeciderTier, UpdateProvidersRequest, VoiceState, WorkflowDefinition,
+    CreateWorkflowRequest, DoctorResponse, LatencyBreakdown, PendingApprovalView,
+    PendingApprovalsResponse, ProviderPatch, ProviderView, ProvidersResponse, ReplayResponse,
+    ReplayStep, SessionCommandRequest, SessionCommandResponse, SessionSpend, StatusResponse,
+    StopResponse, System1DeciderTier, UpdateProvidersRequest, VoiceState, WorkflowDefinition,
 };
-pub use store::BrokerRuntimeState;
+pub use store::{BrokerRuntimeState, probe_ollama_loopback};
 
 /// Security rejection reasons from [`LocalOriginGuard`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -209,6 +221,12 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
 
     let protected_routes = Router::new()
         .route("/v1/status", get(status_handler))
+        .route(
+            "/v1/config",
+            get(get_config_handler).put(put_config_handler),
+        )
+        .route("/v1/doctor", get(get_doctor_handler))
+        .route("/v1/mcp/connect", post(post_mcp_connect_handler))
         .route("/v1/theme", get(get_theme_handler).put(put_theme_handler))
         .route(
             "/v1/providers",
@@ -315,6 +333,49 @@ async fn health_handler() -> Json<serde_json::Value> {
 
 async fn status_handler(State(state): State<Arc<ApiState>>) -> Json<StatusResponse> {
     Json(state.runtime.status())
+}
+
+async fn get_config_handler(State(state): State<Arc<ApiState>>) -> Json<ConfigResponse> {
+    Json(state.runtime.config())
+}
+
+async fn put_config_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let parsed: SymbiosisConfig = match serde_json::from_value(raw) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            // Avoid echoing any potential secret values back in the error payload.
+            let msg = if err.to_string().contains("unknown field") {
+                "config rejected: unknown field (raw secret fields like api_key are forbidden in config.toml)"
+            } else {
+                "config rejected: invalid schema or type"
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    match state.runtime.update_config(parsed) {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_doctor_handler(State(state): State<Arc<ApiState>>) -> Json<DoctorResponse> {
+    Json(state.runtime.doctor_snapshot().await)
+}
+
+async fn post_mcp_connect_handler(Json(req): Json<McpConnectRequest>) -> Json<McpConnectResponse> {
+    Json(generate_mcp_connect_response(&req))
 }
 
 async fn get_theme_handler(State(state): State<Arc<ApiState>>) -> Json<ThemeSpec> {
@@ -944,5 +1005,180 @@ mod tests {
                 .iter()
                 .any(|s| s.risk_tier == RiskTier::HardForbidden)
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn config_doctor_and_mcp_connect_endpoints_enforce_guard_and_zero_plaintext_secrets() {
+        let temp_dir = std::env::temp_dir().join(format!("symbiosis-api-cfg-{}", Uuid::new_v4()));
+        let app = build_loopback_router(test_state(Some(temp_dir.clone())));
+
+        // 1. Unauthorized / untrusted origin blocked on /v1/config and /v1/doctor.
+        for uri in ["/v1/config", "/v1/doctor"] {
+            let unauth = HttpRequest::builder()
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:47777")
+                .body(Body::empty())
+                .expect("req");
+            assert_eq!(
+                app.clone().oneshot(unauth).await.expect("resp").status(),
+                StatusCode::UNAUTHORIZED
+            );
+
+            let evil_origin = HttpRequest::builder()
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:47777")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req");
+            assert_eq!(
+                app.clone()
+                    .oneshot(evil_origin)
+                    .await
+                    .expect("resp")
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        // 2. GET /v1/config returns default ConfirmRisky config.
+        let get_cfg = HttpRequest::builder()
+            .uri("/v1/config")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let cfg_resp = app.clone().oneshot(get_cfg).await.expect("get cfg");
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let cfg_body: ConfigResponse =
+            serde_json::from_slice(&to_bytes(cfg_resp.into_body(), 65_536).await.expect("bytes"))
+                .expect("json");
+        assert_eq!(cfg_body.config.default_mode, Mode::ConfirmRisky);
+        assert!(!cfg_body.secret_status.plaintext_secrets_allowed);
+
+        // 3. PUT /v1/config validates, persists 0600 config.toml, and rejects plaintext secrets!
+        let mut updated = cfg_body.config.clone();
+        updated.provider =
+            config::ProviderConfig::for_preset(symbiosis_providers::ProviderKind::Ollama);
+        updated.decider = config::DeciderConfig::for_kind(DeciderKind::OllamaLogprobs);
+        let put_ok = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/config")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&updated).expect("ser")))
+            .expect("req");
+        let put_resp = app.clone().oneshot(put_ok).await.expect("put cfg");
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        assert!(temp_dir.join("config.toml").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(temp_dir.join("config.toml"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Attempt to sneak an unknown `api_key` field -> 400 and never echoed!
+        let sneaky = serde_json::json!({
+            "default_mode": "confirm_risky",
+            "api_key": "sk-live-secret-never-echo-999"
+        });
+        let put_sneaky = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/config")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&sneaky).expect("ser")))
+            .expect("req");
+        let sneaky_resp = app.clone().oneshot(put_sneaky).await.expect("sneaky");
+        assert_eq!(sneaky_resp.status(), StatusCode::BAD_REQUEST);
+        let sneaky_txt = String::from_utf8(
+            to_bytes(sneaky_resp.into_body(), 65_536)
+                .await
+                .expect("bytes")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(!sneaky_txt.contains("sk-live-secret-never-echo-999"));
+
+        // Attempt to put raw API key inside `provider.api_key_env` -> 400 and never echoed!
+        let mut raw_secret_cfg = updated;
+        raw_secret_cfg.provider.api_key_env = Some("sk-proj-super-secret-token-777".to_owned());
+        let put_secret = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/config")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&raw_secret_cfg).expect("ser"),
+            ))
+            .expect("req");
+        let secret_resp = app.clone().oneshot(put_secret).await.expect("secret");
+        assert_eq!(secret_resp.status(), StatusCode::BAD_REQUEST);
+        let secret_txt = String::from_utf8(
+            to_bytes(secret_resp.into_body(), 65_536)
+                .await
+                .expect("bytes")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(!secret_txt.contains("sk-proj-super-secret-token-777"));
+
+        // 4. GET /v1/doctor returns valid live diagnostics.
+        let doc_req = HttpRequest::builder()
+            .uri("/v1/doctor")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let doc_resp = app.clone().oneshot(doc_req).await.expect("doctor");
+        assert_eq!(doc_resp.status(), StatusCode::OK);
+        let doctor: DoctorResponse =
+            serde_json::from_slice(&to_bytes(doc_resp.into_body(), 65_536).await.expect("bytes"))
+                .expect("json");
+        assert_eq!(doctor.service, "symbiosis-broker");
+        assert!(doctor.config_valid);
+        assert_ne!(doctor.host.os, "");
+
+        // 5. POST /v1/mcp/connect returns valid JSON snippets for all 5 coding agents.
+        for agent in McpAgentKind::ALL {
+            let conn_req = HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/v1/mcp/connect")
+                .header(header::HOST, "127.0.0.1:47777")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&McpConnectRequest {
+                        agent,
+                        binary_path: None,
+                        fake_desktop: false,
+                    })
+                    .expect("ser"),
+                ))
+                .expect("req");
+            let conn_resp = app.clone().oneshot(conn_req).await.expect("connect");
+            assert_eq!(conn_resp.status(), StatusCode::OK);
+            let parsed: McpConnectResponse = serde_json::from_slice(
+                &to_bytes(conn_resp.into_body(), 65_536)
+                    .await
+                    .expect("bytes"),
+            )
+            .expect("json");
+            assert_eq!(parsed.agent, agent);
+            let _: serde_json::Value =
+                serde_json::from_str(&parsed.snippet_json).expect("snippet valid json");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

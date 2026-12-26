@@ -257,3 +257,22 @@ fn invoke_foreground_control_mta(target_label: &str) -> bool {
         invoked
     }
 }
+
+/// Non-blocking probe verifying raw COM `IUIAutomation` (`CUIAutomation`) can be instantiated.
+pub fn probe_uia_available() -> Result<(), OsError> {
+    // SAFETY: Initializes COM on the current thread if needed, instantiates `CUIAutomation`,
+    // immediately drops it, and balances `CoUninitialize`.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let did_init = hr.is_ok();
+        let res: Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+        let out = res
+            .map(|_| ())
+            .map_err(|e| OsError::Driver(format!("CoCreateInstance(CUIAutomation) failed: {e}")));
+        if did_init {
+            CoUninitialize();
+        }
+        out
+    }
+}

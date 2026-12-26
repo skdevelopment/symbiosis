@@ -1,6 +1,7 @@
 //! Cross-platform desktop perception, input, preemption, and secret-storage traits
 //! covering macOS 14+, Windows 10/11, and Linux (Wayland + X11 first-class).
 
+pub mod diagnostics;
 pub mod drivers;
 pub mod fake;
 pub mod imaging;
@@ -19,6 +20,11 @@ use serde::{Deserialize, Serialize};
 use symbiosis_protocol::{Action, ControlNode, FrameSignature, Point, Rect};
 use thiserror::Error;
 
+pub use diagnostics::{
+    CapabilitiesSnapshot, CheckStatus, DiagnosticCheck, HostDiagnostics, LinuxDiagnostics,
+    MacOsDiagnostics, SecretStoreDiagnostics, WindowsDiagnostics, classify_windows_integrity_rid,
+    detect_host_diagnostics, detect_host_diagnostics_async,
+};
 pub use fake::FakeDesktop;
 pub use imaging::{
     HdrToSdrLut, LUMA_GRID_HEIGHT, LUMA_GRID_LEN, LUMA_GRID_WIDTH, LumaGrid, blackout_bgra_rects,

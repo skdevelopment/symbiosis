@@ -1,7 +1,7 @@
 //! Typed REST, WebSocket, and SSE wire contracts for the loopback Symbiosis Broker API.
 
 use serde::{Deserialize, Serialize};
-use symbiosis_os::{OsCapabilities, OsTarget};
+use symbiosis_os::{HostDiagnostics, OsCapabilities, OsTarget};
 use symbiosis_overlay::DynamicIslandState;
 use symbiosis_protocol::{ExecutionSurface, Mode, RiskTier, SessionEvent, ThemeSpec};
 use symbiosis_providers::{ProviderKind, ProviderProfile};
@@ -360,4 +360,19 @@ pub enum BrokerStreamEvent {
         reasons: Vec<String>,
         timestamp_ms: u64,
     },
+}
+
+/// Live diagnostic snapshot returned by `GET /v1/doctor` for the Studio UI and CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorResponse {
+    pub service: String,
+    pub protocol_version: String,
+    pub host: HostDiagnostics,
+    pub config_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+    pub ollama_reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_store_warning: Option<String>,
+    pub timestamp_ms: u64,
 }

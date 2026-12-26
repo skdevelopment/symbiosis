@@ -32,3 +32,6 @@ symbiosis-policy.workspace = true
 symbiosis-protocol.workspace = true
 symbiosis-providers.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
