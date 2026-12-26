@@ -11,10 +11,12 @@ import {
   Palette,
   MousePointer2,
   ShieldAlert,
+  Sparkles,
 } from "lucide-react";
 import type {
   CapabilitiesView,
   CreateWorkflowRequest,
+  DoctorDiagnostics,
   ExecutionSurface,
   OperatingMode,
   PendingApprovalsResponse,
@@ -28,6 +30,7 @@ import type {
   WorkflowDefinition,
 } from "../types";
 import { AppearancePanel } from "./AppearancePanel";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { LiveCommandPanel, type StreamFeedItem } from "./LiveCommandPanel";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { ReplayPanel } from "./ReplayPanel";
@@ -59,6 +62,8 @@ interface StudioConsoleProps {
   onTriggerWorkflow: (wf: WorkflowDefinition) => Promise<void>;
   onSubmitCommand: (text: string, targetApp?: string) => Promise<SessionCommandResponse>;
   onEmergencyStop: () => void;
+  onRefreshDiagnostics: () => Promise<DoctorDiagnostics>;
+  onOpenOnboarding: () => void;
   isLight: boolean;
 }
 
@@ -70,7 +75,7 @@ const NAV_ITEMS: { id: StudioTab; label: string; icon: typeof Activity }[] = [
   { id: "voice", label: "Voice & Audio", icon: Mic },
   { id: "safety", label: "Safety & Approvals", icon: Shield },
   { id: "appearance", label: "Appearance", icon: Palette },
-  { id: "mcp", label: "MCP & API", icon: Terminal },
+  { id: "mcp", label: "Diagnostics & MCP", icon: Terminal },
 ];
 
 export function StudioConsole({
@@ -99,6 +104,8 @@ export function StudioConsole({
   onTriggerWorkflow,
   onSubmitCommand,
   onEmergencyStop,
+  onRefreshDiagnostics,
+  onOpenOnboarding,
   isLight,
 }: StudioConsoleProps) {
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
@@ -142,6 +149,16 @@ export function StudioConsole({
             </button>
           );
         })}
+
+        <div className="hidden lg:block my-1 border-t border-current/10" />
+        <button
+          type="button"
+          onClick={onOpenOnboarding}
+          className="flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium opacity-80 transition hover:opacity-100 whitespace-nowrap"
+        >
+          <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent)" }} />
+          <span>Setup Wizard</span>
+        </button>
       </nav>
 
       {/* Main Liquid Glass Content Surface */}
@@ -401,28 +418,12 @@ export function StudioConsole({
         )}
 
         {activeTab === "mcp" && (
-          <div className="space-y-4">
-            <h2 className="text-lg font-semibold tracking-tight">MCP Server &amp; Loopback API</h2>
-            <p className={`text-sm ${muted}`}>
-              Loopback HTTP/WS/SSE (<code>127.0.0.1</code> with <code>0600</code>{" "}
-              <code>bridge.json</code>) protected by <code>LocalOriginGuard</code> (CSRF, CSWSH,
-              DNS-rebinding defense) + constant-time Bearer auth. MCP enforces Observe-First
-              single-use 30 s epoch tokens and cannot self-approve confirmations.
-            </p>
-            <pre
-              className={`overflow-x-auto rounded-xl border p-4 text-xs font-mono ${cardBg}`}
-              style={{ color: "var(--lg-accent)" }}
-            >
-{`{
-  "mcpServers": {
-    "symbiosis": {
-      "command": "symbiosis",
-      "args": ["mcp"]
-    }
-  }
-}`}
-            </pre>
-          </div>
+          <DiagnosticsPanel
+            capabilities={capabilities}
+            liveBroker={themeSyncedLive}
+            onRefreshDiagnostics={onRefreshDiagnostics}
+            isLight={isLight}
+          />
         )}
       </section>
     </div>

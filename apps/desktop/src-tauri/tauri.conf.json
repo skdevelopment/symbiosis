@@ -27,8 +27,8 @@
         "label": "island",
         "title": "Symbiosis Dynamic Island",
         "url": "index.html#island",
-        "width": 580,
-        "height": 96,
+        "width": 620,
+        "height": 152,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -44,6 +44,35 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all"
+    "targets": ["deb", "rpm", "appimage", "dmg", "app", "msi", "nsis"],
+    "publisher": "Symbiosis Contributors",
+    "category": "Productivity",
+    "shortDescription": "Security-hardened voice-and-screen desktop agent",
+    "longDescription": "Symbiosis Studio and Liquid Glass Floating Dynamic Island desktop shell with foreground voice control, <5ms hardware preemption, L0 safety gate, and isolated approval boundary.",
+    "license": "MIT OR Apache-2.0",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "linux": {
+      "deb": {
+        "section": "utils"
+      },
+      "rpm": {},
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }

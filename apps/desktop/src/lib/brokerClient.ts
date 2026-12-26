@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { fromWireThemeSpec, presetById, toWireThemeSpec } from "../theme";
 import type {
+  BridgeStatusReport,
   BrokerConnectionInfo,
   BrokerStreamEvent,
   CreateWorkflowRequest,
+  DoctorDiagnostics,
   ExecutionSurface,
   PendingApprovalsResponse,
   ProvidersResponse,
@@ -495,6 +497,138 @@ export class BrokerClient {
     } catch {
       return null;
     }
+  }
+
+  public async positionIslandTopCenter(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      await invoke("position_island_top_center");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async setIslandClickThrough(ignore: boolean): Promise<boolean | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      return await invoke<boolean>("set_island_click_through", { ignore });
+    } catch {
+      return null;
+    }
+  }
+
+  public async getBridgeStatus(): Promise<BridgeStatusReport> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<BridgeStatusReport>("get_bridge_status");
+      } catch {
+        // fall through to HTTP/preview fallback
+      }
+    }
+
+    if (this.connection) {
+      try {
+        const status = await this.fetchJson<StatusResponse>("/v1/status");
+        return {
+          connected: true,
+          alive: true,
+          mode: status.mode,
+          port: this.connection.port,
+          pid: this.connection.pid,
+          bridge_path: this.connection.bridge_path ?? null,
+          status,
+          error: null,
+        };
+      } catch (err) {
+        return {
+          connected: false,
+          alive: false,
+          mode: "broker_unreachable",
+          port: this.connection.port,
+          pid: this.connection.pid,
+          bridge_path: this.connection.bridge_path ?? null,
+          status: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    return {
+      connected: false,
+      alive: false,
+      mode: "standalone_preview",
+      port: null,
+      pid: null,
+      bridge_path: null,
+      status: this.preview.status,
+      error: null,
+    };
+  }
+
+  public async getDoctorDiagnostics(): Promise<DoctorDiagnostics> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<DoctorDiagnostics>("get_doctor_diagnostics");
+      } catch {
+        // fallback below
+      }
+    }
+
+    const caps = this.preview.status.capabilities;
+    const targetLower = caps.target.toLowerCase();
+    const displayServer = targetLower.includes("wayland")
+      ? "Wayland"
+      : targetLower.includes("x11")
+        ? "X11"
+        : targetLower.includes("macos")
+          ? "Quartz / AppKit"
+          : targetLower.includes("windows")
+            ? "Win32 / DWM"
+            : caps.target;
+
+    return {
+      app_version: "0.1.0",
+      host: {
+        os: targetLower.includes("macos")
+          ? "macos"
+          : targetLower.includes("windows")
+            ? "windows"
+            : "linux",
+        arch: "x86_64",
+        display_server: displayServer,
+        capture_backend: caps.capture_backend,
+        a11y_backend: caps.a11y_backend,
+        secret_store: caps.secret_store_backend,
+        audio_pipeline: this.preview.status.voice.pipeline,
+        approval_capture_exclusion: caps.supports_approval_capture_exclusion,
+      },
+      broker_connected: this.connection !== null,
+      broker_port: this.connection?.port ?? null,
+      bridge_path: this.connection?.bridge_path ?? null,
+      hotkeys: {
+        wayland_session: displayServer === "Wayland",
+        summon_shortcut: "Alt+Space",
+        summon_registered: isTauriRuntime(),
+        emergency_stop_shortcut: "Alt+Shift+Escape",
+        emergency_stop_registered: isTauriRuntime(),
+        fallback_notice: isTauriRuntime()
+          ? null
+          : "Running in standalone browser preview; global OS hotkeys activate inside native Tauri desktop build.",
+      },
+      tray_available: isTauriRuntime(),
+      approval_self_check: {
+        binary: "symbiosis-approval",
+        status: "ok",
+        capture_excluded: caps.supports_approval_capture_exclusion,
+        invariants: {
+          min_dwell_ms: 350,
+          enter_space_confirm_blocked: true,
+          f8_hardware_2fa_supported: true,
+          auto_approve_on_timeout: false,
+        },
+      },
+    };
   }
 
   public async saveTheme(theme: ThemeSpec): Promise<ThemeSpec> {

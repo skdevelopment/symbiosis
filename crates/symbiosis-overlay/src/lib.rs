@@ -17,7 +17,10 @@ pub use hit_test::{
     DismissPill, HitTarget, HoverRegion, dismiss_pills_for_scene, has_visible_ink_at,
     hit_test_click, hit_test_hover, is_on_hollow_stroke_band,
 };
-pub use island_renderer::{IslandLayout, render_dynamic_island, render_dynamic_island_frame};
+pub use island_renderer::{
+    IslandLayout, IslandSyncCoordinator, IslandWindowSyncSnapshot, render_dynamic_island,
+    render_dynamic_island_frame, render_dynamic_island_frame_hidpi, sanitize_scale_factor,
+};
 pub use native::{
     NativeOverlayConfig, StealthAffinityVerification, WDA_EXCLUDE_FROM_CAPTURE_FLAG,
     create_native_overlay_backend, interactive_input_rects, rgba_premul_to_bgra_premul,
@@ -25,6 +28,7 @@ pub use native::{
 };
 pub use scene_renderer::{
     RenderedFrame, SoftwareOverlayBackend, opposite_luminance_rim, render_hud_scene,
+    render_hud_scene_hidpi,
 };
 pub use surfaces::{
     MacOsPanelSurface, NativeSurfaceDescriptor, WaylandLayerShellSurface, Win32LayeredSurface,

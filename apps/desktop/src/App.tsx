@@ -7,9 +7,12 @@ import {
   PauseCircle,
   Radio,
   ShieldCheck,
+  Sparkles,
 } from "lucide-react";
+import { DynamicIslandWindow } from "./components/DynamicIslandWindow";
 import { FloatingIslandPreview } from "./components/FloatingIslandPreview";
 import { LiveCommandPanel, type StreamFeedItem } from "./components/LiveCommandPanel";
+import { OnboardingWizard, loadOnboardingState } from "./components/OnboardingWizard";
 import { StudioConsole } from "./components/StudioConsole";
 import { brokerClient, isTauriRuntime } from "./lib/brokerClient";
 import { buildThemeCssVars, fromWireThemeSpec, presetById, resolveIsLight } from "./theme";
@@ -17,6 +20,7 @@ import type {
   CapabilitiesView,
   CreateWorkflowRequest,
   ExecutionSurface,
+  OnboardingState,
   OperatingMode,
   PendingApprovalsResponse,
   ProvidersResponse,
@@ -40,6 +44,12 @@ export function App() {
   const [viewMode, setViewMode] = useState<"studio" | "island">("studio");
   const [nativeIslandVisible, setNativeIslandVisible] = useState(false);
   const [activeTab, setActiveTab] = useState<StudioTab>("overview");
+  const [onboardingState, setOnboardingState] = useState<OnboardingState>(() =>
+    loadOnboardingState()
+  );
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(
+    () => detectHashWindowRoute() === "studio" && !loadOnboardingState().completed
+  );
   const [mode, setMode] = useState<OperatingMode>("confirm_risky");
   const [surface, setSurface] = useState<ExecutionSurface>("foreground_primary");
   const [voiceListening, setVoiceListening] = useState(true);
@@ -108,6 +118,9 @@ export function App() {
     let unsubscribe = () => {};
     let unlistenTheme: (() => void) | null = null;
     let unlistenStop: (() => void) | null = null;
+    let unlistenMode: (() => void) | null = null;
+    let unlistenSummon: (() => void) | null = null;
+    let unlistenVisibility: (() => void) | null = null;
     let cancelled = false;
 
     void (async () => {
@@ -145,6 +158,25 @@ export function App() {
             setVoiceListening(false);
             setStatusText("Preempted · Emergency Stop");
           });
+          unlistenMode = await listen<OperatingMode>("symbiosis:mode-changed", (event) => {
+            setMode(event.payload);
+            setStatusText(`Mode switched to ${event.payload.replace("_", " ")}`);
+          });
+          unlistenSummon = await listen<{ start_listening?: boolean }>(
+            "symbiosis:island-summon",
+            (event) => {
+              if (event.payload?.start_listening) {
+                setVoiceListening(true);
+                setStatusText("Listening · Summoned via Alt+Space");
+              }
+            }
+          );
+          unlistenVisibility = await listen<boolean>(
+            "symbiosis:island-visibility",
+            (event) => {
+              setNativeIslandVisible(Boolean(event.payload));
+            }
+          );
         } catch {
           // ignore if Tauri event plugin is unavailable
         }
@@ -188,6 +220,9 @@ export function App() {
       unsubscribe();
       if (unlistenTheme) unlistenTheme();
       if (unlistenStop) unlistenStop();
+      if (unlistenMode) unlistenMode();
+      if (unlistenSummon) unlistenSummon();
+      if (unlistenVisibility) unlistenVisibility();
     };
   }, []);
 
@@ -249,14 +284,28 @@ export function App() {
     }
   };
 
-  // Dedicated second Tauri window route (`index.html#island`): transparent always-on-top pill.
+  const handleOnboardingComplete = (result: OnboardingState, chosenTheme: ThemeSpec) => {
+    setOnboardingState(result);
+    setOnboardingOpen(false);
+    setMode(result.operatingMode);
+    handleThemeChange(chosenTheme);
+    void handleSaveProviders({
+      active_planner: result.plannerKind,
+      active_decider: result.deciderTier,
+      cli_bridge_enabled: result.cliBridgeOptIn,
+    });
+    pushStreamEvent(
+      "onboarding",
+      `Configured ${result.plannerKind} + ${result.deciderTier} (${result.operatingMode})`,
+      "accent"
+    );
+  };
+
+  // Dedicated second Tauri window route (`index.html#island`): transparent always-on-top Liquid Glass pill.
   if (windowRoute === "island") {
     return (
-      <div
-        style={themeVars}
-        className={isLight ? "text-slate-900" : "text-zinc-100"}
-      >
-        <FloatingIslandPreview
+      <div style={themeVars} className={isLight ? "text-slate-900" : "text-zinc-100"}>
+        <DynamicIslandWindow
           mode={mode}
           onModeChange={setMode}
           voiceListening={voiceListening}
@@ -264,6 +313,8 @@ export function App() {
           surface={surface}
           waveformBars={waveformBars}
           statusText={statusText}
+          pendingApprovalCount={approvals.pending.length}
+          onSubmitCommand={async (text) => handleSubmitCommand(text)}
           onEmergencyStop={handleEmergencyStop}
           framelessWindow
           isLight={isLight}
@@ -361,6 +412,15 @@ export function App() {
               </button>
             </div>
 
+            <button
+              type="button"
+              onClick={() => setOnboardingOpen(true)}
+              className="flex items-center gap-1 rounded-full border border-current/15 px-3 py-1.5 text-xs font-medium transition hover:border-[var(--lg-accent)]"
+            >
+              <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
+              Setup
+            </button>
+
             {isTauriRuntime() && (
               <button
                 type="button"
@@ -413,10 +473,26 @@ export function App() {
             onTriggerWorkflow={handleTriggerWorkflow}
             onSubmitCommand={handleSubmitCommand}
             onEmergencyStop={handleEmergencyStop}
+            onRefreshDiagnostics={() => brokerClient.getDoctorDiagnostics()}
+            onOpenOnboarding={() => setOnboardingOpen(true)}
             isLight={isLight}
           />
         ) : (
           <div className="space-y-6">
+            <DynamicIslandWindow
+              mode={mode}
+              onModeChange={setMode}
+              voiceListening={voiceListening}
+              onToggleVoice={() => setVoiceListening((v) => !v)}
+              surface={surface}
+              waveformBars={waveformBars}
+              statusText={statusText}
+              pendingApprovalCount={approvals.pending.length}
+              onSubmitCommand={async (text) => handleSubmitCommand(text)}
+              onEmergencyStop={handleEmergencyStop}
+              framelessWindow={false}
+              isLight={isLight}
+            />
             <FloatingIslandPreview
               mode={mode}
               onModeChange={setMode}
@@ -449,6 +525,16 @@ export function App() {
           </div>
         )}
       </main>
+
+      <OnboardingWizard
+        open={onboardingOpen}
+        initialState={onboardingState}
+        currentTheme={theme}
+        onPreviewTheme={setTheme}
+        onComplete={handleOnboardingComplete}
+        onDismiss={() => setOnboardingOpen(false)}
+        isLight={isLight}
+      />
     </div>
   );
 }

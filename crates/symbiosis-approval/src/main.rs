@@ -1,7 +1,7 @@
 use clap::Parser;
 use symbiosis_approval::{
     ApprovalCaptureExclusion, ApprovalIpcServer, ApprovalPresenter, ApprovalVisualStyle,
-    IpcSecretKey, LiquidGlassApprovalPresenter,
+    IpcSecretKey, LiquidGlassApprovalPresenter, build_self_check_report,
 };
 use symbiosis_protocol::MIN_APPROVAL_DWELL_MS;
 
@@ -15,6 +15,10 @@ struct Cli {
     /// Print capability metadata as JSON and exit.
     #[arg(long)]
     info: bool,
+
+    /// Run self-diagnostics verifying capture-exclusion capability and dwell/2FA invariants as JSON.
+    #[arg(long)]
+    check_self: bool,
 
     /// Bind an isolated 0600 Unix socket IPC listener at this path (POSIX only).
     #[cfg(unix)]
@@ -34,6 +38,12 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.check_self {
+        let report = build_self_check_report();
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     if cli.info {
         let style = ApprovalVisualStyle::default();
         let presenter = LiquidGlassApprovalPresenter::default();
@@ -78,4 +88,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("symbiosis-approval must be launched by symbiosis-broker over peer-cred IPC");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_check_self_diagnostic_flag() {
+        let cli = Cli::try_parse_from(["symbiosis-approval", "--check-self"])
+            .expect("parse --check-self");
+        assert!(cli.check_self);
+        assert!(!cli.info);
+
+        let report = build_self_check_report();
+        let json: serde_json::Value =
+            serde_json::to_value(&report).expect("serialize report to JSON Value");
+        assert_eq!(json["binary"], "symbiosis-approval");
+        assert_eq!(json["capture_excluded"], true);
+        assert_eq!(json["invariants"]["min_dwell_ms"], 350);
+        assert_eq!(json["invariants"]["f8_hardware_2fa_supported"], true);
+        assert_eq!(json["invariants"]["enter_space_confirm_blocked"], true);
+        assert_eq!(json["invariants"]["auto_approve_on_timeout"], false);
+    }
 }
