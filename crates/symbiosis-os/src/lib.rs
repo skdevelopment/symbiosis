@@ -3,7 +3,16 @@
 
 pub mod drivers;
 pub mod fake;
+pub mod imaging;
+pub mod input_common;
 pub mod perception;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -11,6 +20,15 @@ use symbiosis_protocol::{Action, ControlNode, FrameSignature, Point, Rect};
 use thiserror::Error;
 
 pub use fake::FakeDesktop;
+pub use imaging::{
+    HdrToSdrLut, LUMA_GRID_HEIGHT, LUMA_GRID_LEN, LUMA_GRID_WIDTH, LumaGrid, blackout_bgra_rects,
+    blackout_rgb_rects, blackout_rgba_rects, is_excluded_vault_window, should_exclude_window,
+};
+pub use input_common::{
+    DoubleEscapeDetector, DynamicXkbKeymapBuilder, HeldInputLedger, KeyChord, KeyModifier,
+    LogicalKey, OwnedHeldInput, PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG,
+    SYMBIOSIS_EVENT_TAG_U64, SYMBIOSIS_EVENT_TAG_USIZE, parse_key_chord, unicode_to_x11_keysym,
+};
 pub use perception::{
     CaretFlickerDetector, MotionRing, PASSWORD_BLACKOUT_PAD_PX, password_blackout_rects,
 };
@@ -114,6 +132,147 @@ pub trait DesktopDriver: CaptureDriver + A11yDriver + InputDriver + PreemptionMo
     fn capabilities(&self) -> OsCapabilities;
 }
 
+/// Platform-native [`DesktopDriver`] wrapper constructed by [`create_native_driver`].
+pub struct NativeDesktopDriver {
+    #[cfg(target_os = "linux")]
+    inner: linux::LinuxDesktopDriver,
+    #[cfg(target_os = "macos")]
+    inner: macos::MacOsDesktopDriver,
+    #[cfg(target_os = "windows")]
+    inner: windows::WindowsDesktopDriver,
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    inner: FakeDesktop,
+}
+
+#[async_trait]
+impl CaptureDriver for NativeDesktopDriver {
+    async fn capture_frame(&self) -> Result<CapturedFrame, OsError> {
+        self.inner.capture_frame().await
+    }
+}
+
+#[async_trait]
+impl A11yDriver for NativeDesktopDriver {
+    async fn focused_controls(&self) -> Result<Vec<ControlNode>, OsError> {
+        self.inner.focused_controls().await
+    }
+}
+
+#[async_trait]
+impl InputDriver for NativeDesktopDriver {
+    async fn execute(&self, action: &Action) -> Result<(), OsError> {
+        self.inner.execute(action).await
+    }
+
+    async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
+        self.inner.move_cursor(point).await
+    }
+
+    async fn release_all_owned_inputs(&self) -> Result<(), OsError> {
+        self.inner.release_all_owned_inputs().await
+    }
+}
+
+#[async_trait]
+impl PreemptionMonitor for NativeDesktopDriver {
+    async fn poll_preemption(&self) -> Option<PreemptionSignal> {
+        self.inner.poll_preemption().await
+    }
+}
+
+impl DesktopDriver for NativeDesktopDriver {
+    fn capabilities(&self) -> OsCapabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// Platform-native [`SecretStore`] wrapper constructed by [`create_native_secret_store`].
+pub struct NativeSecretStore {
+    #[cfg(target_os = "linux")]
+    inner: linux::secrets::LinuxSecretStore,
+    #[cfg(target_os = "macos")]
+    inner: macos::secrets::MacOsSecretStore,
+    #[cfg(target_os = "windows")]
+    inner: windows::secrets::WindowsSecretStore,
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    inner: FakeDesktop,
+}
+
+#[async_trait]
+impl SecretStore for NativeSecretStore {
+    async fn put_secret(&self, key: &str, value: &str) -> Result<(), OsError> {
+        self.inner.put_secret(key, value).await
+    }
+
+    async fn get_secret(&self, key: &str) -> Result<String, OsError> {
+        self.inner.get_secret(key).await
+    }
+
+    async fn delete_secret(&self, key: &str) -> Result<(), OsError> {
+        self.inner.delete_secret(key).await
+    }
+}
+
+/// Constructs the active host OS's native [`DesktopDriver`].
+///
+/// Returns graceful structured [`OsError`] diagnostics when running headless (e.g., Linux CI
+/// without `WAYLAND_DISPLAY` or `DISPLAY`) or when OS privacy permissions are not yet granted.
+pub fn create_native_driver() -> Result<NativeDesktopDriver, OsError> {
+    tracing::debug!(target = ?host_capabilities().target, "initializing native Symbiosis desktop driver");
+    #[cfg(target_os = "linux")]
+    {
+        Ok(NativeDesktopDriver {
+            inner: linux::LinuxDesktopDriver::connect()?,
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(NativeDesktopDriver {
+            inner: macos::MacOsDesktopDriver::connect()?,
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(NativeDesktopDriver {
+            inner: windows::WindowsDesktopDriver::connect()?,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(NativeDesktopDriver {
+            inner: FakeDesktop::default(),
+        })
+    }
+}
+
+/// Constructs the active host OS's native [`SecretStore`].
+pub fn create_native_secret_store() -> Result<NativeSecretStore, OsError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(NativeSecretStore {
+            inner: linux::secrets::LinuxSecretStore::default(),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(NativeSecretStore {
+            inner: macos::secrets::MacOsSecretStore::default(),
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(NativeSecretStore {
+            inner: windows::secrets::WindowsSecretStore::default(),
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(NativeSecretStore {
+            inner: FakeDesktop::default(),
+        })
+    }
+}
+
 /// Detects the current host OS / display-server capability descriptor.
 pub fn host_capabilities() -> OsCapabilities {
     #[cfg(target_os = "macos")]
@@ -126,10 +285,11 @@ pub fn host_capabilities() -> OsCapabilities {
     }
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            drivers::linux::wayland::capabilities()
-        } else {
-            drivers::linux::x11::capabilities()
+        match linux::detect_session().backend {
+            linux::LinuxDisplayBackend::Wayland => drivers::linux::wayland::capabilities(),
+            linux::LinuxDisplayBackend::X11 | linux::LinuxDisplayBackend::Headless => {
+                drivers::linux::x11::capabilities()
+            }
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -146,5 +306,18 @@ pub fn host_capabilities() -> OsCapabilities {
             supports_approval_capture_exclusion: false,
             rejects_plaintext_secret_fallback: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_secret_store_and_reports_host_capabilities() {
+        let caps = host_capabilities();
+        assert!(caps.supports_foreground_control);
+        assert!(caps.rejects_plaintext_secret_fallback);
+        let _store = create_native_secret_store().expect("construct native secret store");
     }
 }
