@@ -6,14 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "System-1 zero-output-token Decider trait, bias cancellation, fail-closed timeout wrapper, and wire codecs"
+description = "System-1 zero-output-token Decider trait, live pooled HTTP clients, bias cancellation, fail-closed timeout wrapper, and wire codecs"
 
 [lints]
 workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

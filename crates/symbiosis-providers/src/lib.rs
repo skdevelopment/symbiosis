@@ -1,12 +1,37 @@
-//! Zero-SDK Planner & Verifier provider contracts, BYOK/local provider catalog,
-//! and opt-in sandboxed CLI subscription bridge specifications.
+//! Zero-SDK streaming Planner & Verifier providers, KV/cooldown routers, BYOK/local catalog,
+//! and opt-in sandboxed CLI subscription bridge.
+
+pub mod anthropic;
+pub mod cli_bridge;
+pub mod gemini;
+pub mod http;
+pub mod openai_compat;
+pub mod openai_responses;
+pub mod router;
 
 use std::collections::BTreeSet;
+use std::pin::Pin;
 
 use async_trait::async_trait;
+use futures_core::Stream;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use symbiosis_protocol::Action;
 use thiserror::Error;
+
+pub use anthropic::AnthropicMessagesProvider;
+pub use cli_bridge::{CliBridgeProtocol, SandboxedCliBridgeProvider};
+pub use gemini::GeminiProvider;
+pub use http::{
+    ActionStreamParser, DEFAULT_POOL_IDLE_TIMEOUT_SECS, HttpTransport, HttpTransportConfig,
+    NormalizedCoordScaler, ProviderSecret, SseEvent, SseParser, SseStream,
+};
+pub use openai_compat::{OpenAiCompatProvider, ProbedModelCaps};
+pub use openai_responses::OpenAiResponsesProvider;
+pub use router::{CooldownRouter, DualModeKvRouter, ModelPricing, SpendMeter};
+
+/// Default immutable system prompt used when callers do not supply a custom prefix.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Symbiosis, a precision desktop planner. Emit one desktop action per line as a compact JSON object or DSL command (e.g., CLICK(x, y), TYPE \"text\", KEY_CHORD \"Ctrl+S\") followed by a brief rationale.";
 
 /// Supported zero-SDK HTTP/WS or local inference backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,6 +59,7 @@ pub enum ProviderKind {
 #[serde(rename_all = "snake_case")]
 pub enum WireProtocol {
     OpenAiCompatible,
+    OpenAiResponses,
     AnthropicMessages,
     GeminiGenerateContent,
     SandboxedCliStdio,
@@ -67,6 +93,98 @@ pub struct PlannerResponse {
     pub needs_more_context: bool,
 }
 
+/// Per-turn reasoning effort level for models that support effort toggling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Same-prefix KV-cache routing mode switched via message headers rather than mutating the
+/// cached system prompt or tool schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum KvMode {
+    #[default]
+    FastAct,
+    LowThinkReflect,
+}
+
+impl KvMode {
+    pub const fn header_tag(self) -> &'static str {
+        match self {
+            Self::FastAct => "[MODE: FAST_ACT]",
+            Self::LowThinkReflect => "[MODE: LOW_THINK_REFLECT]",
+        }
+    }
+}
+
+/// Prior conversation turn passed for multi-turn planning, preserving provider-specific
+/// reasoning fields such as `DeepSeek` `reasoning_content`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationTurn {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+/// Per-turn options controlling caching, reasoning effort, multimodal screenshot input,
+/// coordinate scaling, and encrypted reasoning passthrough.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    pub system_prompt: Option<String>,
+    pub kv_mode: Option<KvMode>,
+    pub reasoning_effort: ReasoningEffort,
+    pub thinking_budget_tokens: Option<u32>,
+    pub prior_encrypted_reasoning: Vec<String>,
+    pub history: Vec<ConversationTurn>,
+    pub image_jpeg: Option<Vec<u8>>,
+    pub screen_size: Option<(u32, u32)>,
+}
+
+/// Token usage counters reported by streaming providers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+/// Incremental event emitted during live streaming inference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannerStreamEvent {
+    TextDelta(String),
+    ReasoningDelta(String),
+    EncryptedReasoning(String),
+    /// Emitted immediately as soon as a complete DSL line or JSON action closes mid-stream.
+    ActionEmitted(Action),
+    Usage(TokenUsage),
+    Done(PlannerResponse),
+}
+
+/// Boxed async stream of [`PlannerStreamEvent`] items.
+pub type PlannerStream =
+    Pin<Box<dyn Stream<Item = Result<PlannerStreamEvent, ProviderError>> + Send>>;
+
 /// Provider errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProviderError {
@@ -74,16 +192,132 @@ pub enum ProviderError {
     NotConfigured(String),
     #[error("CLI bridge attempted disallowed tool call '{tool}'; process killed")]
     CliBridgeToolAttemptKilled { tool: String },
+    #[error("HTTP redirect blocked to prevent credential leakage")]
+    RedirectBlocked,
+    #[error("HTTP {status} from provider: {message}")]
+    HttpStatus { status: u16, message: String },
+    #[error("invalid provider response: {0}")]
+    InvalidResponse(String),
+    #[error("all fallback providers failed or are in cooldown: {0}")]
+    AllProvidersFailed(String),
+    #[error("session spend {spent_micro_usd} micro-USD exceeded limit {limit_micro_usd} micro-USD")]
+    BudgetExceeded {
+        spent_micro_usd: u64,
+        limit_micro_usd: u64,
+    },
+    #[error("CLI bridge spawn error: {0}")]
+    CliBridgeSpawn(String),
     #[error("transport error: {0}")]
     Transport(String),
 }
 
-/// Pluggable Planner / Verifier inference trait.
+/// Pluggable Planner / Verifier inference trait supporting both single-shot and live streaming.
 #[async_trait]
 pub trait PlannerProvider: Send + Sync {
     fn profile(&self) -> &ProviderProfile;
 
     async fn plan(&self, request: &PlannerRequest) -> Result<PlannerResponse, ProviderError>;
+
+    async fn plan_with_options(
+        &self,
+        request: &PlannerRequest,
+        options: &PlanOptions,
+    ) -> Result<PlannerResponse, ProviderError> {
+        let stream = self.plan_stream_with_options(request, options).await?;
+        collect_stream_to_response(stream).await
+    }
+
+    async fn plan_stream(&self, request: &PlannerRequest) -> Result<PlannerStream, ProviderError> {
+        self.plan_stream_with_options(request, &PlanOptions::default())
+            .await
+    }
+
+    async fn plan_stream_with_options(
+        &self,
+        request: &PlannerRequest,
+        _options: &PlanOptions,
+    ) -> Result<PlannerStream, ProviderError> {
+        let resp = self.plan(request).await?;
+        let mut events = Vec::new();
+        if let Some(action) = resp.proposed_action.clone() {
+            events.push(Ok(PlannerStreamEvent::ActionEmitted(action)));
+        }
+        events.push(Ok(PlannerStreamEvent::Done(resp)));
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+/// Consumes a [`PlannerStream`] into a consolidated [`PlannerResponse`].
+pub async fn collect_stream_to_response(
+    mut stream: PlannerStream,
+) -> Result<PlannerResponse, ProviderError> {
+    let mut first_action: Option<Action> = None;
+    let mut text = String::new();
+    let mut final_resp: Option<PlannerResponse> = None;
+
+    while let Some(item) = stream.next().await {
+        match item? {
+            PlannerStreamEvent::TextDelta(delta) => text.push_str(&delta),
+            PlannerStreamEvent::ActionEmitted(action) => {
+                if first_action.is_none() {
+                    first_action = Some(action);
+                }
+            }
+            PlannerStreamEvent::Done(resp) => {
+                final_resp = Some(resp);
+            }
+            PlannerStreamEvent::ReasoningDelta(_)
+            | PlannerStreamEvent::EncryptedReasoning(_)
+            | PlannerStreamEvent::Usage(_) => {}
+        }
+    }
+
+    if let Some(mut resp) = final_resp {
+        if resp.proposed_action.is_none() {
+            resp.proposed_action = first_action;
+        }
+        return Ok(resp);
+    }
+
+    let needs_more_context = text.contains("NEEDS_MORE_CONTEXT") || first_action.is_none();
+    Ok(PlannerResponse {
+        proposed_action: first_action,
+        rationale: text.trim().to_owned(),
+        needs_more_context,
+    })
+}
+
+pub(crate) fn format_planner_user_message(
+    request: &PlannerRequest,
+    options: &PlanOptions,
+) -> String {
+    let mut out = String::new();
+    if let Some(mode) = options.kv_mode {
+        out.push_str(mode.header_tag());
+        out.push('\n');
+    }
+    out.push_str("Goal: ");
+    out.push_str(&request.user_goal);
+    out.push_str("\nObservation: ");
+    out.push_str(&request.observation_summary);
+    if !request.allowed_actions.is_empty() {
+        out.push_str("\nAllowed actions: ");
+        out.push_str(&request.allowed_actions.join(", "));
+    }
+    out
+}
+
+pub(crate) fn finalize_response_from_text(
+    first_action: Option<Action>,
+    accumulated_text: &str,
+) -> PlannerResponse {
+    let trimmed = accumulated_text.trim();
+    let needs_more_context = trimmed.contains("NEEDS_MORE_CONTEXT") || first_action.is_none();
+    PlannerResponse {
+        proposed_action: first_action,
+        rationale: trimmed.to_owned(),
+        needs_more_context,
+    }
 }
 
 impl ProviderProfile {
@@ -231,12 +465,14 @@ pub struct CliBridgeSandboxSpec {
 }
 
 impl CliBridgeSandboxSpec {
-    /// Preset for `codex app-server` with stripped env and tools disabled.
+    /// Preset for `codex app-server --listen stdio://` with stripped env and tools disabled.
     pub fn codex_app_server() -> Self {
         Self {
             binary: "codex".to_owned(),
             args: vec![
                 "app-server".to_owned(),
+                "--listen".to_owned(),
+                "stdio://".to_owned(),
                 "--sandbox".to_owned(),
                 "read-only".to_owned(),
                 "--disable-mcp".to_owned(),
@@ -251,11 +487,50 @@ impl CliBridgeSandboxSpec {
         }
     }
 
-    /// Filters ambient environment variables down strictly to `env_allowlist`.
+    /// Preset for ACP / `claude -p --input-format stream-json --output-format stream-json --tools ""`
+    /// with stripped env and built-in tools / MCP disabled.
+    pub fn acp_claude() -> Self {
+        Self {
+            binary: "claude".to_owned(),
+            args: vec![
+                "-p".to_owned(),
+                "--input-format".to_owned(),
+                "stream-json".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+                "--tools".to_owned(),
+                String::new(),
+            ],
+            env_allowlist: ["PATH", "HOME", "LANG"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        }
+    }
+
+    /// Filters ambient environment variables down strictly to `env_allowlist` and NEVER passes
+    /// known secret/API-key variable names.
     pub fn filter_env<'a>(&self, ambient: &'a [(String, String)]) -> Vec<(&'a str, &'a str)> {
         ambient
             .iter()
-            .filter(|(k, _)| self.env_allowlist.contains(k))
+            .filter(|(k, _)| {
+                let allowed = {
+                    #[cfg(windows)]
+                    {
+                        self.env_allowlist
+                            .iter()
+                            .any(|entry| entry.eq_ignore_ascii_case(k))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.env_allowlist.contains(k)
+                    }
+                };
+                allowed && !is_forbidden_secret_env_name(k)
+            })
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect()
     }
@@ -275,6 +550,17 @@ impl CliBridgeSandboxSpec {
         }
         Ok(())
     }
+}
+
+pub(crate) fn is_forbidden_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.contains("PASSWORD")
+        || upper.contains("PRIVATE_KEY")
 }
 
 #[cfg(test)]
