@@ -1,16 +1,18 @@
 //! Shared cross-OS input primitives:
 //! - Magic event origin tag (`SYMBIOSIS_EVENT_TAG = 0x53594D42` / `"SYMB"`)
-//! - Press-time [`HeldInputLedger`] with atomic supervisor-compatible journal persistence
+//! - Press-time [`HeldInputLedger`] with non-blocking atomic supervisor-compatible journal persistence
 //! - `<5 ms` [`PriorityReleaseChannel`] for instant emergency key/button release
 //! - [`DoubleEscapeDetector`] (`Esc x2` physical preemption)
-//! - [`parse_key_chord`] normalized keyboard chord parser
-//! - [`DynamicXkbKeymapBuilder`] spare-keycode XKB keymap builder for arbitrary Unicode typing
+//! - [`parse_key_chord`] normalized keyboard chord parser (including `Ctrl++`)
+//! - [`parse_scroll_payload`] canonical cross-OS scroll parser (`dy > 0` = down, `dx > 0` = right)
+//! - [`DynamicXkbKeymapBuilder`] with full US QWERTY base map + spare-keycode Unicode slots
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,145 @@ pub const XKB_SPARE_KEYCODE_BASE: u32 = 245;
 /// Number of rotating spare keycode slots (`245..=254`).
 pub const XKB_SPARE_KEYCODE_SLOTS: usize = 10;
 
+/// Canonical pixel scroll magnitude per discrete wheel tick.
+pub const SCROLL_PIXELS_PER_TICK: f64 = 15.0;
+
+/// Canonical cross-OS scroll delta.
+///
+/// Sign convention across all OSes:
+/// - `dy > 0` / `ticks_y > 0`: scroll **DOWN**
+/// - `dy < 0` / `ticks_y < 0`: scroll **UP**
+/// - `dx > 0` / `ticks_x > 0`: scroll **RIGHT**
+/// - `dx < 0` / `ticks_x < 0`: scroll **LEFT**
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollDelta {
+    pub dx: f64,
+    pub dy: f64,
+    pub ticks_x: i32,
+    pub ticks_y: i32,
+}
+
+/// Parses a Symbiosis `ActionKind::Scroll` payload (`"down:3"`, `"up:10"`, `"left:2"`,
+/// `"right:4"`, or signed integer/float pixel delta) into a canonical [`ScrollDelta`] where
+/// `dy > 0` scrolls down and `dx > 0` scrolls right.
+pub fn parse_scroll_payload(payload: Option<&str>) -> ScrollDelta {
+    let Some(raw) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ScrollDelta {
+            dx: 0.0,
+            dy: 3.0 * SCROLL_PIXELS_PER_TICK,
+            ticks_x: 0,
+            ticks_y: 3,
+        };
+    };
+
+    if let Ok(numeric) = raw.parse::<f64>()
+        && numeric.is_finite()
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut discrete = (numeric / SCROLL_PIXELS_PER_TICK).round() as i32;
+        if discrete == 0 && numeric.abs() >= 0.5 {
+            discrete = if numeric > 0.0 { 1 } else { -1 };
+        }
+        return ScrollDelta {
+            dx: 0.0,
+            dy: numeric,
+            ticks_x: 0,
+            ticks_y: discrete.clamp(-200, 200),
+        };
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    let (dir, ticks_opt) = match lower.split_once(':') {
+        Some((d, n)) => (d.trim(), n.trim().parse::<i32>().ok()),
+        None => (lower.as_str(), None),
+    };
+    let ticks = ticks_opt.unwrap_or(3).clamp(1, 200);
+    let magnitude = f64::from(ticks) * SCROLL_PIXELS_PER_TICK;
+
+    match dir {
+        "down" => ScrollDelta {
+            dx: 0.0,
+            dy: magnitude,
+            ticks_x: 0,
+            ticks_y: ticks,
+        },
+        "up" => ScrollDelta {
+            dx: 0.0,
+            dy: -magnitude,
+            ticks_x: 0,
+            ticks_y: -ticks,
+        },
+        "right" => ScrollDelta {
+            dx: magnitude,
+            dy: 0.0,
+            ticks_x: ticks,
+            ticks_y: 0,
+        },
+        "left" => ScrollDelta {
+            dx: -magnitude,
+            dy: 0.0,
+            ticks_x: -ticks,
+            ticks_y: 0,
+        },
+        _ => ScrollDelta {
+            dx: 0.0,
+            dy: 3.0 * SCROLL_PIXELS_PER_TICK,
+            ticks_x: 0,
+            ticks_y: 3,
+        },
+    }
+}
+
+/// Returns the default OS-specific crash-recovery journal path for [`HeldInputLedger`].
+pub fn default_input_ledger_journal_path() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return dir.join("symbiosis").join("input-ledger.json");
+        }
+        if let Some(dir) = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return dir.join("symbiosis").join("input-ledger.json");
+        }
+        std::env::temp_dir()
+            .join(format!("symbiosis-{}", std::process::id()))
+            .join("input-ledger.json")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("Symbiosis")
+                .join("input-ledger.json");
+        }
+        std::env::temp_dir()
+            .join("symbiosis")
+            .join("input-ledger.json")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            return local.join("Symbiosis").join("input-ledger.json");
+        }
+        std::env::temp_dir()
+            .join("Symbiosis")
+            .join("input-ledger.json")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        std::env::temp_dir()
+            .join("symbiosis")
+            .join("input-ledger.json")
+    }
+}
+
 /// Held input record matching `symbiosis-supervisor`'s atomic `InputLedger` JSON schema.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -49,12 +190,15 @@ struct HeldLedgerSnapshot {
 
 /// Thread-safe press-time ledger of currently held Symbiosis-owned keys and mouse buttons.
 ///
-/// When a `journal_path` is configured, every press/release atomically persists via write-temp +
-/// rename in the exact schema expected by `symbiosis-supervisor`.
+/// When a `journal_path` is configured, every press/release atomically persists via unique
+/// temp-file + `sync_all` + rename in the exact schema expected by `symbiosis-supervisor`,
+/// releasing the `held` mutex before disk I/O and offloading writes off Tokio worker threads.
 #[derive(Debug)]
 pub struct HeldInputLedger {
     journal_path: Option<PathBuf>,
     held: Mutex<BTreeSet<OwnedHeldInput>>,
+    persist_seq: AtomicU64,
+    persist_state: Arc<Mutex<u64>>,
 }
 
 impl Default for HeldInputLedger {
@@ -68,6 +212,8 @@ impl HeldInputLedger {
         Self {
             journal_path: None,
             held: Mutex::new(BTreeSet::new()),
+            persist_seq: AtomicU64::new(0),
+            persist_state: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -75,49 +221,81 @@ impl HeldInputLedger {
         Self {
             journal_path: Some(path.as_ref().to_path_buf()),
             held: Mutex::new(BTreeSet::new()),
+            persist_seq: AtomicU64::new(0),
+            persist_state: Arc::new(Mutex::new(0)),
         }
     }
 
-    pub fn record_key_down(&self, scancode: u32, label: impl Into<String>) {
-        let mut guard = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(OwnedHeldInput::Key {
-            scancode,
-            label: label.into(),
-        });
-        self.persist_locked(&guard);
+    pub fn with_default_journal() -> Self {
+        Self::with_journal(default_input_ledger_journal_path())
     }
 
-    pub fn record_key_up(&self, scancode: u32, label: &str) {
-        let mut guard = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&OwnedHeldInput::Key {
-            scancode,
-            label: label.to_owned(),
-        });
-        self.persist_locked(&guard);
+    pub fn journal_path(&self) -> Option<&Path> {
+        self.journal_path.as_deref()
+    }
+
+    pub fn record_key_down(&self, scancode: u32, label: impl Into<String>) {
+        let label = label.into();
+        let snapshot = {
+            let mut guard = self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(
+                |item| !matches!(item, OwnedHeldInput::Key { scancode: sc, .. } if *sc == scancode),
+            );
+            guard.insert(OwnedHeldInput::Key { scancode, label });
+            self.journal_path.as_ref().map(|_| guard.clone())
+        };
+        if let Some(set) = snapshot {
+            self.schedule_persist(set);
+        }
+    }
+
+    /// Removes any held key matching `scancode` regardless of label spelling so mismatched
+    /// labels can never leak held entries in the ledger.
+    pub fn record_key_up(&self, scancode: u32, _label: &str) {
+        let snapshot = {
+            let mut guard = self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(
+                |item| !matches!(item, OwnedHeldInput::Key { scancode: sc, .. } if *sc == scancode),
+            );
+            self.journal_path.as_ref().map(|_| guard.clone())
+        };
+        if let Some(set) = snapshot {
+            self.schedule_persist(set);
+        }
     }
 
     pub fn record_button_down(&self, button: u8) {
-        let mut guard = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(OwnedHeldInput::MouseButton { button });
-        self.persist_locked(&guard);
+        let snapshot = {
+            let mut guard = self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(OwnedHeldInput::MouseButton { button });
+            self.journal_path.as_ref().map(|_| guard.clone())
+        };
+        if let Some(set) = snapshot {
+            self.schedule_persist(set);
+        }
     }
 
     pub fn record_button_up(&self, button: u8) {
-        let mut guard = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&OwnedHeldInput::MouseButton { button });
-        self.persist_locked(&guard);
+        let snapshot = {
+            let mut guard = self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&OwnedHeldInput::MouseButton { button });
+            self.journal_path.as_ref().map(|_| guard.clone())
+        };
+        if let Some(set) = snapshot {
+            self.schedule_persist(set);
+        }
     }
 
     pub fn snapshot(&self) -> Vec<OwnedHeldInput> {
@@ -131,31 +309,88 @@ impl HeldInputLedger {
 
     /// Atomically drains every currently held Symbiosis-owned input for immediate release.
     pub fn drain_all(&self) -> Vec<OwnedHeldInput> {
-        let mut guard = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let drained: Vec<OwnedHeldInput> = guard.iter().cloned().collect();
-        guard.clear();
-        self.persist_locked(&guard);
+        let (drained, snapshot) = {
+            let mut guard = self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let drained: Vec<OwnedHeldInput> = guard.iter().cloned().collect();
+            guard.clear();
+            (drained, self.journal_path.as_ref().map(|_| guard.clone()))
+        };
+        if let Some(set) = snapshot {
+            self.schedule_persist(set);
+        }
         drained
     }
 
-    fn persist_locked(&self, set: &BTreeSet<OwnedHeldInput>) {
-        let Some(path) = &self.journal_path else {
+    fn schedule_persist(&self, set: BTreeSet<OwnedHeldInput>) {
+        let Some(path) = self.journal_path.clone() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        let seq = self.persist_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let state = Arc::clone(&self.persist_state);
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                persist_snapshot_atomic(&path, &set, seq, &state);
+            });
+        } else {
+            persist_snapshot_atomic(&path, &set, seq, &state);
         }
-        let snapshot = HeldLedgerSnapshot {
-            held_by_symbiosis: set.clone(),
-        };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, bytes).is_ok() {
-                let _ = fs::rename(&tmp, path);
-            }
+    }
+}
+
+fn persist_snapshot_atomic(
+    path: &Path,
+    set: &BTreeSet<OwnedHeldInput>,
+    seq: u64,
+    last_written_seq: &Mutex<u64>,
+) {
+    let mut seq_guard = last_written_seq
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seq <= *seq_guard {
+        return;
+    }
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let snapshot = HeldLedgerSnapshot {
+        held_by_symbiosis: set.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
+        return;
+    };
+
+    let tmp_name = format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("input-ledger.json"),
+        std::process::id(),
+        seq
+    );
+    let tmp = path.with_file_name(tmp_name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    if let Ok(mut file) = opts.open(&tmp) {
+        if file.write_all(&bytes).is_ok()
+            && file.sync_all().is_ok()
+            && fs::rename(&tmp, path).is_ok()
+        {
+            *seq_guard = seq;
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -197,15 +432,23 @@ impl PriorityReleaseChannel {
     }
 
     /// Sleeps for `duration` or aborts early if a priority release arrives.
+    ///
+    /// Registers and enables the `Notify` waiter BEFORE checking `is_cancelled()` so a
+    /// concurrent `trigger_release()` can never suffer a missed-wakeup race.
     pub async fn cancellable_sleep(&self, duration: Duration) -> Result<(), OsError> {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         if self.is_cancelled() {
             return Err(OsError::Driver(
                 "input sequence preempted by priority release".to_owned(),
             ));
         }
+
         tokio::select! {
             biased;
-            () = self.notify.notified() => {
+            () = notified => {
                 Err(OsError::Driver(
                     "input sequence preempted by priority release".to_owned(),
                 ))
@@ -293,12 +536,57 @@ pub struct KeyChord {
     pub key: LogicalKey,
 }
 
-/// Parses chord strings such as `"Ctrl+Shift+P"`, `"Cmd+C"`, `"Alt+F4"`, `"Return"`, or `"Escape"`.
+/// Splits a chord specification into tokens while preserving literal `'+'` keys such as
+/// `"+"`, `"Ctrl++"`, `"Ctrl+Shift++"`, or `"Ctrl + +"`.
+fn tokenize_chord_spec(spec: &str) -> Vec<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed == "+" {
+        return vec!["+".to_owned()];
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '+' {
+            let part = current.trim();
+            if part.is_empty() {
+                tokens.push("+".to_owned());
+            } else {
+                tokens.push(part.to_owned());
+                current.clear();
+                // Skip whitespace immediately after separator; if the next non-whitespace char is '+'
+                // and nothing follows it, that '+' is a literal plus primary key!
+                while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'+') {
+                    chars.next();
+                    tokens.push("+".to_owned());
+                }
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+
+    let tail = current.trim();
+    if !tail.is_empty() {
+        tokens.push(tail.to_owned());
+    }
+    tokens
+}
+
+/// Parses chord strings such as `"Ctrl+Shift+P"`, `"Cmd+C"`, `"Ctrl++"`, `"Alt+F4"`, `"Return"`, or `"Escape"`.
 pub fn parse_key_chord(spec: &str) -> Result<KeyChord, OsError> {
     let mut modifiers = Vec::new();
     let mut primary: Option<LogicalKey> = None;
 
-    for raw_part in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+    for raw_part in tokenize_chord_spec(spec) {
         let lower = raw_part.to_ascii_lowercase();
         match lower.as_str() {
             "ctrl" | "control" => push_unique(&mut modifiers, KeyModifier::Control),
@@ -307,6 +595,8 @@ pub fn parse_key_chord(spec: &str) -> Result<KeyChord, OsError> {
             "cmd" | "command" | "meta" | "super" | "win" => {
                 push_unique(&mut modifiers, KeyModifier::Meta);
             }
+            "plus" => primary = Some(LogicalKey::Char('+')),
+            "minus" => primary = Some(LogicalKey::Char('-')),
             "enter" | "return" => primary = Some(LogicalKey::Enter),
             "tab" => primary = Some(LogicalKey::Tab),
             "esc" | "escape" => primary = Some(LogicalKey::Escape),
@@ -353,6 +643,117 @@ fn push_unique<T: PartialEq>(vec: &mut Vec<T>, item: T) {
     if !vec.contains(&item) {
         vec.push(item);
     }
+}
+
+/// Maps any printable US QWERTY ASCII character (plus control whitespace) to its Linux evdev
+/// scancode and whether `Shift` is required on a standard US QWERTY keyboard.
+///
+/// Using fixed US QWERTY evdev scancodes avoids XKB keymap thrashing for ASCII text and ensures
+/// chords like `Ctrl+C` send `Control_L` + evdev `46` (`c`) rather than uppercase `U0043`.
+#[allow(clippy::too_many_lines)]
+pub const fn us_qwerty_evdev_for_char(ch: char) -> Option<(u32, bool)> {
+    Some(match ch {
+        '\n' | '\r' => (28, false),
+        '\t' => (15, false),
+        '\x08' => (14, false),
+        '\x1B' => (1, false),
+        ' ' => (57, false),
+        '1' => (2, false),
+        '!' => (2, true),
+        '2' => (3, false),
+        '@' => (3, true),
+        '3' => (4, false),
+        '#' => (4, true),
+        '4' => (5, false),
+        '$' => (5, true),
+        '5' => (6, false),
+        '%' => (6, true),
+        '6' => (7, false),
+        '^' => (7, true),
+        '7' => (8, false),
+        '&' => (8, true),
+        '8' => (9, false),
+        '*' => (9, true),
+        '9' => (10, false),
+        '(' => (10, true),
+        '0' => (11, false),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        'q' => (16, false),
+        'Q' => (16, true),
+        'w' => (17, false),
+        'W' => (17, true),
+        'e' => (18, false),
+        'E' => (18, true),
+        'r' => (19, false),
+        'R' => (19, true),
+        't' => (20, false),
+        'T' => (20, true),
+        'y' => (21, false),
+        'Y' => (21, true),
+        'u' => (22, false),
+        'U' => (22, true),
+        'i' => (23, false),
+        'I' => (23, true),
+        'o' => (24, false),
+        'O' => (24, true),
+        'p' => (25, false),
+        'P' => (25, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        'a' => (30, false),
+        'A' => (30, true),
+        's' => (31, false),
+        'S' => (31, true),
+        'd' => (32, false),
+        'D' => (32, true),
+        'f' => (33, false),
+        'F' => (33, true),
+        'g' => (34, false),
+        'G' => (34, true),
+        'h' => (35, false),
+        'H' => (35, true),
+        'j' => (36, false),
+        'J' => (36, true),
+        'k' => (37, false),
+        'K' => (37, true),
+        'l' => (38, false),
+        'L' => (38, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        'z' => (44, false),
+        'Z' => (44, true),
+        'x' => (45, false),
+        'X' => (45, true),
+        'c' => (46, false),
+        'C' => (46, true),
+        'v' => (47, false),
+        'V' => (47, true),
+        'b' => (48, false),
+        'B' => (48, true),
+        'n' => (49, false),
+        'N' => (49, true),
+        'm' => (50, false),
+        'M' => (50, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        _ => return None,
+    })
 }
 
 /// Converts any Unicode scalar value to its canonical X11 / XKB keysym.
@@ -416,10 +817,10 @@ pub fn unicode_to_xkb_keysym_name(ch: char) -> String {
 /// Dynamic spare-keycode XKB v1 keymap builder for arbitrary Unicode typing over
 /// Wayland `zwp_virtual_keyboard_v1`.
 ///
-/// Keeps a rotating table of `XKB_SPARE_KEYCODE_SLOTS` spare keycodes (`245..=254`, i.e.,
-/// Linux evdev scancodes `237..=246`) so typing arbitrary Unicode strings (emoji, accented
-/// characters, CJK, mathematical symbols) binds each character to a spare keycode without
-/// destroying the base US QWERTY layout or modifier map.
+/// Includes a complete US QWERTY alphanumeric + punctuation base layout so ASCII text and
+/// keyboard shortcuts (`Ctrl+c`, `Ctrl+Shift+P`, `Ctrl++`, etc.) use fixed evdev keycodes
+/// with zero keymap uploads, while keeping `XKB_SPARE_KEYCODE_SLOTS` rotating spare keycodes
+/// (`245..=254`, Linux evdev `237..=246`) strictly for non-ASCII Unicode characters.
 #[derive(Debug, Clone)]
 pub struct DynamicXkbKeymapBuilder {
     slots: VecDeque<(u32, char)>,
@@ -465,7 +866,9 @@ impl DynamicXkbKeymapBuilder {
     }
 
     /// Renders a complete, self-contained `XKB_KEYMAP_FORMAT_TEXT_V1` keymap string
-    /// containing standard modifiers/navigation keys plus all currently bound spare Unicode slots.
+    /// containing full US QWERTY alphanumerics, punctuation, modifiers, navigation/function keys,
+    /// plus all currently bound spare Unicode slots.
+    #[allow(clippy::too_many_lines)]
     pub fn render_xkb_v1_keymap(&self) -> String {
         use std::fmt::Write;
         let mut keycodes_extra = String::new();
@@ -483,27 +886,39 @@ impl DynamicXkbKeymapBuilder {
     minimum = 8;
     maximum = 255;
     <ESC>  = 9;
+    <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;
+    <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19;
+    <AE11> = 20; <AE12> = 21;
     <BKSP> = 22;
     <TAB>  = 23;
+    <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28;
+    <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33;
+    <AD11> = 34; <AD12> = 35;
     <RTRN> = 36;
     <LCTL> = 37;
+    <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42;
+    <AC06> = 43; <AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47;
+    <AC11> = 48; <TLDE> = 49;
     <LFSH> = 50;
+    <BKSL> = 51;
+    <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;
+    <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;
     <RTSH> = 62;
     <LALT> = 64;
     <SPCE> = 65;
-    <LWIN> = 133;
+    <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70;
+    <FK05> = 71; <FK06> = 72; <FK07> = 73; <FK08> = 74;
+    <FK09> = 75; <FK10> = 76; <FK11> = 95; <FK12> = 96;
+    <HOME> = 110;
     <UP>   = 111;
+    <PGUP> = 112;
     <LEFT> = 113;
     <RGHT> = 114;
-    <DOWN> = 116;
-    <DELE> = 119;
-    <HOME> = 110;
     <END>  = 115;
-    <PGUP> = 112;
+    <DOWN> = 116;
     <PGDN> = 117;
-    <FK01> = 67;  <FK02> = 68;  <FK03> = 69;  <FK04> = 70;
-    <FK05> = 71;  <FK06> = 72;  <FK07> = 73;  <FK08> = 74;
-    <FK09> = 75;  <FK10> = 76;  <FK11> = 95;  <FK12> = 96;
+    <DELE> = 119;
+    <LWIN> = 133;
 {keycodes_extra}  }};
 
   xkb_types "(symbiosis)" {{
@@ -518,6 +933,13 @@ impl DynamicXkbKeymapBuilder {
       level_name[Level1] = "Base";
       level_name[Level2] = "Shift";
     }};
+    type "ALPHABETIC" {{
+      modifiers = Shift+Lock;
+      map[Shift] = Level2;
+      map[Lock] = Level2;
+      level_name[Level1] = "Base";
+      level_name[Level2] = "Caps";
+    }};
   }};
 
   xkb_compat "(symbiosis)" {{
@@ -528,14 +950,61 @@ impl DynamicXkbKeymapBuilder {
 
   xkb_symbols "(symbiosis)" {{
     key <ESC>  {{ [ Escape ] }};
+    key <AE01> {{ [ 1, exclam ] }};
+    key <AE02> {{ [ 2, at ] }};
+    key <AE03> {{ [ 3, numbersign ] }};
+    key <AE04> {{ [ 4, dollar ] }};
+    key <AE05> {{ [ 5, percent ] }};
+    key <AE06> {{ [ 6, asciicircum ] }};
+    key <AE07> {{ [ 7, ampersand ] }};
+    key <AE08> {{ [ 8, asterisk ] }};
+    key <AE09> {{ [ 9, parenleft ] }};
+    key <AE10> {{ [ 0, parenright ] }};
+    key <AE11> {{ [ minus, underscore ] }};
+    key <AE12> {{ [ equal, plus ] }};
     key <BKSP> {{ [ BackSpace ] }};
     key <TAB>  {{ [ Tab ] }};
+    key <AD01> {{ [ q, Q ] }};
+    key <AD02> {{ [ w, W ] }};
+    key <AD03> {{ [ e, E ] }};
+    key <AD04> {{ [ r, R ] }};
+    key <AD05> {{ [ t, T ] }};
+    key <AD06> {{ [ y, Y ] }};
+    key <AD07> {{ [ u, U ] }};
+    key <AD08> {{ [ i, I ] }};
+    key <AD09> {{ [ o, O ] }};
+    key <AD10> {{ [ p, P ] }};
+    key <AD11> {{ [ bracketleft, braceleft ] }};
+    key <AD12> {{ [ bracketright, braceright ] }};
     key <RTRN> {{ [ Return ] }};
-    key <SPCE> {{ [ space ] }};
     key <LCTL> {{ [ Control_L ] }};
+    key <AC01> {{ [ a, A ] }};
+    key <AC02> {{ [ s, S ] }};
+    key <AC03> {{ [ d, D ] }};
+    key <AC04> {{ [ f, F ] }};
+    key <AC05> {{ [ g, G ] }};
+    key <AC06> {{ [ h, H ] }};
+    key <AC07> {{ [ j, J ] }};
+    key <AC08> {{ [ k, K ] }};
+    key <AC09> {{ [ l, L ] }};
+    key <AC10> {{ [ semicolon, colon ] }};
+    key <AC11> {{ [ apostrophe, quotedbl ] }};
+    key <TLDE> {{ [ grave, asciitilde ] }};
     key <LFSH> {{ [ Shift_L ] }};
+    key <BKSL> {{ [ backslash, bar ] }};
+    key <AB01> {{ [ z, Z ] }};
+    key <AB02> {{ [ x, X ] }};
+    key <AB03> {{ [ c, C ] }};
+    key <AB04> {{ [ v, V ] }};
+    key <AB05> {{ [ b, B ] }};
+    key <AB06> {{ [ n, N ] }};
+    key <AB07> {{ [ m, M ] }};
+    key <AB08> {{ [ comma, less ] }};
+    key <AB09> {{ [ period, greater ] }};
+    key <AB10> {{ [ slash, question ] }};
     key <RTSH> {{ [ Shift_R ] }};
     key <LALT> {{ [ Alt_L ] }};
+    key <SPCE> {{ [ space ] }};
     key <LWIN> {{ [ Super_L ] }};
     key <UP>   {{ [ Up ] }};
     key <DOWN> {{ [ Down ] }};
@@ -566,13 +1035,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_key_chords_across_platforms() {
+    fn parses_key_chords_including_plus_across_platforms() {
         let chord = parse_key_chord("Ctrl+Shift+P").expect("parse ctrl+shift+p");
         assert_eq!(
             chord.modifiers,
             vec![KeyModifier::Control, KeyModifier::Shift]
         );
         assert_eq!(chord.key, LogicalKey::Char('P'));
+
+        let zoom_in = parse_key_chord("Ctrl++").expect("parse ctrl++");
+        assert_eq!(zoom_in.modifiers, vec![KeyModifier::Control]);
+        assert_eq!(zoom_in.key, LogicalKey::Char('+'));
+
+        let shift_plus = parse_key_chord("Ctrl+Shift++").expect("parse ctrl+shift++");
+        assert_eq!(
+            shift_plus.modifiers,
+            vec![KeyModifier::Control, KeyModifier::Shift]
+        );
+        assert_eq!(shift_plus.key, LogicalKey::Char('+'));
+
+        let bare_plus = parse_key_chord("+").expect("parse bare +");
+        assert_eq!(bare_plus.modifiers, Vec::new());
+        assert_eq!(bare_plus.key, LogicalKey::Char('+'));
 
         let f4 = parse_key_chord("Alt+F4").expect("parse alt+f4");
         assert_eq!(f4.modifiers, vec![KeyModifier::Alt]);
@@ -582,8 +1066,66 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_xkb_keymap_allocates_and_renders_unicode() {
+    fn parses_unified_cross_os_scroll_payloads_and_signs() {
+        assert_eq!(
+            parse_scroll_payload(Some("down:3")),
+            ScrollDelta {
+                dx: 0.0,
+                dy: 45.0,
+                ticks_x: 0,
+                ticks_y: 3,
+            }
+        );
+        assert_eq!(
+            parse_scroll_payload(Some("up:10")),
+            ScrollDelta {
+                dx: 0.0,
+                dy: -150.0,
+                ticks_x: 0,
+                ticks_y: -10,
+            }
+        );
+        assert_eq!(
+            parse_scroll_payload(Some("right:2")),
+            ScrollDelta {
+                dx: 30.0,
+                dy: 0.0,
+                ticks_x: 2,
+                ticks_y: 0,
+            }
+        );
+        assert_eq!(
+            parse_scroll_payload(Some("left:4")),
+            ScrollDelta {
+                dx: -60.0,
+                dy: 0.0,
+                ticks_x: -4,
+                ticks_y: 0,
+            }
+        );
+        assert_eq!(
+            parse_scroll_payload(Some("-120.0")),
+            ScrollDelta {
+                dx: 0.0,
+                dy: -120.0,
+                ticks_x: 0,
+                ticks_y: -8,
+            }
+        );
+        let small_up = parse_scroll_payload(Some("-3"));
+        assert!(small_up.dy < 0.0 && small_up.ticks_y < 0);
+        let small_down = parse_scroll_payload(Some("3"));
+        assert!(small_down.dy > 0.0 && small_down.ticks_y > 0);
+    }
+
+    #[test]
+    fn dynamic_xkb_keymap_includes_us_qwerty_and_renders_unicode() {
         let mut builder = DynamicXkbKeymapBuilder::new();
+        assert_eq!(us_qwerty_evdev_for_char('c'), Some((46, false)));
+        assert_eq!(us_qwerty_evdev_for_char('C'), Some((46, true)));
+        assert_eq!(us_qwerty_evdev_for_char('+'), Some((13, true)));
+        assert_eq!(us_qwerty_evdev_for_char('🦀'), None);
+
         let (xkb1, evdev1, dirty1) = builder.allocate_unicode_keycode('é');
         assert!(dirty1);
         assert_eq!(xkb1, XKB_SPARE_KEYCODE_BASE);
@@ -600,6 +1142,7 @@ mod tests {
 
         let keymap = builder.render_xkb_v1_keymap();
         assert!(keymap.contains("xkb_keymap"));
+        assert!(keymap.contains("key <AB03> { [ c, C ] };"));
         assert!(keymap.contains("U00E9"));
         assert!(keymap.contains("U1F980"));
         assert_eq!(unicode_to_x11_keysym('🦀'), 0x0101_F980);
@@ -624,23 +1167,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn priority_release_cancels_in_flight_sleep_fast() {
+    async fn priority_release_cancels_in_flight_sleep_without_missed_wakeup() {
         let ch = std::sync::Arc::new(PriorityReleaseChannel::new());
-        ch.arm_for_action();
-        let ch2 = std::sync::Arc::clone(&ch);
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            ch2.trigger_release();
-        });
-        let start = Instant::now();
-        let res = ch.cancellable_sleep(Duration::from_secs(5)).await;
-        assert!(res.is_err());
-        assert!(start.elapsed() < Duration::from_millis(250));
-        handle.await.expect("join");
+        // Stress concurrent trigger_release() vs cancellable_sleep() to verify zero missed wakeups.
+        for _ in 0..32 {
+            ch.arm_for_action();
+            let ch2 = std::sync::Arc::clone(&ch);
+            let handle = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                ch2.trigger_release();
+            });
+            let start = Instant::now();
+            let res = ch.cancellable_sleep(Duration::from_secs(5)).await;
+            assert!(res.is_err());
+            assert!(start.elapsed() < Duration::from_millis(250));
+            handle.await.expect("join");
+        }
     }
 
     #[test]
-    fn held_input_ledger_persists_atomically_and_drains() {
+    fn held_input_ledger_persists_atomically_and_releases_by_scancode_only() {
         let dir = std::env::temp_dir().join(format!(
             "symbiosis-os-ledger-{}-{}",
             std::process::id(),
@@ -652,13 +1198,57 @@ mod tests {
         ledger.record_button_down(1);
         assert_eq!(ledger.snapshot().len(), 2);
 
+        // Removing with a different label still clears the key by scancode!
+        ledger.record_key_up(42, "DifferentLabel");
+        assert_eq!(
+            ledger.snapshot(),
+            vec![OwnedHeldInput::MouseButton { button: 1 }]
+        );
+
+        ledger.record_key_down(29, "Control_L");
         let raw = fs::read_to_string(&path).expect("journal written");
         assert!(raw.contains("held_by_symbiosis"));
-        assert!(raw.contains("Shift_L"));
+        assert!(raw.contains("Control_L"));
 
         let drained = ledger.drain_all();
         assert_eq!(drained.len(), 2);
         assert_eq!(ledger.snapshot(), Vec::new());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raii_modifier_release_guard_clears_ledger_on_early_error() {
+        struct ModifierGuard<'a> {
+            ledger: &'a HeldInputLedger,
+            held: Vec<(u32, &'static str)>,
+        }
+        impl Drop for ModifierGuard<'_> {
+            fn drop(&mut self) {
+                for (sc, lbl) in self.held.drain(..).rev() {
+                    self.ledger.record_key_up(sc, lbl);
+                }
+            }
+        }
+
+        let ledger = HeldInputLedger::in_memory();
+        let res: Result<(), OsError> = {
+            let mut guard = ModifierGuard {
+                ledger: &ledger,
+                held: Vec::new(),
+            };
+            ledger.record_key_down(29, "Control_L");
+            guard.held.push((29, "Control_L"));
+            ledger.record_key_down(42, "Shift_L");
+            guard.held.push((42, "Shift_L"));
+            assert_eq!(ledger.snapshot().len(), 2);
+            Err(OsError::Driver("simulated chord key failure".to_owned()))
+        };
+
+        assert!(res.is_err());
+        assert_eq!(
+            ledger.snapshot(),
+            Vec::new(),
+            "RAII guard must release all held modifiers on error"
+        );
     }
 }

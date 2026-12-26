@@ -2,15 +2,18 @@
 //! `wayland-protocols-wlr` (`zwlr_layer_shell_v1`).
 //!
 //! - Uses `Layer::Overlay` with `exclusive_zone = -1` (never reserves screen space).
-//! - Double-buffered `wl_shm` `ARGB8888` premultiplied frame presentation (zero `unsafe` code).
-//! - Dynamic `wl_region` click-through input mask exposing hit rectangles ONLY for the
-//!   Floating Dynamic Island pill and active hover `×` dismiss pills (empty `wl_region`
-//!   when rendering pure spatial ink).
+//! - Double-buffered `mmap`-backed `wl_shm` `ARGB8888` premultiplied frame presentation.
+//! - Tracks `wl_buffer::Event::Release` per slot and dispatches `event_queue` on every present
+//!   so in-use compositor buffers are never overwritten.
+//! - Handles `zwlr_layer_surface_v1::Event::Configure` resizes and `PreferredBufferScale`
+//!   (`wl_surface::set_buffer_scale` + `render_hud_scene_hidpi`).
+//! - Keeps `wl_region` empty while no `wl_seat`/`wl_pointer` listener is active so clicks are
+//!   NEVER swallowed on top of underlying windows.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::ptr;
 use std::sync::Mutex;
 
 use symbiosis_protocol::Rect;
@@ -24,10 +27,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use crate::hit_test::DismissPill;
-use crate::native::{
-    NativeOverlayConfig, interactive_input_rects, rgba_premul_to_bgra_premul_into,
-};
-use crate::scene_renderer::render_hud_scene;
+use crate::native::{NativeOverlayConfig, rgba_premul_to_bgra_premul_into};
+use crate::scene_renderer::render_hud_scene_hidpi;
 use crate::{HudScene, OverlayBackend, OverlayError};
 
 struct LayerShellState {
@@ -37,7 +38,10 @@ struct LayerShellState {
     configured_width: u32,
     configured_height: u32,
     configured: bool,
+    buffer_scale: i32,
     closed: bool,
+    /// Per-slot compositor-in-use latch cleared by `wl_buffer::Event::Release`.
+    buffer_in_use: [bool; 2],
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for LayerShellState {
@@ -59,7 +63,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for LayerShellState {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
                         name,
-                        version.min(4),
+                        version.min(6),
                         qh,
                         (),
                     ));
@@ -92,13 +96,18 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for LayerShellState {
 
 impl Dispatch<wl_surface::WlSurface, ()> for LayerShellState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_surface::WlSurface,
-        _: wl_surface::Event,
+        event: wl_surface::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event
+            && factor >= 1
+        {
+            state.buffer_scale = factor.clamp(1, 4);
+        }
     }
 }
 
@@ -138,15 +147,18 @@ impl Dispatch<wl_shm_pool::WlShmPool, ()> for LayerShellState {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, ()> for LayerShellState {
+impl Dispatch<wl_buffer::WlBuffer, usize> for LayerShellState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_buffer::WlBuffer,
-        _: wl_buffer::Event,
-        (): &(),
+        event: wl_buffer::Event,
+        &slot: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if matches!(event, wl_buffer::Event::Release) && slot < state.buffer_in_use.len() {
+            state.buffer_in_use[slot] = false;
+        }
     }
 }
 
@@ -194,36 +206,105 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for LayerShellState {
     }
 }
 
+/// RAII `MAP_SHARED` `mmap` region backing a double-buffered `wl_shm_pool`.
+struct ShmMmap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Access to `ShmMmap` is strictly serialized through `WaylandOverlayBackend`'s `Mutex`.
+#[allow(unsafe_code)]
+unsafe impl Send for ShmMmap {}
+
+impl ShmMmap {
+    #[allow(unsafe_code)]
+    fn map(file: &File, len: usize) -> Result<Self, OverlayError> {
+        if len == 0 {
+            return Err(OverlayError::Backend(
+                "zero-sized wl_shm mapping".to_owned(),
+            ));
+        }
+        // SAFETY: `file` is sized to `len` bytes and stays open for the lifetime of the pool;
+        // `MAP_SHARED` maps read/write shared with the Wayland compositor.
+        let addr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(OverlayError::Backend(
+                "mmap failed for wl_shm pool".to_owned(),
+            ));
+        }
+        Ok(Self {
+            ptr: addr.cast::<u8>(),
+            len,
+        })
+    }
+
+    #[allow(unsafe_code)]
+    fn slice_mut(&mut self, offset: usize, len: usize) -> Result<&mut [u8], OverlayError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| OverlayError::Backend("shm slice overflow".to_owned()))?;
+        if end > self.len {
+            return Err(OverlayError::Backend("shm slice out of bounds".to_owned()));
+        }
+        // SAFETY: `[offset..offset+len]` is strictly within our valid `mmap` range.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), len) })
+    }
+}
+
+impl Drop for ShmMmap {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` and `self.len` came directly from `libc::mmap`.
+            unsafe {
+                let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
+            }
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
 struct DoubleBufferedShm {
-    file: File,
-    _pool: wl_shm_pool::WlShmPool,
+    _file: File,
+    mmap: ShmMmap,
+    pool: wl_shm_pool::WlShmPool,
     buffers: [wl_buffer::WlBuffer; 2],
+    phys_width: u32,
+    phys_height: u32,
     slot_bytes: usize,
-    active_slot: usize,
-    scratch_bgra: Vec<u8>,
+    last_slot: usize,
 }
 
 impl DoubleBufferedShm {
     fn create(
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<LayerShellState>,
-        width: u32,
-        height: u32,
+        phys_width: u32,
+        phys_height: u32,
     ) -> Result<Self, OverlayError> {
-        let stride = width
+        let stride = phys_width
             .checked_mul(4)
             .ok_or_else(|| OverlayError::Backend("overlay width stride overflow".to_owned()))?;
         let slot_bytes = (stride as usize)
-            .checked_mul(height as usize)
+            .checked_mul(phys_height as usize)
             .ok_or_else(|| OverlayError::Backend("overlay buffer size overflow".to_owned()))?;
         let total_bytes = slot_bytes
             .checked_mul(2)
             .ok_or_else(|| OverlayError::Backend("double-buffer size overflow".to_owned()))?;
         let total_i32 = i32::try_from(total_bytes)
             .map_err(|_| OverlayError::Backend("wl_shm pool exceeds i32::MAX".to_owned()))?;
-        let width_i32 = i32::try_from(width)
+        let width_i32 = i32::try_from(phys_width)
             .map_err(|_| OverlayError::Backend("overlay width exceeds i32::MAX".to_owned()))?;
-        let height_i32 = i32::try_from(height)
+        let height_i32 = i32::try_from(phys_height)
             .map_err(|_| OverlayError::Backend("overlay height exceeds i32::MAX".to_owned()))?;
         let stride_i32 = i32::try_from(stride)
             .map_err(|_| OverlayError::Backend("overlay stride exceeds i32::MAX".to_owned()))?;
@@ -231,6 +312,7 @@ impl DoubleBufferedShm {
             .map_err(|_| OverlayError::Backend("overlay slot exceeds i32::MAX".to_owned()))?;
 
         let file = create_anonymous_shm_file(total_bytes)?;
+        let mmap = ShmMmap::map(&file, total_bytes)?;
         let pool = shm.create_pool(file.as_fd(), total_i32, qh, ());
         let buf0 = pool.create_buffer(
             0,
@@ -239,7 +321,7 @@ impl DoubleBufferedShm {
             stride_i32,
             wl_shm::Format::Argb8888,
             qh,
-            (),
+            0usize,
         );
         let buf1 = pool.create_buffer(
             slot_i32,
@@ -248,48 +330,49 @@ impl DoubleBufferedShm {
             stride_i32,
             wl_shm::Format::Argb8888,
             qh,
-            (),
+            1usize,
         );
 
         Ok(Self {
-            file,
-            _pool: pool,
+            _file: file,
+            mmap,
+            pool,
             buffers: [buf0, buf1],
+            phys_width,
+            phys_height,
             slot_bytes,
-            active_slot: 0,
-            scratch_bgra: vec![0_u8; slot_bytes],
+            last_slot: 1,
         })
     }
 
-    fn write_next_rgba(
+    fn write_slot_rgba(
         &mut self,
+        slot: usize,
         rgba_premul: &[u8],
     ) -> Result<&wl_buffer::WlBuffer, OverlayError> {
-        let next_slot = 1 - self.active_slot;
-        rgba_premul_to_bgra_premul_into(rgba_premul, &mut self.scratch_bgra);
-        self.write_slot_raw(next_slot)
-    }
-
-    fn write_next_clear(&mut self) -> Result<&wl_buffer::WlBuffer, OverlayError> {
-        let next_slot = 1 - self.active_slot;
-        self.scratch_bgra.fill(0);
-        self.write_slot_raw(next_slot)
-    }
-
-    fn write_slot_raw(&mut self, slot: usize) -> Result<&wl_buffer::WlBuffer, OverlayError> {
-        let offset = u64::try_from(slot * self.slot_bytes)
-            .map_err(|_| OverlayError::Backend("buffer offset overflow".to_owned()))?;
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|err| OverlayError::Backend(format!("wl_shm seek failed: {err}")))?;
-        self.file
-            .write_all(&self.scratch_bgra)
-            .map_err(|err| OverlayError::Backend(format!("wl_shm write failed: {err}")))?;
-        self.file
-            .flush()
-            .map_err(|err| OverlayError::Backend(format!("wl_shm flush failed: {err}")))?;
-        self.active_slot = slot;
+        let dst = self
+            .mmap
+            .slice_mut(slot * self.slot_bytes, self.slot_bytes)?;
+        rgba_premul_to_bgra_premul_into(rgba_premul, dst);
+        self.last_slot = slot;
         Ok(&self.buffers[slot])
+    }
+
+    fn write_slot_clear(&mut self, slot: usize) -> Result<&wl_buffer::WlBuffer, OverlayError> {
+        let dst = self
+            .mmap
+            .slice_mut(slot * self.slot_bytes, self.slot_bytes)?;
+        dst.fill(0);
+        self.last_slot = slot;
+        Ok(&self.buffers[slot])
+    }
+}
+
+impl Drop for DoubleBufferedShm {
+    fn drop(&mut self) {
+        self.buffers[0].destroy();
+        self.buffers[1].destroy();
+        self.pool.destroy();
     }
 }
 
@@ -313,7 +396,6 @@ fn create_anonymous_shm_file(size: usize) -> Result<File, OverlayError> {
         .mode(0o600)
         .open(&path)
         .map_err(|err| OverlayError::Backend(format!("failed to create wl_shm file: {err}")))?;
-    // Unlink immediately so the backing file is automatically reclaimed on drop/exit.
     let _ = std::fs::remove_file(&path);
     file.set_len(u64::try_from(size).unwrap_or(0))
         .map_err(|err| OverlayError::Backend(format!("failed to size wl_shm file: {err}")))?;
@@ -325,13 +407,71 @@ struct WaylandInner {
     event_queue: EventQueue<LayerShellState>,
     state: LayerShellState,
     compositor: wl_compositor::WlCompositor,
+    shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
     _layer_surface: ZwlrLayerSurfaceV1,
     shm_buffers: DoubleBufferedShm,
-    width: u32,
-    height: u32,
+    logical_width: u32,
+    logical_height: u32,
     hover_pills: Vec<DismissPill>,
     last_input_rects: Vec<Rect>,
+}
+
+impl WaylandInner {
+    /// Pumps queued Wayland events (`wl_buffer::Release`, `Configure`, `PreferredBufferScale`,
+    /// `Closed`) non-blockingly so protocol state stays fresh on every frame.
+    fn pump_events(&mut self) -> Result<(), OverlayError> {
+        let _ = self.event_queue.dispatch_pending(&mut self.state);
+        if let Some(guard) = self.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|err| OverlayError::Backend(format!("Wayland dispatch failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Selects a free buffer slot not currently held by the compositor, dispatching events if needed.
+    fn acquire_free_slot(&mut self) -> Result<usize, OverlayError> {
+        let preferred = 1 - self.shm_buffers.last_slot;
+        if !self.state.buffer_in_use[preferred] {
+            return Ok(preferred);
+        }
+        let other = self.shm_buffers.last_slot;
+        if !self.state.buffer_in_use[other] {
+            return Ok(other);
+        }
+        // Both slots held by compositor — wait for a `wl_buffer::Release` event.
+        for _ in 0..8 {
+            self.event_queue
+                .blocking_dispatch(&mut self.state)
+                .map_err(|err| {
+                    OverlayError::Backend(format!("Wayland release wait failed: {err}"))
+                })?;
+            if !self.state.buffer_in_use[preferred] {
+                return Ok(preferred);
+            }
+            if !self.state.buffer_in_use[other] {
+                return Ok(other);
+            }
+        }
+        Err(OverlayError::Backend(
+            "Wayland compositor did not release double-buffered wl_shm slots".to_owned(),
+        ))
+    }
+
+    /// Reallocates `DoubleBufferedShm` whenever `Configure` or `PreferredBufferScale` changes
+    /// backing physical dimensions.
+    fn ensure_buffer_dimensions(&mut self, phys_w: u32, phys_h: u32) -> Result<(), OverlayError> {
+        if self.shm_buffers.phys_width == phys_w && self.shm_buffers.phys_height == phys_h {
+            return Ok(());
+        }
+        let qh = self.event_queue.handle();
+        let fresh = DoubleBufferedShm::create(&self.shm, &qh, phys_w, phys_h)?;
+        self.shm_buffers = fresh;
+        self.state.buffer_in_use = [false, false];
+        Ok(())
+    }
 }
 
 /// Real Wayland `zwlr_layer_shell_v1` transparent click-through overlay backend.
@@ -341,7 +481,7 @@ pub struct WaylandOverlayBackend {
 
 impl WaylandOverlayBackend {
     /// Connects to the active Wayland compositor and creates an `Overlay` layer surface
-    /// with `exclusive_zone = -1` and double-buffered `wl_shm` `ARGB8888` presentation.
+    /// with `exclusive_zone = -1` and `mmap`-backed double-buffered `wl_shm` `ARGB8888`.
     pub fn connect(config: &NativeOverlayConfig) -> Result<Self, OverlayError> {
         let conn = Connection::connect_to_env()
             .map_err(|err| OverlayError::Backend(format!("Wayland connection failed: {err}")))?;
@@ -358,7 +498,9 @@ impl WaylandOverlayBackend {
             configured_width: width,
             configured_height: height,
             configured: false,
+            buffer_scale: 1,
             closed: false,
+            buffer_in_use: [false, false],
         };
 
         let _registry = display.get_registry(&qh, ());
@@ -392,10 +534,8 @@ impl WaylandOverlayBackend {
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer_surface.set_size(width, height);
 
-        // Start with an empty click-through `wl_region`.
-        let empty_region = compositor.create_region(&qh, ());
-        surface.set_input_region(Some(&empty_region));
-        empty_region.destroy();
+        // Always keep `wl_region` empty (100% click-through) since we do not bind `wl_seat`/`wl_pointer`.
+        apply_empty_input_region(&compositor, &surface, &qh);
         surface.commit();
 
         event_queue.roundtrip(&mut state).map_err(|err| {
@@ -404,7 +544,8 @@ impl WaylandOverlayBackend {
 
         let final_w = state.configured_width.max(64);
         let final_h = state.configured_height.max(64);
-        let shm_buffers = DoubleBufferedShm::create(&shm, &qh, final_w, final_h)?;
+        let scale = u32::try_from(state.buffer_scale.max(1)).unwrap_or(1);
+        let shm_buffers = DoubleBufferedShm::create(&shm, &qh, final_w * scale, final_h * scale)?;
 
         Ok(Self {
             inner: Mutex::new(WaylandInner {
@@ -412,19 +553,19 @@ impl WaylandOverlayBackend {
                 event_queue,
                 state,
                 compositor,
+                shm,
                 surface,
                 _layer_surface: layer_surface,
                 shm_buffers,
-                width: final_w,
-                height: final_h,
+                logical_width: final_w,
+                logical_height: final_h,
                 hover_pills: Vec::new(),
                 last_input_rects: Vec::new(),
             }),
         })
     }
 
-    /// Registers active hover `×` dismiss pills whose bounds should be exposed in the
-    /// dynamic `wl_region` input mask on the next frame presentation.
+    /// Registers active hover `×` dismiss pills for hit-test coordination.
     pub fn set_hover_dismiss_pills(&self, pills: Vec<DismissPill>) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.hover_pills = pills;
@@ -440,18 +581,12 @@ impl WaylandOverlayBackend {
     }
 }
 
-fn apply_input_region(
+fn apply_empty_input_region(
     compositor: &wl_compositor::WlCompositor,
     surface: &wl_surface::WlSurface,
     qh: &QueueHandle<LayerShellState>,
-    rects: &[Rect],
 ) {
     let region = compositor.create_region(qh, ());
-    for rect in rects {
-        let w = i32::try_from(rect.width).unwrap_or(i32::MAX);
-        let h = i32::try_from(rect.height).unwrap_or(i32::MAX);
-        region.add(rect.x, rect.y, w, h);
-    }
     surface.set_input_region(Some(&region));
     region.destroy();
 }
@@ -466,29 +601,44 @@ impl OverlayBackend for WaylandOverlayBackend {
             .inner
             .lock()
             .map_err(|_| OverlayError::Backend("Wayland overlay state poisoned".to_owned()))?;
+        guard.pump_events()?;
         if guard.state.closed {
             return Err(OverlayError::Backend(
                 "Wayland layer surface was closed by compositor".to_owned(),
             ));
         }
 
-        let width = guard.width;
-        let height = guard.height;
-        let frame = render_hud_scene(scene, width, height)?;
-        let input_rects = interactive_input_rects(scene, width, height, &guard.hover_pills);
+        // Honor Configure resizes and PreferredBufferScale live.
+        guard.logical_width = guard.state.configured_width.max(64);
+        guard.logical_height = guard.state.configured_height.max(64);
+        let scale_i32 = guard.state.buffer_scale.clamp(1, 4);
+        #[allow(clippy::cast_precision_loss)]
+        let frame = render_hud_scene_hidpi(
+            scene,
+            guard.logical_width,
+            guard.logical_height,
+            scale_i32 as f32,
+        )?;
+        guard.ensure_buffer_dimensions(frame.width, frame.height)?;
+
         let qh = guard.event_queue.handle();
+        // Keep wl_region empty so clicks are never swallowed without wl_seat/wl_pointer handling.
+        apply_empty_input_region(&guard.compositor, &guard.surface, &qh);
+        guard.last_input_rects.clear();
 
-        apply_input_region(&guard.compositor, &guard.surface, &qh, &input_rects);
-        guard.last_input_rects = input_rects;
-
+        let slot = guard.acquire_free_slot()?;
         let inner = &mut *guard;
-        let buffer = inner.shm_buffers.write_next_rgba(&frame.rgba_premul)?;
+        inner.surface.set_buffer_scale(scale_i32);
+        let buffer = inner
+            .shm_buffers
+            .write_slot_rgba(slot, &frame.rgba_premul)?;
+        inner.state.buffer_in_use[slot] = true;
         inner.surface.attach(Some(buffer), 0, 0);
         inner.surface.damage_buffer(
             0,
             0,
-            i32::try_from(width).unwrap_or(i32::MAX),
-            i32::try_from(height).unwrap_or(i32::MAX),
+            i32::try_from(frame.width).unwrap_or(i32::MAX),
+            i32::try_from(frame.height).unwrap_or(i32::MAX),
         );
         inner.surface.commit();
         inner
@@ -503,21 +653,23 @@ impl OverlayBackend for WaylandOverlayBackend {
             .inner
             .lock()
             .map_err(|_| OverlayError::Backend("Wayland overlay state poisoned".to_owned()))?;
-        let width = guard.width;
-        let height = guard.height;
+        guard.pump_events()?;
         let qh = guard.event_queue.handle();
-
-        apply_input_region(&guard.compositor, &guard.surface, &qh, &[]);
+        apply_empty_input_region(&guard.compositor, &guard.surface, &qh);
         guard.last_input_rects.clear();
 
+        let slot = guard.acquire_free_slot()?;
         let inner = &mut *guard;
-        let buffer = inner.shm_buffers.write_next_clear()?;
+        let phys_w = inner.shm_buffers.phys_width;
+        let phys_h = inner.shm_buffers.phys_height;
+        let buffer = inner.shm_buffers.write_slot_clear(slot)?;
+        inner.state.buffer_in_use[slot] = true;
         inner.surface.attach(Some(buffer), 0, 0);
         inner.surface.damage_buffer(
             0,
             0,
-            i32::try_from(width).unwrap_or(i32::MAX),
-            i32::try_from(height).unwrap_or(i32::MAX),
+            i32::try_from(phys_w).unwrap_or(i32::MAX),
+            i32::try_from(phys_h).unwrap_or(i32::MAX),
         );
         inner.surface.commit();
         inner

@@ -266,16 +266,59 @@ pub fn try_create_native_overlay_backend(
     }
 }
 
-/// Factory returning the host OS's real native transparent click-through overlay backend,
-/// gracefully falling back to [`SoftwareOverlayBackend`] when running headless or without
-/// a display server.
-pub fn create_native_overlay_backend(config: &NativeOverlayConfig) -> Box<dyn OverlayBackend> {
+/// Backend returned by [`create_native_overlay_backend`] when `allow_software_fallback == false`
+/// and native overlay initialization failed, ensuring callers receive an explicit error rather than
+/// silent software fallback.
+struct UnavailableNativeOverlayBackend {
+    reason: String,
+}
+
+impl OverlayBackend for UnavailableNativeOverlayBackend {
+    fn backend_name(&self) -> &'static str {
+        "native-unavailable"
+    }
+
+    fn present(&mut self, _scene: &HudScene) -> Result<(), OverlayError> {
+        Err(OverlayError::Backend(self.reason.clone()))
+    }
+
+    fn clear(&mut self) -> Result<(), OverlayError> {
+        Err(OverlayError::Backend(self.reason.clone()))
+    }
+}
+
+/// Fallible factory honoring `config.allow_software_fallback`: returns `Err` when native
+/// overlay initialization fails and `allow_software_fallback == false`, or falls back to
+/// [`SoftwareOverlayBackend`] when `allow_software_fallback == true`.
+pub fn create_overlay_backend(
+    config: &NativeOverlayConfig,
+) -> Result<Box<dyn OverlayBackend>, OverlayError> {
     match try_create_native_overlay_backend(config) {
+        Ok(backend) => Ok(backend),
+        Err(err) => {
+            if config.allow_software_fallback {
+                Ok(Box::new(SoftwareOverlayBackend::new(
+                    config.viewport_width,
+                    config.viewport_height,
+                )))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Factory returning the host OS's real native transparent click-through overlay backend.
+///
+/// Honors `config.allow_software_fallback`: falls back to [`SoftwareOverlayBackend`] only when
+/// `allow_software_fallback == true`; otherwise returns a fail-closed backend whose `present()`
+/// surfaces the underlying native initialization error.
+pub fn create_native_overlay_backend(config: &NativeOverlayConfig) -> Box<dyn OverlayBackend> {
+    match create_overlay_backend(config) {
         Ok(backend) => backend,
-        Err(_) => Box::new(SoftwareOverlayBackend::new(
-            config.viewport_width,
-            config.viewport_height,
-        )),
+        Err(err) => Box::new(UnavailableNativeOverlayBackend {
+            reason: err.to_string(),
+        }),
     }
 }
 
@@ -409,5 +452,26 @@ mod tests {
         }]);
         assert!(backend.present(&scene).is_ok());
         assert!(backend.clear().is_ok());
+    }
+
+    #[test]
+    fn honors_allow_software_fallback_false_when_native_unavailable() {
+        let cfg = NativeOverlayConfig {
+            viewport_width: 640,
+            viewport_height: 360,
+            exclude_from_capture: false,
+            namespace: "symbiosis-test-nofallback".to_owned(),
+            allow_software_fallback: false,
+        };
+        if try_create_native_overlay_backend(&cfg).is_err() {
+            assert!(create_overlay_backend(&cfg).is_err());
+            let mut backend = create_native_overlay_backend(&cfg);
+            let scene = HudScene::new(vec![HudPrimitive::Beacon {
+                center: Point { x: 100, y: 100 },
+                radius: 12,
+                pulse_phase_ms: 50,
+            }]);
+            assert!(backend.present(&scene).is_err());
+        }
     }
 }

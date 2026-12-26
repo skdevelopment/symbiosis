@@ -13,21 +13,20 @@ use symbiosis_protocol::Rect;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
-    CreateWindowAux, Gcontext, ImageFormat, PropMode, Rectangle, Screen, StackMode, VisualClass,
-    Visualid, Window, WindowClass,
+    AtomEnum, ClipOrdering, Colormap, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
+    CreateGCAux, CreateWindowAux, Gcontext, ImageFormat, PropMode, Rectangle, Screen, StackMode,
+    VisualClass, Visualid, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
 use crate::hit_test::DismissPill;
-use crate::native::{
-    NativeOverlayConfig, interactive_input_rects, rgba_premul_to_bgra_premul_into,
-};
+use crate::native::{NativeOverlayConfig, rgba_premul_to_bgra_premul_into};
 use crate::scene_renderer::render_hud_scene;
 use crate::{HudScene, OverlayBackend, OverlayError};
 
 struct X11Inner {
     conn: RustConnection,
+    colormap: Colormap,
     window: Window,
     gc: Gcontext,
     width: u16,
@@ -46,6 +45,7 @@ pub struct X11OverlayBackend {
 impl X11OverlayBackend {
     /// Connects to the X11 server, locates a 32-bit ARGB `TrueColor` visual, and creates an
     /// `override_redirect` click-through overlay window with an empty `XShape` `SK::INPUT` mask.
+    #[allow(clippy::too_many_lines)]
     pub fn connect(config: &NativeOverlayConfig) -> Result<Self, OverlayError> {
         let (conn, screen_num) = RustConnection::connect(None)
             .map_err(|err| OverlayError::Backend(format!("X11 connection failed: {err}")))?;
@@ -80,15 +80,21 @@ impl X11OverlayBackend {
         conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual)
             .map_err(|err| OverlayError::Backend(format!("X11 create_colormap failed: {err}")))?;
 
-        let window = conn
-            .generate_id()
-            .map_err(|err| OverlayError::Backend(format!("X11 window id failed: {err}")))?;
+        let window = match conn.generate_id() {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = conn.free_colormap(colormap);
+                return Err(OverlayError::Backend(format!(
+                    "X11 window id failed: {err}"
+                )));
+            }
+        };
         let win_aux = CreateWindowAux::new()
             .background_pixel(0)
             .border_pixel(0)
             .override_redirect(1)
             .colormap(colormap);
-        conn.create_window(
+        if let Err(err) = conn.create_window(
             32,
             window,
             screen.root,
@@ -100,8 +106,12 @@ impl X11OverlayBackend {
             WindowClass::INPUT_OUTPUT,
             visual,
             &win_aux,
-        )
-        .map_err(|err| OverlayError::Backend(format!("X11 create_window failed: {err}")))?;
+        ) {
+            let _ = conn.free_colormap(colormap);
+            return Err(OverlayError::Backend(format!(
+                "X11 create_window failed: {err}"
+            )));
+        }
 
         // Set WM_CLASS so window managers and capture-exclusion filters can recognize it.
         let wm_class = format!("{0}\0{0}\0", config.namespace);
@@ -115,21 +125,41 @@ impl X11OverlayBackend {
             wm_class.as_bytes(),
         );
 
-        let gc = conn
-            .generate_id()
-            .map_err(|err| OverlayError::Backend(format!("X11 gc id failed: {err}")))?;
-        conn.create_gc(gc, window, &CreateGCAux::new())
-            .map_err(|err| OverlayError::Backend(format!("X11 create_gc failed: {err}")))?;
+        let gc = match conn.generate_id() {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = conn.destroy_window(window);
+                let _ = conn.free_colormap(colormap);
+                return Err(OverlayError::Backend(format!("X11 gc id failed: {err}")));
+            }
+        };
+        if let Err(err) = conn.create_gc(gc, window, &CreateGCAux::new()) {
+            let _ = conn.destroy_window(window);
+            let _ = conn.free_colormap(colormap);
+            return Err(OverlayError::Backend(format!(
+                "X11 create_gc failed: {err}"
+            )));
+        }
 
         // Initialize with an empty XShape input mask (100% click-through).
-        apply_xshape_input_rects(&conn, window, &[])?;
-        conn.flush()
-            .map_err(|err| OverlayError::Backend(format!("X11 flush failed: {err}")))?;
+        if let Err(err) = apply_xshape_input_rects(&conn, window, &[]) {
+            let _ = conn.free_gc(gc);
+            let _ = conn.destroy_window(window);
+            let _ = conn.free_colormap(colormap);
+            return Err(err);
+        }
+        if let Err(err) = conn.flush() {
+            let _ = conn.free_gc(gc);
+            let _ = conn.destroy_window(window);
+            let _ = conn.free_colormap(colormap);
+            return Err(OverlayError::Backend(format!("X11 flush failed: {err}")));
+        }
 
         let buf_len = usize::from(width) * usize::from(height) * 4;
         Ok(Self {
             inner: Mutex::new(X11Inner {
                 conn,
+                colormap,
                 window,
                 gc,
                 width,
@@ -163,6 +193,7 @@ impl Drop for X11Inner {
     fn drop(&mut self) {
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.destroy_window(self.window);
+        let _ = self.conn.free_colormap(self.colormap);
         let _ = self.conn.flush();
     }
 }
@@ -274,9 +305,10 @@ impl OverlayBackend for X11OverlayBackend {
         let h_u32 = u32::from(guard.height);
 
         let frame = render_hud_scene(scene, w_u32, h_u32)?;
-        let input_rects = interactive_input_rects(scene, w_u32, h_u32, &guard.hover_pills);
-        apply_xshape_input_rects(&guard.conn, guard.window, &input_rects)?;
-        guard.last_input_rects = input_rects;
+        // Keep XShape SK::INPUT empty while no X11 pointer event loop is active so clicks are
+        // never swallowed over underlying desktop windows.
+        apply_xshape_input_rects(&guard.conn, guard.window, &[])?;
+        guard.last_input_rects.clear();
 
         rgba_premul_to_bgra_premul_into(&frame.rgba_premul, &mut guard.scratch_bgra);
 

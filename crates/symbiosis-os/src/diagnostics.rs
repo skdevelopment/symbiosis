@@ -514,8 +514,7 @@ fn detect_linux_diagnostics_sync(caps: &OsCapabilities) -> HostDiagnostics {
         atspi_bus_reachable: atspi_env_set
             || (dbus_available && dbus_service_manifest_exists("org.a11y.Bus")),
         atspi_bus_address_set: atspi_env_set,
-        secret_service_reachable: dbus_available
-            && dbus_service_manifest_exists("org.freedesktop.secrets"),
+        secret_service_reachable: false,
         secret_service_collection_label: None,
         secret_service_plaintext_rejected: false,
     };
@@ -557,7 +556,12 @@ async fn enrich_linux_dbus_diagnostics(diag: HostDiagnostics) -> HostDiagnostics
 
         let portal = has_service("org.freedesktop.portal.Desktop");
         let atspi = linux.atspi_bus_address_set || has_service("org.a11y.Bus");
-        let secret_active = has_service("org.freedesktop.secrets");
+        // Verify an active Secret Service daemon owns `org.freedesktop.secrets` rather than
+        // relying on a static `.service` manifest on disk.
+        let secret_active: bool = dbus
+            .call("NameHasOwner", &("org.freedesktop.secrets",))
+            .await
+            .unwrap_or(false);
 
         let mut collection_label: Option<String> = None;
         let mut plaintext_rejected = false;

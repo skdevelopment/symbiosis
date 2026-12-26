@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+jpeg-encoder = "0.6"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -23,10 +24,16 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 futures-util = { version = "0.3", default-features = false }
+getrandom = "0.3"
+hkdf = "0.12"
 libc = "0.2"
+num-bigint = "0.4"
 uuid.workspace = true
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", features = ["composite", "damage", "randr", "shm", "xfixes", "xinput", "xtest"] }

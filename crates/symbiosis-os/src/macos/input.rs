@@ -1,31 +1,35 @@
 //! macOS foreground `CGEvent` input driver (`0x53594D42` / `"SYMB"` tag) with press-time
-//! keycode ledger, `<5 ms` priority release channel, and passive `.listenOnly` preemption tap.
+//! journaled keycode ledger, `<5 ms` priority release channel, safe `.listenOnly` preemption tap,
+//! `kCGMouseEventClickState` double-clicks, non-variadic `CGEventCreateScrollWheelEvent2`,
+//! and `NSRunningApplication`/`AXRaise` `FocusWindow`.
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use symbiosis_protocol::{Action, ActionKind, Point, Rect};
+use symbiosis_protocol::{Action, ActionKind, Point};
 
 use crate::input_common::{
     DoubleEscapeDetector, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
-    PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG_U64, parse_key_chord,
+    PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG_U64, parse_key_chord, parse_scroll_payload,
 };
+use crate::macos::capture::enumerate_on_screen_windows;
 use crate::macos::ffi::{
-    CFMachPortCreateRunLoopSource, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent,
-    CFRunLoopRef, CFRunLoopRun, CFRunLoopStop, CG_EVENT_FLAG_MASK_ALTERNATE,
+    CFMachPortCreateRunLoopSource, CFMachPortRef, CFRelease, CFRunLoopAddSource,
+    CFRunLoopGetCurrent, CFRunLoopRemoveSource, CFRunLoopRunInMode, CG_EVENT_FLAG_MASK_ALTERNATE,
     CG_EVENT_FLAG_MASK_COMMAND, CG_EVENT_FLAG_MASK_CONTROL, CG_EVENT_FLAG_MASK_SHIFT,
     CG_EVENT_KEY_DOWN, CG_EVENT_LEFT_MOUSE_DOWN, CG_EVENT_LEFT_MOUSE_UP, CG_EVENT_MOUSE_MOVED,
     CG_EVENT_RIGHT_MOUSE_DOWN, CG_EVENT_RIGHT_MOUSE_UP, CG_EVENT_SOURCE_USER_DATA,
+    CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT,
     CG_EVENT_TAP_OPTION_LISTEN_ONLY, CG_HEAD_INSERT_EVENT_TAP, CG_HID_EVENT_TAP,
     CG_KEYBOARD_EVENT_KEYCODE, CG_MOUSE_BUTTON_LEFT, CG_MOUSE_BUTTON_RIGHT,
-    CG_SCROLL_EVENT_UNIT_PIXEL, CGEventCreateKeyboardEvent, CGEventCreateMouseEvent,
-    CGEventCreateScrollWheelEvent, CGEventGetIntegerValueField, CGEventGetLocation,
-    CGEventKeyboardSetUnicodeString, CGEventPost, CGEventRef, CGEventSetFlags,
+    CG_MOUSE_EVENT_CLICK_STATE, CG_SCROLL_EVENT_UNIT_PIXEL, CGEventCreateKeyboardEvent,
+    CGEventCreateMouseEvent, CGEventCreateScrollWheelEvent2, CGEventGetIntegerValueField,
+    CGEventGetLocation, CGEventKeyboardSetUnicodeString, CGEventPost, CGEventRef, CGEventSetFlags,
     CGEventSetIntegerValueField, CGEventTapCreate, CGEventTapEnable, CGEventTapProxy, CGPoint,
-    kCFRunLoopCommonModes,
+    RetainedRunLoop, activate_application_by_pid, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
 };
 use crate::{MotionRing, OsError, PreemptionSignal};
 
@@ -34,6 +38,7 @@ const MAC_VK_ESCAPE: i64 = 0x35;
 
 /// Shared state accessed from the passive `.listenOnly` `CGEventTap` callback.
 struct PreemptionTapContext {
+    tap_port: AtomicUsize,
     motion_ring: Mutex<MotionRing>,
     double_escape: Mutex<DoubleEscapeDetector>,
     pending: Arc<Mutex<Option<PreemptionSignal>>>,
@@ -47,111 +52,89 @@ unsafe extern "C" fn listen_only_tap_callback(
     event: CGEventRef,
     user_info: *mut c_void,
 ) -> CGEventRef {
-    if event.is_null() || user_info.is_null() {
-        return event;
-    }
-
-    // SAFETY: `event` is a valid `CGEventRef` from Quartz; `user_info` points to `PreemptionTapContext`
-    // kept alive for the lifetime of the runloop.
-    let user_data = unsafe { CGEventGetIntegerValueField(event, CG_EVENT_SOURCE_USER_DATA) };
-    if user_data == i64::try_from(SYMBIOSIS_EVENT_TAG_U64).unwrap_or(0) {
-        // Ignore Symbiosis-injected synthetic events.
-        return event;
-    }
-
-    // SAFETY: `user_info` was created via `Arc::into_raw` and remains valid until tap teardown.
-    let ctx = unsafe { &*user_info.cast::<PreemptionTapContext>() };
-
-    if event_type == CG_EVENT_MOUSE_MOVED {
-        // SAFETY: `event` is a valid mouse `CGEventRef`.
-        let loc = unsafe { CGEventGetLocation(event) };
-        #[allow(clippy::cast_possible_truncation)]
-        let pt = Point {
-            x: loc.x as i32,
-            y: loc.y as i32,
-        };
-        let mut ring = ctx
-            .motion_ring
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(displacement_px) = ring.record_physical(pt, unix_now_ms()) {
-            *ctx.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(PreemptionSignal::PhysicalMouseTakeover {
-                    displacement_px,
-                    latency_us: 1_000,
-                });
-            ctx.release_channel.trigger_release();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if user_info.is_null() {
+            return;
         }
-    } else if event_type == CG_EVENT_KEY_DOWN {
-        // SAFETY: `event` is a valid keyboard `CGEventRef`.
-        let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) };
-        if keycode == MAC_VK_ESCAPE {
-            let mut det = ctx
-                .double_escape
+        // SAFETY: `user_info` was created via `Arc::into_raw` and remains valid until tap teardown.
+        let ctx = unsafe { &*user_info.cast::<PreemptionTapContext>() };
+
+        // Automatically re-enable the tap if macOS disabled it due to timeout or user input.
+        if event_type == CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            let raw_tap = ctx.tap_port.load(Ordering::Acquire);
+            if raw_tap != 0 {
+                // SAFETY: `raw_tap` is the live `CFMachPortRef` for this tap.
+                unsafe {
+                    CGEventTapEnable(raw_tap as CFMachPortRef, true);
+                }
+            }
+            return;
+        }
+
+        if event.is_null() {
+            return;
+        }
+
+        // SAFETY: `event` is a valid `CGEventRef` from Quartz.
+        let user_data = unsafe { CGEventGetIntegerValueField(event, CG_EVENT_SOURCE_USER_DATA) };
+        if user_data == i64::try_from(SYMBIOSIS_EVENT_TAG_U64).unwrap_or(0) {
+            return;
+        }
+
+        if event_type == CG_EVENT_MOUSE_MOVED {
+            // SAFETY: `event` is a valid mouse `CGEventRef`.
+            let loc = unsafe { CGEventGetLocation(event) };
+            #[allow(clippy::cast_possible_truncation)]
+            let pt = Point {
+                x: loc.x as i32,
+                y: loc.y as i32,
+            };
+            let mut ring = ctx
+                .motion_ring
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(sig) = det.record_escape_at(Instant::now()) {
+            if let Some(displacement_px) = ring.record_physical(pt, unix_now_ms()) {
                 *ctx.pending
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(PreemptionSignal::PhysicalMouseTakeover {
+                        displacement_px,
+                        latency_us: 1_000,
+                    });
                 ctx.release_channel.trigger_release();
             }
+        } else if event_type == CG_EVENT_KEY_DOWN {
+            // SAFETY: `event` is a valid keyboard `CGEventRef`.
+            let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) };
+            if keycode == MAC_VK_ESCAPE {
+                let mut det = ctx
+                    .double_escape
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(sig) = det.record_escape_at(Instant::now()) {
+                    *ctx.pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig);
+                    ctx.release_channel.trigger_release();
+                }
+            }
         }
-    }
+    }));
 
     event
 }
 
-/// macOS `CGEvent` input & passive preemption controller.
-pub struct MacOsInput {
+/// Shared FFI core used inside `spawn_blocking` closures so Tokio workers never block.
+struct MacOsInputCore {
     ledger: Arc<HeldInputLedger>,
     release_channel: Arc<PriorityReleaseChannel>,
-    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
-    runloop_ptr: Arc<Mutex<usize>>,
-    stop_flag: Arc<AtomicBool>,
 }
 
-impl Default for MacOsInput {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MacOsInput {
-    pub fn new() -> Self {
-        let ledger = Arc::new(HeldInputLedger::in_memory());
-        let release_channel = Arc::new(PriorityReleaseChannel::new());
-        let pending_preemption = Arc::new(Mutex::new(None));
-        let runloop_ptr = Arc::new(Mutex::new(0usize));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-
-        spawn_listen_only_tap(
-            Arc::clone(&pending_preemption),
-            Arc::clone(&release_channel),
-            Arc::clone(&runloop_ptr),
-            Arc::clone(&stop_flag),
-        );
-
-        Self {
-            ledger,
-            release_channel,
-            pending_preemption,
-            runloop_ptr,
-            stop_flag,
-        }
-    }
-
-    pub fn poll_preemption(&self) -> Option<PreemptionSignal> {
-        self.pending_preemption
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-
+impl MacOsInputCore {
     #[allow(unsafe_code)]
-    pub fn move_cursor(&self, point: Point) -> Result<(), OsError> {
+    fn move_cursor_sync(point: Point) -> Result<(), OsError> {
         let pos = CGPoint {
             x: f64::from(point.x),
             y: f64::from(point.y),
@@ -181,7 +164,13 @@ impl MacOsInput {
     }
 
     #[allow(unsafe_code)]
-    fn post_mouse_button(&self, point: Point, right: bool, down: bool) -> Result<(), OsError> {
+    fn post_mouse_button_sync(
+        &self,
+        point: Point,
+        right: bool,
+        down: bool,
+        click_state: i64,
+    ) -> Result<(), OsError> {
         let btn_num = if right { 3u8 } else { 1u8 };
         if down {
             self.ledger.record_button_down(btn_num);
@@ -197,14 +186,18 @@ impl MacOsInput {
             (true, false) => (CG_EVENT_RIGHT_MOUSE_UP, CG_MOUSE_BUTTON_RIGHT),
         };
 
-        // SAFETY: Creates, tags with `"SYMB"`, posts, and releases a Quartz mouse button event.
+        // SAFETY: Creates, tags with `"SYMB"`, sets `kCGMouseEventClickState`, posts, and releases.
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pos, cg_btn);
             if ev.is_null() {
+                if down {
+                    self.ledger.record_button_up(btn_num);
+                }
                 return Err(OsError::Driver(
                     "CGEventCreateMouseEvent(button) returned null".to_owned(),
                 ));
             }
+            CGEventSetIntegerValueField(ev, CG_MOUSE_EVENT_CLICK_STATE, click_state.max(1));
             CGEventSetIntegerValueField(
                 ev,
                 CG_EVENT_SOURCE_USER_DATA,
@@ -220,7 +213,7 @@ impl MacOsInput {
     }
 
     #[allow(unsafe_code)]
-    fn post_key(&self, vk: u16, label: &str, flags: u64, down: bool) -> Result<(), OsError> {
+    fn post_key_sync(&self, vk: u16, label: &str, flags: u64, down: bool) -> Result<(), OsError> {
         if down {
             self.ledger.record_key_down(u32::from(vk), label.to_owned());
         }
@@ -228,6 +221,9 @@ impl MacOsInput {
         unsafe {
             let ev = CGEventCreateKeyboardEvent(ptr::null(), vk, down);
             if ev.is_null() {
+                if down {
+                    self.ledger.record_key_up(u32::from(vk), label);
+                }
                 return Err(OsError::Driver(
                     "CGEventCreateKeyboardEvent returned null".to_owned(),
                 ));
@@ -248,17 +244,21 @@ impl MacOsInput {
     }
 
     #[allow(unsafe_code)]
-    fn post_unicode_char(ch: char) -> Result<(), OsError> {
+    fn post_unicode_char_sync(&self, ch: char) -> Result<(), OsError> {
         let mut utf16 = [0u16; 2];
         let encoded = ch.encode_utf16(&mut utf16);
+        let label = format!("U{:04X}", u32::from(ch));
+        self.ledger.record_key_down(0, label.clone());
         // SAFETY: Creates, attaches UTF-16 slice, tags with `"SYMB"`, posts, and releases down/up events.
-        unsafe {
+        let res = unsafe {
+            let mut err_out = Ok(());
             for &down in &[true, false] {
                 let ev = CGEventCreateKeyboardEvent(ptr::null(), 0, down);
                 if ev.is_null() {
-                    return Err(OsError::Driver(
+                    err_out = Err(OsError::Driver(
                         "CGEventCreateKeyboardEvent(unicode) returned null".to_owned(),
                     ));
+                    break;
                 }
                 CGEventKeyboardSetUnicodeString(ev, encoded.len(), encoded.as_ptr());
                 CGEventSetIntegerValueField(
@@ -269,19 +269,27 @@ impl MacOsInput {
                 CGEventPost(CG_HID_EVENT_TAP, ev);
                 CFRelease(ev.cast_const());
             }
-        }
-        Ok(())
+            err_out
+        };
+        self.ledger.record_key_up(0, &label);
+        res
     }
 
     #[allow(unsafe_code)]
-    fn post_scroll(delta_px: i32) -> Result<(), OsError> {
-        // SAFETY: Creates, tags with `"SYMB"`, posts, and releases a scroll wheel CGEvent.
+    fn post_scroll_sync(wheel_y_up_pos: i32, wheel_x_left_pos: i32) -> Result<(), OsError> {
+        // SAFETY: Non-variadic `CGEventCreateScrollWheelEvent2` is arm64 + x86_64 ABI safe.
         unsafe {
-            let ev =
-                CGEventCreateScrollWheelEvent(ptr::null(), CG_SCROLL_EVENT_UNIT_PIXEL, 1, delta_px);
+            let ev = CGEventCreateScrollWheelEvent2(
+                ptr::null(),
+                CG_SCROLL_EVENT_UNIT_PIXEL,
+                2,
+                wheel_y_up_pos,
+                wheel_x_left_pos,
+                0,
+            );
             if ev.is_null() {
                 return Err(OsError::Driver(
-                    "CGEventCreateScrollWheelEvent returned null".to_owned(),
+                    "CGEventCreateScrollWheelEvent2 returned null".to_owned(),
                 ));
             }
             CGEventSetIntegerValueField(
@@ -295,110 +303,321 @@ impl MacOsInput {
         Ok(())
     }
 
+    fn focus_window_sync(action: &Action) -> Result<(), OsError> {
+        let windows = enumerate_on_screen_windows();
+        let pid_opt = action
+            .target
+            .as_ref()
+            .and_then(|t| parse_pid_from_window_id(&t.window_id, &windows))
+            .or_else(|| {
+                let needle = action
+                    .target
+                    .as_ref()
+                    .map(|t| t.app_name.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        action
+                            .payload
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })?
+                    .to_ascii_lowercase();
+                windows
+                    .iter()
+                    .find(|w| {
+                        w.layer == 0
+                            && (w.owner_name.to_ascii_lowercase().contains(&needle)
+                                || w.title.to_ascii_lowercase().contains(&needle))
+                    })
+                    .map(|w| w.owner_pid)
+            });
+
+        let Some(pid) = pid_opt.and_then(|p| i32::try_from(p).ok()) else {
+            return Err(OsError::Driver(
+                "could not resolve target macOS application PID for FocusWindow".to_owned(),
+            ));
+        };
+        if activate_application_by_pid(pid) {
+            Ok(())
+        } else {
+            Err(OsError::Driver(format!(
+                "NSRunningApplication::activateWithOptions failed for PID {pid}"
+            )))
+        }
+    }
+
+    fn release_specific_sync(&self, inputs: &[OwnedHeldInput]) {
+        for item in inputs {
+            match item {
+                OwnedHeldInput::Key { scancode, label } => {
+                    if let Ok(vk) = u16::try_from(*scancode) {
+                        let _ = self.post_key_sync(vk, label, 0, false);
+                    }
+                }
+                OwnedHeldInput::MouseButton { button } => {
+                    let _ =
+                        self.post_mouse_button_sync(Point { x: 0, y: 0 }, *button == 3, false, 1);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves an owning PID from `"pid:<n>"`, `"cg:<wid>:pid:<n>"`, or `"cg:<wid>"`.
+pub(crate) fn parse_pid_from_window_id(
+    window_id: &str,
+    windows: &[crate::macos::capture::MacWindowInfo],
+) -> Option<u32> {
+    if let Some(pid_str) = window_id.strip_prefix("pid:")
+        && let Ok(pid) = pid_str.parse::<u32>()
+    {
+        return Some(pid);
+    }
+    if let Some((_, pid_part)) = window_id.rsplit_once(":pid:")
+        && let Ok(pid) = pid_part.parse::<u32>()
+    {
+        return Some(pid);
+    }
+    if let Some(rest) = window_id.strip_prefix("cg:") {
+        let wid_str = rest.split(':').next().unwrap_or(rest);
+        if let Ok(wid) = wid_str.parse::<u32>() {
+            return windows
+                .iter()
+                .find(|w| w.window_id == wid)
+                .map(|w| w.owner_pid);
+        }
+    }
+    None
+}
+
+/// macOS `CGEvent` input & passive preemption controller.
+pub struct MacOsInput {
+    core: Arc<MacOsInputCore>,
+    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
+    runloop: Arc<Mutex<Option<RetainedRunLoop>>>,
+    stop_flag: Arc<AtomicBool>,
+    tap_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Default for MacOsInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacOsInput {
+    pub fn new() -> Self {
+        let ledger = Arc::new(HeldInputLedger::with_default_journal());
+        let release_channel = Arc::new(PriorityReleaseChannel::new());
+        let pending_preemption = Arc::new(Mutex::new(None));
+        let runloop = Arc::new(Mutex::new(None));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let tap_thread = spawn_listen_only_tap(
+            Arc::clone(&pending_preemption),
+            Arc::clone(&release_channel),
+            Arc::clone(&runloop),
+            Arc::clone(&stop_flag),
+        );
+
+        Self {
+            core: Arc::new(MacOsInputCore {
+                ledger,
+                release_channel,
+            }),
+            pending_preemption,
+            runloop,
+            stop_flag,
+            tap_thread: Mutex::new(tap_thread),
+        }
+    }
+
+    pub fn poll_preemption(&self) -> Option<PreemptionSignal> {
+        self.pending_preemption
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
+        tokio::task::spawn_blocking(move || MacOsInputCore::move_cursor_sync(point))
+            .await
+            .map_err(|e| OsError::Driver(format!("macOS move_cursor task panicked: {e}")))?
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub async fn execute(&self, action: &Action) -> Result<(), OsError> {
-        self.release_channel.arm_for_action();
+        self.core.release_channel.arm_for_action();
+        let core = Arc::clone(&self.core);
+
         match action.kind {
             ActionKind::Click | ActionKind::DoubleClick | ActionKind::RightClick => {
-                let point = action
+                let bounds = action
                     .target
                     .as_ref()
                     .and_then(|t| t.bounds)
-                    .map_or(Point { x: 0, y: 0 }, Rect::center);
-                self.move_cursor(point)?;
+                    .ok_or_else(|| {
+                        OsError::Driver(format!(
+                            "macOS {:?} action requires grounded target bounds",
+                            action.kind
+                        ))
+                    })?;
+                let point = bounds.center();
                 let right = action.kind == ActionKind::RightClick;
                 let clicks = if action.kind == ActionKind::DoubleClick {
-                    2
+                    2i64
                 } else {
-                    1
+                    1i64
                 };
-                for i in 0..clicks {
-                    if self.release_channel.is_cancelled() {
+                for click_num in 1..=clicks {
+                    if self.core.release_channel.is_cancelled() {
                         break;
                     }
-                    self.post_mouse_button(point, right, true)?;
-                    self.post_mouse_button(point, right, false)?;
-                    if i + 1 < clicks {
-                        self.release_channel
+                    let c = Arc::clone(&core);
+                    tokio::task::spawn_blocking(move || {
+                        if click_num == 1 {
+                            MacOsInputCore::move_cursor_sync(point)?;
+                        }
+                        c.post_mouse_button_sync(point, right, true, click_num)?;
+                        c.post_mouse_button_sync(point, right, false, click_num)
+                    })
+                    .await
+                    .map_err(|e| OsError::Driver(format!("macOS click task panicked: {e}")))??;
+                    if click_num < clicks {
+                        self.core
+                            .release_channel
                             .cancellable_sleep(Duration::from_millis(40))
                             .await?;
                     }
                 }
                 Ok(())
             }
-            ActionKind::TypeText => {
-                let text = action.payload.as_deref().unwrap_or("");
-                for ch in text.chars() {
-                    if self.release_channel.is_cancelled() {
-                        break;
-                    }
-                    Self::post_unicode_char(ch)?;
-                }
-                Ok(())
-            }
-            ActionKind::KeyChord => {
-                let spec = action.payload.as_deref().unwrap_or("");
-                let chord = parse_key_chord(spec)?;
-                let mut flags = 0u64;
-                for m in &chord.modifiers {
-                    flags |= match m {
-                        KeyModifier::Shift => CG_EVENT_FLAG_MASK_SHIFT,
-                        KeyModifier::Control => CG_EVENT_FLAG_MASK_CONTROL,
-                        KeyModifier::Alt => CG_EVENT_FLAG_MASK_ALTERNATE,
-                        KeyModifier::Meta => CG_EVENT_FLAG_MASK_COMMAND,
-                    };
-                }
-                let vk = mac_vk_for_logical_key(&chord.key)?;
-                self.post_key(vk, spec, flags, true)?;
-                self.post_key(vk, spec, flags, false)?;
-                Ok(())
-            }
-            ActionKind::Scroll => {
-                let delta = action
+            ActionKind::Send | ActionKind::Delete | ActionKind::Pay => {
+                if let Some(bounds) = action.target.as_ref().and_then(|t| t.bounds) {
+                    let point = bounds.center();
+                    tokio::task::spawn_blocking(move || {
+                        MacOsInputCore::move_cursor_sync(point)?;
+                        core.post_mouse_button_sync(point, false, true, 1)?;
+                        core.post_mouse_button_sync(point, false, false, 1)
+                    })
+                    .await
+                    .map_err(|e| OsError::Driver(format!("macOS grounded click panicked: {e}")))?
+                } else if let Some(spec) = action
                     .payload
                     .as_deref()
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(-120);
-                Self::post_scroll(delta)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                {
+                    let chord = parse_key_chord(&spec)?;
+                    let vk = mac_vk_for_logical_key(&chord.key)?;
+                    let flags = mac_flags_for_modifiers(&chord.modifiers);
+                    tokio::task::spawn_blocking(move || {
+                        core.post_key_sync(vk, &spec, flags, true)?;
+                        core.post_key_sync(vk, &spec, flags, false)
+                    })
+                    .await
+                    .map_err(|e| OsError::Driver(format!("macOS chord task panicked: {e}")))?
+                } else {
+                    Err(OsError::Driver(format!(
+                        "grounded {:?} action requires target bounds or payload",
+                        action.kind
+                    )))
+                }
             }
-            ActionKind::Observe | ActionKind::FocusWindow => Ok(()),
+            ActionKind::TypeText => {
+                let text = action.payload.as_deref().unwrap_or("").to_owned();
+                tokio::task::spawn_blocking(move || {
+                    for ch in text.chars() {
+                        if core.release_channel.is_cancelled() {
+                            break;
+                        }
+                        core.post_unicode_char_sync(ch)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| OsError::Driver(format!("macOS type task panicked: {e}")))?
+            }
+            ActionKind::KeyChord => {
+                let spec = action.payload.as_deref().unwrap_or("").to_owned();
+                let chord = parse_key_chord(&spec)?;
+                let vk = mac_vk_for_logical_key(&chord.key)?;
+                let flags = mac_flags_for_modifiers(&chord.modifiers);
+                tokio::task::spawn_blocking(move || {
+                    core.post_key_sync(vk, &spec, flags, true)?;
+                    core.post_key_sync(vk, &spec, flags, false)
+                })
+                .await
+                .map_err(|e| OsError::Driver(format!("macOS chord task panicked: {e}")))?
+            }
+            ActionKind::Scroll => {
+                // Canonical cross-OS scroll: dy > 0 = DOWN, dx > 0 = RIGHT.
+                // Quartz pixel scroll: wheel1 > 0 = UP, wheel2 > 0 = LEFT -> negate both!
+                let s = parse_scroll_payload(action.payload.as_deref());
+                #[allow(clippy::cast_possible_truncation)]
+                let wheel_y = -(s.dy.round() as i32);
+                #[allow(clippy::cast_possible_truncation)]
+                let wheel_x = -(s.dx.round() as i32);
+                tokio::task::spawn_blocking(move || {
+                    MacOsInputCore::post_scroll_sync(wheel_y, wheel_x)
+                })
+                .await
+                .map_err(|e| OsError::Driver(format!("macOS scroll task panicked: {e}")))?
+            }
+            ActionKind::FocusWindow => {
+                let action_cloned = action.clone();
+                tokio::task::spawn_blocking(move || {
+                    MacOsInputCore::focus_window_sync(&action_cloned)
+                })
+                .await
+                .map_err(|e| OsError::Driver(format!("macOS focus task panicked: {e}")))?
+            }
+            ActionKind::Observe => Ok(()),
             other => Err(OsError::Unsupported(format!(
                 "action kind {other:?} is not a macOS input operation"
             ))),
         }
     }
 
-    pub fn release_all_owned_inputs(&self) -> Result<(), OsError> {
-        self.release_channel.trigger_release();
-        let drained = self.ledger.drain_all();
-        for item in drained {
-            match item {
-                OwnedHeldInput::Key { scancode, label } => {
-                    if let Ok(vk) = u16::try_from(scancode) {
-                        let _ = self.post_key(vk, &label, 0, false);
-                    }
-                }
-                OwnedHeldInput::MouseButton { button } => {
-                    let _ = self.post_mouse_button(Point { x: 0, y: 0 }, button == 3, false);
-                }
-            }
+    pub async fn release_all_owned_inputs(&self) -> Result<(), OsError> {
+        self.core.release_channel.trigger_release();
+        let drained = self.core.ledger.drain_all();
+        self.release_specific_inputs(&drained).await
+    }
+
+    pub async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
+        if inputs.is_empty() {
+            return Ok(());
         }
+        let core = Arc::clone(&self.core);
+        let owned = inputs.to_vec();
+        tokio::task::spawn_blocking(move || core.release_specific_sync(&owned))
+            .await
+            .map_err(|e| OsError::Driver(format!("macOS release task panicked: {e}")))?;
         Ok(())
     }
 }
 
 impl Drop for MacOsInput {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        let raw_rl = *self
-            .runloop_ptr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if raw_rl != 0 {
-            // SAFETY: `raw_rl` was stored by the background CFRunLoop thread and is still valid.
-            unsafe {
-                CFRunLoopStop(raw_rl as CFRunLoopRef);
+        {
+            let guard = self
+                .runloop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(rl) = guard.as_ref() {
+                rl.stop();
             }
+        }
+        if let Some(handle) = self
+            .tap_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -407,13 +626,14 @@ impl Drop for MacOsInput {
 fn spawn_listen_only_tap(
     pending: Arc<Mutex<Option<PreemptionSignal>>>,
     release_channel: Arc<PriorityReleaseChannel>,
-    runloop_ptr: Arc<Mutex<usize>>,
+    runloop_slot: Arc<Mutex<Option<RetainedRunLoop>>>,
     stop_flag: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("symbiosis-macos-preempt".to_owned())
         .spawn(move || {
             let ctx = Arc::new(PreemptionTapContext {
+                tap_port: AtomicUsize::new(0),
                 motion_ring: Mutex::new(MotionRing::new(16, 200, 48)),
                 double_escape: Mutex::new(DoubleEscapeDetector::default()),
                 pending,
@@ -422,7 +642,9 @@ fn spawn_listen_only_tap(
             let ctx_raw = Arc::into_raw(ctx).cast_mut().cast::<c_void>();
             let mask = (1u64 << CG_EVENT_MOUSE_MOVED) | (1u64 << CG_EVENT_KEY_DOWN);
 
-            // SAFETY: Installs a passive `.listenOnly` CGEventTap on this dedicated thread's CFRunLoop.
+            // SAFETY: Installs a passive `.listenOnly` CGEventTap on this dedicated thread's CFRunLoop,
+            // retaining the CFRunLoopRef for safe cross-thread wakeup and polling in 50ms slices so
+            // shutdown can never UAF or deadlock.
             unsafe {
                 let tap = CGEventTapCreate(
                     CG_HID_EVENT_TAP,
@@ -436,24 +658,52 @@ fn spawn_listen_only_tap(
                     let _ = Arc::from_raw(ctx_raw.cast::<PreemptionTapContext>());
                     return;
                 }
+                (&*ctx_raw.cast::<PreemptionTapContext>())
+                    .tap_port
+                    .store(tap as usize, Ordering::Release);
+
                 let src = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
                 let rl = CFRunLoopGetCurrent();
-                *runloop_ptr
+                let retained = RetainedRunLoop::retain(rl);
+                *runloop_slot
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = rl as usize;
-                if !src.is_null() && !stop_flag.load(Ordering::SeqCst) {
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = retained;
+
+                if !src.is_null() && !stop_flag.load(Ordering::Acquire) {
                     CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
                     CGEventTapEnable(tap, true);
-                    CFRunLoopRun();
+                    while !stop_flag.load(Ordering::Acquire) {
+                        let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+                    }
+                    CGEventTapEnable(tap, false);
+                    CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
                     CFRelease(src.cast_const());
                 }
-                *runloop_ptr
+
+                (&*ctx_raw.cast::<PreemptionTapContext>())
+                    .tap_port
+                    .store(0, Ordering::Release);
+                *runloop_slot
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 CFRelease(tap.cast_const());
                 let _ = Arc::from_raw(ctx_raw.cast::<PreemptionTapContext>());
             }
-        });
+        })
+        .ok()
+}
+
+fn mac_flags_for_modifiers(mods: &[KeyModifier]) -> u64 {
+    let mut flags = 0u64;
+    for m in mods {
+        flags |= match m {
+            KeyModifier::Shift => CG_EVENT_FLAG_MASK_SHIFT,
+            KeyModifier::Control => CG_EVENT_FLAG_MASK_CONTROL,
+            KeyModifier::Alt => CG_EVENT_FLAG_MASK_ALTERNATE,
+            KeyModifier::Meta => CG_EVENT_FLAG_MASK_COMMAND,
+        };
+    }
+    flags
 }
 
 fn mac_vk_for_logical_key(key: &LogicalKey) -> Result<u16, OsError> {
@@ -508,30 +758,30 @@ fn mac_vk_for_logical_key(key: &LogicalKey) -> Result<u16, OsError> {
             '4' => 0x15,
             '6' => 0x16,
             '5' => 0x17,
-            '=' => 0x18,
+            '=' | '+' => 0x18,
             '9' => 0x19,
             '7' => 0x1A,
-            '-' => 0x1B,
+            '-' | '_' => 0x1B,
             '8' => 0x1C,
             '0' => 0x1D,
-            ']' => 0x1E,
+            ']' | '}' => 0x1E,
             'o' => 0x1F,
             'u' => 0x20,
-            '[' => 0x21,
+            '[' | '{' => 0x21,
             'i' => 0x22,
             'p' => 0x23,
             'l' => 0x25,
             'j' => 0x26,
-            '\'' => 0x27,
+            '\'' | '"' => 0x27,
             'k' => 0x28,
-            ';' => 0x29,
-            '\\' => 0x2A,
-            ',' => 0x2B,
-            '/' => 0x2C,
+            ';' | ':' => 0x29,
+            '\\' | '|' => 0x2A,
+            ',' | '<' => 0x2B,
+            '/' | '?' => 0x2C,
             'n' => 0x2D,
             'm' => 0x2E,
-            '.' => 0x2F,
-            '`' => 0x32,
+            '.' | '>' => 0x2F,
+            '`' | '~' => 0x32,
             other => {
                 return Err(OsError::Driver(format!(
                     "no macOS virtual keycode mapped for character '{other}'"

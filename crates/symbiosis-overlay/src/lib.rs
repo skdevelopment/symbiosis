@@ -3,6 +3,7 @@
 //! stroke-band hit-testing, and Floating Dynamic Island state, enforcing Symbiosis's
 //! shared [`ThemeSpec`] validation and mandatory anti-spoofing watermark invariant.
 
+pub mod glyphs;
 pub mod hit_test;
 pub mod island_renderer;
 pub mod native;
@@ -23,12 +24,13 @@ pub use island_renderer::{
 };
 pub use native::{
     NativeOverlayConfig, StealthAffinityVerification, WDA_EXCLUDE_FROM_CAPTURE_FLAG,
-    create_native_overlay_backend, interactive_input_rects, rgba_premul_to_bgra_premul,
-    rgba_premul_to_bgra_premul_into, try_create_native_overlay_backend, verify_capture_affinity,
+    create_native_overlay_backend, create_overlay_backend, interactive_input_rects,
+    rgba_premul_to_bgra_premul, rgba_premul_to_bgra_premul_into, try_create_native_overlay_backend,
+    verify_capture_affinity,
 };
 pub use scene_renderer::{
-    RenderedFrame, SoftwareOverlayBackend, opposite_luminance_rim, render_hud_scene,
-    render_hud_scene_hidpi,
+    RenderedFrame, SoftwareOverlayBackend, arrow_bezier_control_points, badge_bounds,
+    opposite_luminance_rim, render_hud_scene, render_hud_scene_hidpi,
 };
 pub use surfaces::{
     MacOsPanelSurface, NativeSurfaceDescriptor, WaylandLayerShellSurface, Win32LayeredSurface,
@@ -169,7 +171,8 @@ impl HudScene {
         self
     }
 
-    /// Validates both the shared Liquid Glass [`ThemeSpec`] and the mandatory anti-spoofing mark.
+    /// Validates both the shared Liquid Glass [`ThemeSpec`] and the mandatory anti-spoofing mark
+    /// (rejecting missing, transparent, empty-label, or negative off-screen corner anchors).
     pub fn validate(&self) -> Result<(), OverlayError> {
         if !self.theme.is_valid() {
             return Err(OverlayError::InvalidThemeSpec);
@@ -178,7 +181,14 @@ impl HudScene {
             return Ok(());
         }
         match &self.anti_spoofing_mark {
-            Some(mark) if !mark.label.trim().is_empty() && mark.opacity_alpha >= 96 => Ok(()),
+            Some(mark)
+                if !mark.label.trim().is_empty()
+                    && mark.opacity_alpha >= 96
+                    && mark.corner_anchor.x >= 0
+                    && mark.corner_anchor.y >= 0 =>
+            {
+                Ok(())
+            }
             _ => Err(OverlayError::MissingAntiSpoofingMark),
         }
     }

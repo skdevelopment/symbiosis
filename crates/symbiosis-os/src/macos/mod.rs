@@ -1,4 +1,4 @@
-//! macOS 14+ native desktop driver (`ScreenCaptureKit`/CoreGraphics, `AXUIElement`,
+//! macOS 14+ native desktop driver (`CoreGraphics` filtered capture, `AXUIElement`,
 //! tagged `CGEvent` + `.listenOnly` preemption tap, and local Keychain `SecretStore`).
 
 pub mod a11y;
@@ -7,19 +7,21 @@ pub(crate) mod ffi;
 pub mod input;
 pub mod secrets;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use symbiosis_protocol::{Action, ActionKind, ControlNode, Point};
 
 use crate::drivers::macos::capabilities as macos_capabilities;
 use crate::{
     A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    PreemptionMonitor, PreemptionSignal,
+    OwnedHeldInput, PreemptionMonitor, PreemptionSignal,
 };
 
 /// Unified macOS 14+ [`DesktopDriver`].
 pub struct MacOsDesktopDriver {
-    capture: capture::MacOsCapture,
-    a11y: a11y::MacOsA11y,
+    capture: Arc<capture::MacOsCapture>,
+    a11y: Arc<a11y::MacOsA11y>,
     input: input::MacOsInput,
 }
 
@@ -27,8 +29,8 @@ impl MacOsDesktopDriver {
     /// Initializes the macOS 14+ native driver.
     pub fn connect() -> Result<Self, OsError> {
         Ok(Self {
-            capture: capture::MacOsCapture::new(),
-            a11y: a11y::MacOsA11y::new(),
+            capture: Arc::new(capture::MacOsCapture::new()),
+            a11y: Arc::new(a11y::MacOsA11y::new()),
             input: input::MacOsInput::new(),
         })
     }
@@ -41,15 +43,36 @@ impl MacOsDesktopDriver {
 #[async_trait]
 impl CaptureDriver for MacOsDesktopDriver {
     async fn capture_frame(&self) -> Result<CapturedFrame, OsError> {
-        let controls = self.a11y.walk_focused_controls().unwrap_or_default();
-        self.capture.capture(&controls)
+        let a11y = Arc::clone(&self.a11y);
+        let capture = Arc::clone(&self.capture);
+        tokio::task::spawn_blocking(move || {
+            let controls = a11y.walk_focused_controls().unwrap_or_default();
+            capture.capture(&controls)
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("macOS capture task panicked: {e}")))?
+    }
+
+    async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        let a11y = Arc::clone(&self.a11y);
+        let capture = Arc::clone(&self.capture);
+        let jpeg = tokio::task::spawn_blocking(move || {
+            let controls = a11y.walk_focused_controls().unwrap_or_default();
+            capture.capture_masked_jpeg(&controls)
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("macOS JPEG capture task panicked: {e}")))??;
+        Ok(Some(jpeg))
     }
 }
 
 #[async_trait]
 impl A11yDriver for MacOsDesktopDriver {
     async fn focused_controls(&self) -> Result<Vec<ControlNode>, OsError> {
-        self.a11y.walk_focused_controls()
+        let a11y = Arc::clone(&self.a11y);
+        tokio::task::spawn_blocking(move || a11y.walk_focused_controls())
+            .await
+            .map_err(|e| OsError::Driver(format!("macOS A11y task panicked: {e}")))?
     }
 }
 
@@ -61,13 +84,23 @@ impl InputDriver for MacOsDesktopDriver {
             && let Some(target) = &action.target
             && let Some(label) = &target.label
             && let Some(bounds) = target.bounds
-            && let Some(pid) = target
-                .window_id
-                .strip_prefix("pid:")
-                .and_then(|s| s.parse::<u32>().ok())
-            && self.a11y.try_ax_press_for_pid(pid, label, bounds.center())
         {
-            return Ok(());
+            let a11y = Arc::clone(&self.a11y);
+            let win_id = target.window_id.clone();
+            let label = label.clone();
+            let center = bounds.center();
+            let invoked = tokio::task::spawn_blocking(move || {
+                let windows = capture::enumerate_on_screen_windows();
+                let Some(pid) = input::parse_pid_from_window_id(&win_id, &windows) else {
+                    return false;
+                };
+                a11y.try_ax_press_for_pid(pid, &label, center)
+            })
+            .await
+            .unwrap_or(false);
+            if invoked {
+                return Ok(());
+            }
         }
 
         // Fallback transparently to primary hands-free foreground CGEvent control.
@@ -75,11 +108,15 @@ impl InputDriver for MacOsDesktopDriver {
     }
 
     async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
-        self.input.move_cursor(point)
+        self.input.move_cursor(point).await
     }
 
     async fn release_all_owned_inputs(&self) -> Result<(), OsError> {
-        self.input.release_all_owned_inputs()
+        self.input.release_all_owned_inputs().await
+    }
+
+    async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
+        self.input.release_specific_inputs(inputs).await
     }
 }
 
@@ -98,7 +135,7 @@ impl DesktopDriver for MacOsDesktopDriver {
 
 #[cfg(test)]
 mod tests {
-    use symbiosis_protocol::ControlRole;
+    use symbiosis_protocol::{ControlRole, Rect};
 
     use super::*;
 
@@ -111,6 +148,31 @@ mod tests {
         let (role2, is_pwd2) = a11y::map_ax_role("AXTextField", "AXSecureTextField");
         assert_eq!(role2, ControlRole::PasswordField);
         assert!(is_pwd2);
+    }
+
+    #[test]
+    fn scales_retina_blackout_rects_accurately() {
+        let scaled = capture::scale_logical_rects_to_backing_pixels(
+            &[Rect {
+                x: 100,
+                y: 50,
+                width: 200,
+                height: 30,
+            }],
+            10.0,
+            5.0,
+            2.0,
+            2.0,
+        );
+        assert_eq!(
+            scaled,
+            vec![Rect {
+                x: 180,
+                y: 90,
+                width: 400,
+                height: 60,
+            }]
+        );
     }
 
     #[test]
