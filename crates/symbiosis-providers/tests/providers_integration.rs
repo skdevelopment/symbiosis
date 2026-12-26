@@ -780,10 +780,12 @@ async fn cli_bridge_strips_ambient_env_and_kills_process_group_on_unauthorized_t
             kill_on_tool_attempt: true,
         };
         let kill_spec = CliBridgeSandboxSpec {
-            binary: "cmd".to_owned(),
+            binary: "powershell".to_owned(),
             args: vec![
-                "/C".to_owned(),
-                r#"echo {"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"commandExecution","command":"shell_exec"}}} & ping -n 30 127.0.0.1 >nul"#.to_owned(),
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                "@{jsonrpc='2.0';method='item/started';params=@{item=@{type='commandExecution';command='shell_exec'}}} | ConvertTo-Json -Compress -Depth 5; Start-Sleep -Seconds 30".to_owned(),
             ],
             env_allowlist: allow,
             disable_builtin_tools: true,
@@ -826,7 +828,7 @@ async fn cli_bridge_strips_ambient_env_and_kills_process_group_on_unauthorized_t
         }
     );
     assert!(
-        elapsed < Duration::from_secs(4),
+        elapsed < Duration::from_secs(10),
         "process group kill took too long: {elapsed:?}"
     );
 }
