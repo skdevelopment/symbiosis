@@ -465,10 +465,12 @@ pub struct ActionStreamParser {
     line_buf: String,
     json_buf: String,
     json_depth: usize,
+    json_array_depth: usize,
     in_json_string: bool,
     json_escape: bool,
     next_id: u64,
     coord_scaler: Option<NormalizedCoordScaler>,
+    saw_done: bool,
 }
 
 impl ActionStreamParser {
@@ -482,10 +484,25 @@ impl ActionStreamParser {
         self
     }
 
+    /// Returns true if the stream explicitly emitted a `done` sentinel action.
+    pub const fn saw_done(&self) -> bool {
+        self.saw_done
+    }
+
     /// Feeds a streamed text delta and immediately returns any complete actions closed within it.
     pub fn push_delta(&mut self, delta: &str) -> Vec<Action> {
         let mut emitted = Vec::new();
         for ch in delta.chars() {
+            if self.json_array_depth > 0 {
+                self.json_buf.push(ch);
+                self.advance_json_array_state(ch);
+                if self.json_array_depth == 0 {
+                    let raw = std::mem::take(&mut self.json_buf);
+                    emitted.extend(self.parse_json_action_array(&raw));
+                }
+                continue;
+            }
+
             if self.json_depth > 0 {
                 self.json_buf.push(ch);
                 self.advance_json_state(ch);
@@ -495,6 +512,16 @@ impl ActionStreamParser {
                         emitted.push(action);
                     }
                 }
+                continue;
+            }
+
+            if ch == '[' && self.line_buf.trim().is_empty() {
+                self.line_buf.clear();
+                self.json_buf.clear();
+                self.json_buf.push('[');
+                self.json_array_depth = 1;
+                self.in_json_string = false;
+                self.json_escape = false;
                 continue;
             }
 
@@ -526,7 +553,9 @@ impl ActionStreamParser {
         let line = std::mem::take(&mut self.line_buf);
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                emitted.extend(self.parse_json_action_array(trimmed));
+            } else if trimmed.starts_with('{') && trimmed.ends_with('}') {
                 if let Some(action) = self.parse_json_action(trimmed) {
                     emitted.push(action);
                 }
@@ -535,6 +564,40 @@ impl ActionStreamParser {
             }
         }
         emitted
+    }
+
+    fn advance_json_array_state(&mut self, ch: char) {
+        if self.in_json_string {
+            if self.json_escape {
+                self.json_escape = false;
+            } else if ch == '\\' {
+                self.json_escape = true;
+            } else if ch == '"' {
+                self.in_json_string = false;
+            }
+            return;
+        }
+        match ch {
+            '"' => self.in_json_string = true,
+            '[' => self.json_array_depth += 1,
+            ']' => self.json_array_depth = self.json_array_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    fn parse_json_action_array(&mut self, raw: &str) -> Vec<Action> {
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in items {
+            if let Ok(encoded) = serde_json::to_string(&item)
+                && let Some(action) = self.parse_json_action(&encoded)
+            {
+                out.push(action);
+            }
+        }
+        out
     }
 
     fn advance_json_state(&mut self, ch: char) {
@@ -579,6 +642,10 @@ impl ActionStreamParser {
             .or_else(|| obj.get("action"))
             .or_else(|| obj.get("type"))
             .and_then(Value::as_str)?;
+        if kind_str.eq_ignore_ascii_case("done") {
+            self.saw_done = true;
+            return None;
+        }
         let kind = parse_action_kind(kind_str)?;
 
         let id = obj
@@ -591,6 +658,8 @@ impl ActionStreamParser {
             .get("payload")
             .or_else(|| obj.get("text"))
             .or_else(|| obj.get("keys"))
+            .or_else(|| obj.get("key"))
+            .or_else(|| obj.get("direction"))
             .or_else(|| obj.get("command"))
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -723,6 +792,7 @@ impl ActionStreamParser {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_dsl_line(&mut self, line: &str) -> Option<Action> {
         let trimmed = line.trim();
         if trimmed.is_empty()
@@ -743,13 +813,18 @@ impl ActionStreamParser {
             .find(|c: char| c.is_whitespace() || c == '(')
             .unwrap_or(trimmed.len());
         let verb = &trimmed[..verb_end];
+        if verb.eq_ignore_ascii_case("done") {
+            self.saw_done = true;
+            return None;
+        }
         let kind = parse_action_kind(verb)?;
         let rest = trimmed[verb_end..].trim();
 
-        // Parse `(x, y)` or `x=10 y=20` or quoted strings.
+        // Parse `(x, y)` or `x y` or `x=10 y=20` or quoted strings.
         let mut x: Option<i32> = None;
         let mut y: Option<i32> = None;
         let mut label: Option<String> = None;
+        let mut app_name: Option<String> = None;
         let mut payload: Option<String> = None;
 
         if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -763,21 +838,48 @@ impl ActionStreamParser {
                     label = Some(unquote(lbl));
                 }
             } else if !inner.is_empty() {
-                payload = Some(unquote(inner));
+                if kind == ActionKind::FocusWindow {
+                    app_name = Some(unquote(inner));
+                } else {
+                    payload = Some(unquote(inner));
+                }
             }
         } else if !rest.is_empty() {
-            for token in split_dsl_tokens(rest) {
-                if let Some((k, v)) = token.split_once('=') {
-                    let clean_v = unquote(v);
-                    match k.to_ascii_lowercase().as_str() {
-                        "x" => x = clean_v.parse().ok(),
-                        "y" => y = clean_v.parse().ok(),
-                        "label" => label = Some(clean_v),
-                        "text" | "payload" | "keys" | "cmd" => payload = Some(clean_v),
-                        _ => {}
+            let tokens = split_dsl_tokens(rest);
+            // Handle bare positional coordinates like `click 120 240` or `click 120 240 "Search"`.
+            if matches!(
+                kind,
+                ActionKind::Click | ActionKind::DoubleClick | ActionKind::RightClick
+            ) && tokens.len() >= 2
+                && let (Ok(px), Ok(py)) = (tokens[0].parse::<i32>(), tokens[1].parse::<i32>())
+            {
+                x = Some(px);
+                y = Some(py);
+                if let Some(lbl) = tokens.get(2) {
+                    label = Some(unquote(lbl));
+                }
+            } else if kind == ActionKind::FocusWindow
+                && tokens.len() == 1
+                && !tokens[0].contains('=')
+            {
+                app_name = Some(unquote(&tokens[0]));
+            } else {
+                for token in tokens {
+                    if let Some((k, v)) = token.split_once('=') {
+                        let clean_v = unquote(v);
+                        match k.to_ascii_lowercase().as_str() {
+                            "x" => x = clean_v.parse().ok(),
+                            "y" => y = clean_v.parse().ok(),
+                            "label" => label = Some(clean_v),
+                            "app" | "app_name" => app_name = Some(clean_v),
+                            "text" | "payload" | "keys" | "key" | "cmd" => payload = Some(clean_v),
+                            _ => {}
+                        }
+                    } else if kind == ActionKind::FocusWindow && app_name.is_none() {
+                        app_name = Some(unquote(&token));
+                    } else if payload.is_none() {
+                        payload = Some(unquote(&token));
                     }
-                } else if payload.is_none() {
-                    payload = Some(unquote(&token));
                 }
             }
         }
@@ -798,10 +900,10 @@ impl ActionStreamParser {
             None
         };
 
-        let target = if bounds.is_some() || label.is_some() {
+        let target = if bounds.is_some() || label.is_some() || app_name.is_some() {
             Some(TargetRef {
                 window_id: String::new(),
-                app_name: String::new(),
+                app_name: app_name.unwrap_or_default(),
                 domain: None,
                 control_id: None,
                 label,
@@ -826,12 +928,12 @@ impl ActionStreamParser {
 fn parse_action_kind(raw: &str) -> Option<ActionKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "observe" => Some(ActionKind::Observe),
-        "focus" | "focus_window" => Some(ActionKind::FocusWindow),
+        "focus" | "focus_window" | "open_app" | "open" => Some(ActionKind::FocusWindow),
         "click" => Some(ActionKind::Click),
         "double_click" | "dblclick" => Some(ActionKind::DoubleClick),
         "right_click" | "rclick" => Some(ActionKind::RightClick),
         "type" | "type_text" => Some(ActionKind::TypeText),
-        "key" | "key_chord" | "hotkey" => Some(ActionKind::KeyChord),
+        "key" | "key_chord" | "hotkey" | "press" => Some(ActionKind::KeyChord),
         "scroll" => Some(ActionKind::Scroll),
         "shell" | "shell_command" => Some(ActionKind::ShellCommand),
         "clipboard" | "clipboard_write" => Some(ActionKind::ClipboardWrite),

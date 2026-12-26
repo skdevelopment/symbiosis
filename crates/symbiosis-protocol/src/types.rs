@@ -29,6 +29,161 @@ pub enum Mode {
     Preempted,
 }
 
+/// High-level user-facing safety/approval profile persisted in `config.toml` and `/v1/safety`.
+///
+/// Maps cleanly onto the existing [`Mode`] wire enum without breaking downstream consumers:
+/// - [`ApprovalProfile::HandsFreeAuto`] -> [`Mode::Assist`] (standard actions auto-execute;
+///   isolated approval popup ONLY for locked high-risk actions and enabled optional toggles)
+/// - [`ApprovalProfile::ConfirmRisky`] -> [`Mode::ConfirmRisky`]
+/// - [`ApprovalProfile::Guide`] | [`ApprovalProfile::DryRun`] -> [`Mode::Observe`]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalProfile {
+    /// Hands-free autonomous desktop execution for standard clicks/typing/scrolling;
+    /// isolated approval popup strictly enforced for `delete`, `pay`, `shell`, and `credentials`.
+    #[serde(alias = "hands-free-auto", alias = "auto")]
+    HandsFreeAuto,
+    /// Default posture: executes standard steps, confirms consequential actions.
+    #[default]
+    #[serde(alias = "confirm-risky")]
+    ConfirmRisky,
+    /// Highlights targets on the HUD without sending OS input.
+    #[serde(alias = "assist")]
+    Guide,
+    /// Evaluates policy and grounding without executing any OS input.
+    #[serde(alias = "dry-run", alias = "observe")]
+    DryRun,
+}
+
+impl ApprovalProfile {
+    /// Parses a CLI/config/API string with backward-compatible kebab-case and `snake_case` aliases.
+    pub fn parse_compat(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hands_free_auto" | "hands-free-auto" | "handsfreeauto" | "auto" => {
+                Some(Self::HandsFreeAuto)
+            }
+            "confirm_risky" | "confirm-risky" | "confirmrisky" => Some(Self::ConfirmRisky),
+            "guide" | "assist" => Some(Self::Guide),
+            "dry_run" | "dry-run" | "dryrun" | "observe" => Some(Self::DryRun),
+            _ => None,
+        }
+    }
+
+    /// Canonical `snake_case` wire identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandsFreeAuto => "hands_free_auto",
+            Self::ConfirmRisky => "confirm_risky",
+            Self::Guide => "guide",
+            Self::DryRun => "dry_run",
+        }
+    }
+
+    /// Maps this user-facing approval profile onto the runtime [`Mode`].
+    pub const fn to_runtime_mode(self) -> Mode {
+        match self {
+            Self::HandsFreeAuto => Mode::Assist,
+            Self::ConfirmRisky => Mode::ConfirmRisky,
+            Self::Guide | Self::DryRun => Mode::Observe,
+        }
+    }
+
+    /// Infers the default [`ApprovalProfile`] from a legacy [`Mode`] value.
+    pub const fn from_legacy_mode(mode: Mode) -> Self {
+        match mode {
+            Mode::ConfirmRisky | Mode::Preempted => Self::ConfirmRisky,
+            Mode::Assist => Self::Guide,
+            Mode::Observe => Self::DryRun,
+        }
+    }
+}
+
+/// Editable safety policy configuration exposed via `/v1/safety` and `config.toml`.
+///
+/// Security invariant: `delete`, `pay`, `shell`, `credentials`, and `HardForbidden`
+/// are ALWAYS locked ON and cannot be disabled by any API or config update.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SafetyPolicyConfig {
+    pub mode: ApprovalProfile,
+    /// Whether outbound `send` actions require the isolated approval popup.
+    pub confirm_send: bool,
+    /// Whether messaging/sending to a brand-new recipient requires the isolated approval popup.
+    pub confirm_new_recipient: bool,
+    /// Whether mutating OS/system settings requires the isolated approval popup.
+    pub confirm_system_settings: bool,
+    /// Locked ON invariant: destructive deletions ALWAYS require approval.
+    #[serde(alias = "confirm_delete")]
+    pub lock_delete: bool,
+    /// Locked ON invariant: financial/payment actions ALWAYS require approval.
+    #[serde(alias = "confirm_pay")]
+    pub lock_pay: bool,
+    /// Locked ON invariant: shell/terminal command execution ALWAYS requires approval.
+    #[serde(alias = "confirm_shell")]
+    pub lock_shell: bool,
+    /// Locked ON invariant: credential/vault access ALWAYS requires approval or is hard-forbidden.
+    #[serde(alias = "confirm_credentials")]
+    pub lock_credentials: bool,
+}
+
+impl Default for SafetyPolicyConfig {
+    fn default() -> Self {
+        Self {
+            mode: ApprovalProfile::ConfirmRisky,
+            confirm_send: true,
+            confirm_new_recipient: true,
+            confirm_system_settings: true,
+            lock_delete: true,
+            lock_pay: true,
+            lock_shell: true,
+            lock_credentials: true,
+        }
+    }
+}
+
+impl SafetyPolicyConfig {
+    /// Preset for Hands-Free Auto mode: standard clicks/typing/scrolling run automatically;
+    /// `delete`, `pay`, `shell`, `credentials` remain strictly locked ON.
+    pub fn hands_free_auto() -> Self {
+        Self {
+            mode: ApprovalProfile::HandsFreeAuto,
+            confirm_send: false,
+            confirm_new_recipient: true,
+            confirm_system_settings: false,
+            lock_delete: true,
+            lock_pay: true,
+            lock_shell: true,
+            lock_credentials: true,
+        }
+    }
+
+    /// Validates that none of the immutable L0 locked categories (`delete`, `pay`, `shell`,
+    /// `credentials`) were disabled.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut violations = Vec::new();
+        if !self.lock_delete {
+            violations.push("delete");
+        }
+        if !self.lock_pay {
+            violations.push("pay");
+        }
+        if !self.lock_shell {
+            violations.push("shell");
+        }
+        if !self.lock_credentials {
+            violations.push("credentials");
+        }
+        if !violations.is_empty() {
+            return Err(format!(
+                "immutable safety locks cannot be disabled: {}",
+                violations.join(", ")
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Trust provenance of an instruction, memory item, or observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

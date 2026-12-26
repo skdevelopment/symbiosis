@@ -210,3 +210,61 @@ fn cli_config_lifecycle_and_plaintext_secret_refusal() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_accounts_json_and_hands_free_auto_mode_work_end_to_end() {
+    let tmp_cfg = std::env::temp_dir().join(format!("symbiosis-cli-acct-{}.toml", Uuid::new_v4()));
+
+    // 1. `symbiosis accounts --json` reports all 5 provider account descriptors & active brain.
+    let acct_out = symbiosis_bin()
+        .args(["accounts", "--json", "--config"])
+        .arg(&tmp_cfg)
+        .output()
+        .expect("run symbiosis accounts --json");
+    assert!(
+        acct_out.status.success(),
+        "accounts failed: {}",
+        String::from_utf8_lossy(&acct_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&acct_out.stdout).expect("valid accounts JSON");
+    assert!(parsed["active_brain"].is_string());
+    assert!(parsed["ollama_reachable"].is_boolean());
+    let accounts = parsed["accounts"].as_array().expect("accounts array");
+    assert_eq!(accounts.len(), 5);
+    assert!(
+        accounts
+            .iter()
+            .any(|a| a["id"] == "agy" && a["requires_api_key"] == false)
+    );
+    assert!(
+        accounts
+            .iter()
+            .any(|a| a["id"] == "codex" && a["requires_api_key"] == false)
+    );
+    assert!(
+        accounts
+            .iter()
+            .any(|a| a["id"] == "claude" && a["opt_in_tos_warning"] == true)
+    );
+
+    // 2. `symbiosis run --mode hands-free-auto` executes standard instant actions automatically.
+    let hf_out = symbiosis_bin()
+        .args([
+            "run",
+            "scroll down",
+            "--fake-desktop",
+            "--mode",
+            "hands-free-auto",
+            "--json",
+        ])
+        .output()
+        .expect("run hands-free-auto");
+    assert!(
+        hf_out.status.success(),
+        "hands-free-auto failed: {}",
+        String::from_utf8_lossy(&hf_out.stderr)
+    );
+    let hf_json: Value = serde_json::from_slice(&hf_out.stdout).expect("hf json");
+    assert_eq!(hf_json["outcome"]["outcome"], "instant_completed");
+    assert_eq!(hf_json["steps_executed"], 1);
+}

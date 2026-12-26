@@ -39,8 +39,8 @@ pub use bridge::{
 };
 pub use config::{
     CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
-    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceMode,
-    default_config_path, default_env_var_for_provider, default_excluded_apps,
+    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceInputMode,
+    VoiceMode, default_config_path, default_env_var_for_provider, default_excluded_apps,
     default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
     resolve_decider_secret, resolve_provider_secret, resolve_secret_reference,
 };
@@ -57,7 +57,8 @@ pub use grounding::{
 pub use instant::{InstantCommand, InstantMatch, InstantMatcher};
 pub use live_wiring::{
     LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind, SupervisorWatchdogHandle, WiringError,
-    build_configured_orchestrator, build_live_decider, build_live_planner, run_live_broker,
+    build_configured_orchestrator, build_configured_orchestrator_with_auto_accounts,
+    build_live_decider, build_live_planner, build_live_planner_with_auto_accounts, run_live_broker,
     shutdown_signal,
 };
 pub use recipes::{

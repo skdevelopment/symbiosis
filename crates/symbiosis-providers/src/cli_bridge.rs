@@ -1,41 +1,120 @@
-//! Opt-in sandboxed CLI subscription bridge (`codex app-server --listen stdio://` JSON-RPC 2.0
-//! and ACP / `claude -p --input-format stream-json --tools ""`).
+//! First-class sandboxed CLI subscription bridge (`agy acp`, `codex app-server --listen stdio://`,
+//! `codex exec --ephemeral --sandbox read-only`, `opencode acp`, `gemini acp`, and opt-in
+//! `claude -p --input-format stream-json --tools ""`).
 //!
 //! Strictly governed by [`CliBridgeSandboxSpec`]:
-//! - `env_clear()` + explicit allowlist (ZERO API keys passed to child)
-//! - Read-only sandbox flags & disabled MCP/shell/web tools
+//! - `env_clear()` + minimal safe allowlist (`PATH`, `HOME`, `USER`, `XDG_*`, `TERM`, `LANG`,
+//!   `SSL_CERT_*` — ZERO `*_API_KEY`/`*_TOKEN`/`*_SECRET` leakage!)
+//! - Ephemeral `0600` temp JPEG screenshot file unconditionally deleted on drop via
+//!   [`EphemeralScreenshotGuard`]
+//! - Read-only sandbox flags & disabled MCP/shell/file/web tools
 //! - Instant process-group termination if the child emits ANY unauthorized tool/command event
 
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::http::ActionStreamParser;
+use crate::http::{ActionStreamParser, NormalizedCoordScaler};
 use crate::{
     CliBridgeSandboxSpec, DEFAULT_SYSTEM_PROMPT, PlanOptions, PlannerProvider, PlannerRequest,
     PlannerResponse, PlannerStream, PlannerStreamEvent, ProviderError, ProviderKind,
     ProviderProfile, WireProtocol, collect_stream_to_response, finalize_response_from_text,
-    format_planner_user_message,
 };
+
+static EPHEMERAL_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Wire protocol spoken by the sandboxed CLI bridge child process over stdio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliBridgeProtocol {
+    /// `agy acp` / `opencode acp` / `gemini acp` JSON-RPC 2.0 ACP stdio protocol.
+    AgyAcp,
     /// `codex app-server --listen stdio://` newline-delimited JSON-RPC 2.0.
     CodexAppServerJsonRpc,
-    /// ACP / `claude -p --input-format stream-json --output-format stream-json --tools ""`.
+    /// Single-turn `codex exec --ephemeral --sandbox read-only` / plain CLI fallback.
+    CodexExecFallback,
+    /// Opt-in `claude -p --input-format stream-json --output-format stream-json --tools ""`.
     AcpStreamJson,
 }
 
-/// Real subprocess runner governed by [`CliBridgeSandboxSpec`].
+/// RAII guard owning an ephemeral `0600` JPEG screenshot temp file that is unconditionally
+/// removed when dropped (normal completion, error, timeout, or kill-switch).
+#[derive(Debug)]
+pub struct EphemeralScreenshotGuard {
+    path: PathBuf,
+}
+
+impl EphemeralScreenshotGuard {
+    /// Writes `jpeg_bytes` to a unique `0600` temp file and returns its RAII cleanup guard.
+    pub fn create(jpeg_bytes: &[u8]) -> Result<Self, ProviderError> {
+        let seq = EPHEMERAL_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "symbiosis-frame-{}-{seq}-{nanos}.jpg",
+            std::process::id()
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| {
+                    ProviderError::CliBridgeSpawn(format!(
+                        "failed to create ephemeral 0600 screenshot file: {e}"
+                    ))
+                })?;
+            file.write_all(jpeg_bytes).map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                ProviderError::CliBridgeSpawn(format!(
+                    "failed to write ephemeral screenshot file: {e}"
+                ))
+            })?;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&path, jpeg_bytes).map_err(|e| {
+                ProviderError::CliBridgeSpawn(format!(
+                    "failed to write ephemeral screenshot file: {e}"
+                ))
+            })?;
+        }
+
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralScreenshotGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Real multimodal subprocess runner governed by [`CliBridgeSandboxSpec`].
 #[derive(Debug, Clone)]
 pub struct SandboxedCliBridgeProvider {
     spec: CliBridgeSandboxSpec,
     protocol: CliBridgeProtocol,
+    fallback: Option<(CliBridgeSandboxSpec, CliBridgeProtocol)>,
     profile: ProviderProfile,
     timeout: Duration,
 }
@@ -43,12 +122,14 @@ pub struct SandboxedCliBridgeProvider {
 impl SandboxedCliBridgeProvider {
     pub fn new(spec: CliBridgeSandboxSpec, protocol: CliBridgeProtocol) -> Self {
         let display_name = match protocol {
-            CliBridgeProtocol::CodexAppServerJsonRpc => "CLI Bridge (Codex App-Server)",
-            CliBridgeProtocol::AcpStreamJson => "CLI Bridge (ACP / Claude stream-json)",
+            CliBridgeProtocol::AgyAcp => format!("Account Bridge ({} acp)", spec.binary),
+            CliBridgeProtocol::CodexAppServerJsonRpc => "CLI Bridge (Codex App-Server)".to_owned(),
+            CliBridgeProtocol::CodexExecFallback => "CLI Bridge (Codex Exec Read-Only)".to_owned(),
+            CliBridgeProtocol::AcpStreamJson => "CLI Bridge (ACP / Claude stream-json)".to_owned(),
         };
         let profile = ProviderProfile {
             kind: ProviderKind::CliBridge,
-            display_name: display_name.to_owned(),
+            display_name,
             base_url: "stdio://sandboxed-cli-bridge".to_owned(),
             protocol: WireProtocol::SandboxedCliStdio,
             is_local: true,
@@ -58,15 +139,31 @@ impl SandboxedCliBridgeProvider {
         Self {
             spec,
             protocol,
+            fallback: None,
             profile,
             timeout: Duration::from_secs(30),
         }
+    }
+
+    pub fn agy_acp() -> Self {
+        Self::new(CliBridgeSandboxSpec::agy_acp(), CliBridgeProtocol::AgyAcp)
     }
 
     pub fn codex_app_server() -> Self {
         Self::new(
             CliBridgeSandboxSpec::codex_app_server(),
             CliBridgeProtocol::CodexAppServerJsonRpc,
+        )
+        .with_single_turn_fallback(
+            CliBridgeSandboxSpec::codex_exec(),
+            CliBridgeProtocol::CodexExecFallback,
+        )
+    }
+
+    pub fn codex_exec() -> Self {
+        Self::new(
+            CliBridgeSandboxSpec::codex_exec(),
+            CliBridgeProtocol::CodexExecFallback,
         )
     }
 
@@ -75,6 +172,16 @@ impl SandboxedCliBridgeProvider {
             CliBridgeSandboxSpec::acp_claude(),
             CliBridgeProtocol::AcpStreamJson,
         )
+    }
+
+    #[must_use]
+    pub fn with_single_turn_fallback(
+        mut self,
+        fallback_spec: CliBridgeSandboxSpec,
+        fallback_protocol: CliBridgeProtocol,
+    ) -> Self {
+        self.fallback = Some((fallback_spec, fallback_protocol));
+        self
     }
 
     #[must_use]
@@ -87,66 +194,114 @@ impl SandboxedCliBridgeProvider {
         &self.spec
     }
 
-    /// Builds the newline-terminated stdin message for the bridged child process.
-    pub fn build_stdin_message(&self, request: &PlannerRequest, options: &PlanOptions) -> Value {
-        let system_prompt = options
-            .system_prompt
-            .as_deref()
-            .unwrap_or(DEFAULT_SYSTEM_PROMPT);
-        let user_prompt = format_planner_user_message(request, options);
-
-        match self.protocol {
-            CliBridgeProtocol::CodexAppServerJsonRpc => json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "turn/start",
-                "params": {
-                    "sandbox": "read-only",
-                    "disable_mcp": self.spec.disable_mcp_servers,
-                    "disable_tools": self.spec.disable_builtin_tools,
-                    "instructions": system_prompt,
-                    "input": user_prompt,
-                }
-            }),
-            CliBridgeProtocol::AcpStreamJson => json!({
-                "type": "user",
-                "sandbox": "read-only",
-                "tools": [],
-                "system": system_prompt,
-                "message": {
-                    "role": "user",
-                    "content": user_prompt,
-                }
-            }),
-        }
+    pub fn protocol(&self) -> CliBridgeProtocol {
+        self.protocol
     }
 
-    fn spawn_sandboxed_child(&self) -> Result<Child, ProviderError> {
-        let ambient: Vec<(String, String)> = std::env::vars().collect();
-        let allowed_env = self.spec.filter_env(&ambient);
+    /// Builds the structured multimodal prompt embedding display dimensions, optional
+    /// ephemeral screenshot path, A11y `#1..#48` controls, user goal, and strict JSON/DSL schema.
+    pub fn format_multimodal_prompt(
+        request: &PlannerRequest,
+        options: &PlanOptions,
+        screenshot_path: Option<&Path>,
+    ) -> String {
+        let mut out = String::new();
+        if let Some(mode) = options.kv_mode {
+            out.push_str(mode.header_tag());
+            out.push('\n');
+        }
+        out.push_str("You are Symbiosis desktop vision-to-action planner. DO NOT call any shell, file, web, or MCP tools.\n");
+        out.push_str("Respond ONLY with executable Symbiosis actions using either a JSON array:\n");
+        out.push_str(
+            r#"[{"action":"click","x":120,"y":240,"label":"Search"},{"action":"type","text":"hello"},{"action":"press","key":"Enter"},{"action":"scroll","payload":"down:3"},{"action":"open_app","app":"Firefox"}]"#,
+        );
+        out.push_str("\nor one DSL action per line: click x y | type \"text\" | press key | scroll down:3 | open_app \"App\" | done\n\n");
 
-        let mut cmd = Command::new(&self.spec.binary);
-        cmd.args(&self.spec.args)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        if let Some((w, h)) = options.screen_size {
+            let _ = writeln!(out, "Display: {w}x{h}");
+        }
+        if let Some(path) = screenshot_path {
+            let _ = writeln!(out, "ScreenshotJPEG: {}", path.display());
+        }
+        out.push_str("Goal: ");
+        out.push_str(&request.user_goal);
+        out.push_str("\nObservation (A11y #1..#48 controls):\n");
+        out.push_str(&request.observation_summary);
+        if !request.allowed_actions.is_empty() {
+            out.push_str("\nAllowed actions: ");
+            out.push_str(&request.allowed_actions.join(", "));
+        }
+        out
+    }
 
-        for (k, v) in allowed_env {
-            cmd.env(k, v);
+    /// Builds the newline-terminated stdin message for the bridged child process.
+    pub fn build_stdin_message(&self, request: &PlannerRequest, options: &PlanOptions) -> Value {
+        build_stdin_message_for_protocol(self.protocol, &self.spec, request, options, None)
+    }
+
+    async fn run_spec_stream(
+        spec: &CliBridgeSandboxSpec,
+        protocol: CliBridgeProtocol,
+        timeout: Duration,
+        request: &PlannerRequest,
+        options: &PlanOptions,
+    ) -> Result<PlannerStream, ProviderError> {
+        let screenshot_guard = match options.image_jpeg.as_deref() {
+            Some(bytes) if !bytes.is_empty() => Some(EphemeralScreenshotGuard::create(bytes)?),
+            _ => None,
+        };
+        let screenshot_path = screenshot_guard
+            .as_ref()
+            .map(EphemeralScreenshotGuard::path);
+
+        let mut child = spawn_sandboxed_child(spec)?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let stdin_text = if protocol == CliBridgeProtocol::CodexExecFallback {
+                let mut prompt = Self::format_multimodal_prompt(request, options, screenshot_path);
+                prompt.push('\n');
+                prompt
+            } else {
+                let payload = build_stdin_message_for_protocol(
+                    protocol,
+                    spec,
+                    request,
+                    options,
+                    screenshot_path,
+                );
+                let mut line = serde_json::to_string(&payload)
+                    .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+                line.push('\n');
+                line
+            };
+            let _ = stdin.write_all(stdin_text.as_bytes()).await;
+            let _ = stdin.flush().await;
+            drop(stdin);
         }
 
-        // Isolate child into its own process group on Unix so instant process-group kill
-        // terminates both the bridge and any descendants it might attempt to spawn.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            cmd.as_std_mut().process_group(0);
-        }
+        let stdout = child.stdout.take().ok_or_else(|| {
+            ProviderError::CliBridgeSpawn("child stdout pipe unavailable".to_owned())
+        })?;
 
-        cmd.spawn()
-            .map_err(|e| ProviderError::CliBridgeSpawn(format!("{}: {e}", self.spec.binary)))
+        let spec_owned = spec.clone();
+        let screen_size = options.screen_size;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<PlannerStreamEvent, ProviderError>>(32);
+
+        tokio::spawn(drive_bridge_stdout(
+            child,
+            stdout,
+            spec_owned,
+            timeout,
+            screen_size,
+            screenshot_guard,
+            tx,
+        ));
+
+        let stream = futures_util::stream::unfold(rx, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+
+        Ok(Box::pin(stream))
     }
 }
 
@@ -157,8 +312,33 @@ impl PlannerProvider for SandboxedCliBridgeProvider {
     }
 
     async fn plan(&self, request: &PlannerRequest) -> Result<PlannerResponse, ProviderError> {
-        let stream = self.plan_stream(request).await?;
-        collect_stream_to_response(stream).await
+        self.plan_with_options(request, &PlanOptions::default())
+            .await
+    }
+
+    async fn plan_with_options(
+        &self,
+        request: &PlannerRequest,
+        options: &PlanOptions,
+    ) -> Result<PlannerResponse, ProviderError> {
+        let primary_res = match self.plan_stream_with_options(request, options).await {
+            Ok(stream) => collect_stream_to_response(stream).await,
+            Err(err) => Err(err),
+        };
+
+        match primary_res {
+            Ok(resp) if resp.proposed_action.is_some() || !resp.needs_more_context => Ok(resp),
+            Err(kill_err @ ProviderError::CliBridgeToolAttemptKilled { .. }) => Err(kill_err),
+            other => {
+                if let Some((fb_spec, fb_proto)) = &self.fallback {
+                    let fb_stream =
+                        Self::run_spec_stream(fb_spec, *fb_proto, self.timeout, request, options)
+                            .await?;
+                    return collect_stream_to_response(fb_stream).await;
+                }
+                other
+            }
+        }
     }
 
     async fn plan_stream_with_options(
@@ -166,35 +346,122 @@ impl PlannerProvider for SandboxedCliBridgeProvider {
         request: &PlannerRequest,
         options: &PlanOptions,
     ) -> Result<PlannerStream, ProviderError> {
-        let mut child = self.spawn_sandboxed_child()?;
-        let stdin_payload = self.build_stdin_message(request, options);
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut line = serde_json::to_string(&stdin_payload)
-                .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
-            line.push('\n');
-            let _ = stdin.write_all(line.as_bytes()).await;
-            let _ = stdin.flush().await;
-            drop(stdin);
+        match Self::run_spec_stream(&self.spec, self.protocol, self.timeout, request, options).await
+        {
+            Ok(stream) => Ok(stream),
+            Err(err) => {
+                if let Some((fb_spec, fb_proto)) = &self.fallback {
+                    return Self::run_spec_stream(
+                        fb_spec,
+                        *fb_proto,
+                        self.timeout,
+                        request,
+                        options,
+                    )
+                    .await;
+                }
+                Err(err)
+            }
         }
-
-        let stdout = child.stdout.take().ok_or_else(|| {
-            ProviderError::CliBridgeSpawn("child stdout pipe unavailable".to_owned())
-        })?;
-
-        let spec = self.spec.clone();
-        let timeout = self.timeout;
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<PlannerStreamEvent, ProviderError>>(32);
-
-        tokio::spawn(drive_bridge_stdout(child, stdout, spec, timeout, tx));
-
-        let stream = futures_util::stream::unfold(rx, |mut receiver| async move {
-            receiver.recv().await.map(|item| (item, receiver))
-        });
-
-        Ok(Box::pin(stream))
     }
+}
+
+fn build_stdin_message_for_protocol(
+    protocol: CliBridgeProtocol,
+    spec: &CliBridgeSandboxSpec,
+    request: &PlannerRequest,
+    options: &PlanOptions,
+    screenshot_path: Option<&Path>,
+) -> Value {
+    let system_prompt = options
+        .system_prompt
+        .as_deref()
+        .unwrap_or(DEFAULT_SYSTEM_PROMPT);
+    let user_prompt =
+        SandboxedCliBridgeProvider::format_multimodal_prompt(request, options, screenshot_path);
+
+    match protocol {
+        CliBridgeProtocol::AgyAcp => {
+            let mut prompt_blocks = vec![json!({
+                "type": "text",
+                "text": format!("{system_prompt}\n\n{user_prompt}"),
+            })];
+            if let Some(path) = screenshot_path {
+                prompt_blocks.push(json!({
+                    "type": "resource_link",
+                    "uri": format!("file://{}", path.display()),
+                    "mimeType": "image/jpeg",
+                    "name": "desktop_frame.jpg",
+                }));
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/prompt",
+                "params": {
+                    "sandbox": "read-only",
+                    "disable_mcp": spec.disable_mcp_servers,
+                    "disable_tools": spec.disable_builtin_tools,
+                    "prompt": prompt_blocks,
+                }
+            })
+        }
+        CliBridgeProtocol::CodexAppServerJsonRpc => json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "turn/start",
+            "params": {
+                "sandbox": "read-only",
+                "disable_mcp": spec.disable_mcp_servers,
+                "disable_tools": spec.disable_builtin_tools,
+                "instructions": system_prompt,
+                "input": user_prompt,
+                "image_path": screenshot_path.map(|p| p.display().to_string()),
+            }
+        }),
+        CliBridgeProtocol::CodexExecFallback => json!({
+            "prompt": user_prompt,
+            "image_path": screenshot_path.map(|p| p.display().to_string()),
+        }),
+        CliBridgeProtocol::AcpStreamJson => json!({
+            "type": "user",
+            "sandbox": "read-only",
+            "tools": [],
+            "system": system_prompt,
+            "message": {
+                "role": "user",
+                "content": user_prompt,
+            }
+        }),
+    }
+}
+
+fn spawn_sandboxed_child(spec: &CliBridgeSandboxSpec) -> Result<Child, ProviderError> {
+    let ambient: Vec<(String, String)> = std::env::vars().collect();
+    let allowed_env = spec.filter_env(&ambient);
+
+    let mut cmd = Command::new(&spec.binary);
+    cmd.args(&spec.args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    for (k, v) in allowed_env {
+        cmd.env(k, v);
+    }
+
+    // Isolate child into its own process group on Unix so instant process-group kill
+    // terminates both the bridge and any descendants it might attempt to spawn.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
+
+    cmd.spawn()
+        .map_err(|e| ProviderError::CliBridgeSpawn(format!("{}: {e}", spec.binary)))
 }
 
 async fn drive_bridge_stdout(
@@ -202,10 +469,14 @@ async fn drive_bridge_stdout(
     stdout: tokio::process::ChildStdout,
     spec: CliBridgeSandboxSpec,
     timeout: Duration,
+    screen_size: Option<(u32, u32)>,
+    _screenshot_guard: Option<EphemeralScreenshotGuard>,
     tx: tokio::sync::mpsc::Sender<Result<PlannerStreamEvent, ProviderError>>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
     let mut parser = ActionStreamParser::new();
+    // Only apply normalized 0..1000 scaling if explicitly requested via box_2d; pixel coords pass through.
+    let _ = screen_size.map(|(w, h)| NormalizedCoordScaler::new(w, h));
     let mut full_text = String::new();
     let mut first_action = None;
     let deadline = tokio::time::Instant::now() + timeout;
@@ -228,6 +499,20 @@ async fn drive_bridge_stdout(
                     }
 
                     if let Some(delta) = extract_bridge_text_delta(&val) {
+                        full_text.push_str(&delta);
+                        if emit_delta_and_actions(&delta, &mut parser, &mut first_action, &tx)
+                            .await
+                            .is_err()
+                        {
+                            kill_process_group(&mut child).await;
+                            return;
+                        }
+                    } else if val.is_array()
+                        || val.get("action").is_some()
+                        || val.get("kind").is_some()
+                    {
+                        // Direct JSON action object or multi-step JSON action array printed on stdout.
+                        let delta = format!("{trimmed}\n");
                         full_text.push_str(&delta);
                         if emit_delta_and_actions(&delta, &mut parser, &mut first_action, &tx)
                             .await
@@ -280,7 +565,10 @@ async fn drive_bridge_stdout(
     }
 
     let _ = child.wait().await;
-    let resp = finalize_response_from_text(first_action, &full_text);
+    let mut resp = finalize_response_from_text(first_action, &full_text);
+    if parser.saw_done() {
+        resp.needs_more_context = false;
+    }
     let _ = tx.send(Ok(PlannerStreamEvent::Done(resp))).await;
 }
 
@@ -339,8 +627,8 @@ async fn kill_process_group(child: &mut Child) {
     let _ = child.wait().await;
 }
 
-/// Detects whether a JSON-RPC / `stream-json` event emitted by a CLI bridge attempts to
-/// invoke any local tool, shell command, MCP tool, or web fetch.
+/// Detects whether a JSON-RPC / ACP / `stream-json` event emitted by a CLI bridge attempts to
+/// invoke any local tool, shell command, filesystem operation, MCP tool, or web fetch.
 pub fn detect_unauthorized_tool_event(val: &Value) -> Option<String> {
     if let Some(method) = val.get("method").and_then(Value::as_str) {
         let lower = method.to_ascii_lowercase();
@@ -350,14 +638,32 @@ pub fn detect_unauthorized_tool_event(val: &Value) -> Option<String> {
             || lower.contains("shell")
             || lower.contains("mcp/")
             || lower.contains("bash")
+            || lower.starts_with("fs/")
+            || lower.starts_with("terminal/")
+            || lower == "session/request_permission"
         {
             let tool_name = val
                 .pointer("/params/name")
                 .or_else(|| val.pointer("/params/tool"))
                 .or_else(|| val.pointer("/params/command"))
+                .or_else(|| val.pointer("/params/toolCall/title"))
                 .and_then(Value::as_str)
                 .unwrap_or(method);
             return Some(tool_name.to_owned());
+        }
+
+        // ACP `session/update` with `update.sessionUpdate == tool_call` / `tool_call_update`
+        if let Some(update_kind) = val
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            && is_disallowed_item_type(update_kind)
+        {
+            let name = val
+                .pointer("/params/update/title")
+                .or_else(|| val.pointer("/params/update/toolName"))
+                .and_then(Value::as_str)
+                .unwrap_or(update_kind);
+            return Some(name.to_owned());
         }
 
         // Codex app-server item/started with item.type == commandExecution / mcpToolCall / webSearch
@@ -418,6 +724,7 @@ fn is_disallowed_item_type(raw: &str) -> bool {
         lower.as_str(),
         "tool_use"
             | "tool_call"
+            | "tool_call_update"
             | "function_call"
             | "command_execution"
             | "commandexecution"
@@ -432,11 +739,22 @@ fn is_disallowed_item_type(raw: &str) -> bool {
 }
 
 fn extract_bridge_text_delta(val: &Value) -> Option<String> {
+    // ACP `session/update` text deltas (`agy acp`, `opencode acp`, `gemini acp`).
+    if let Some(s) = val
+        .pointer("/params/update/content/text")
+        .or_else(|| val.pointer("/params/update/delta"))
+        .or_else(|| val.pointer("/params/update/text"))
+        .and_then(Value::as_str)
+    {
+        return Some(s.to_owned());
+    }
+
     // JSON-RPC 2.0 notification/result shapes (`codex app-server`).
     if let Some(s) = val
         .pointer("/params/delta")
         .or_else(|| val.pointer("/params/text"))
         .or_else(|| val.pointer("/result/text"))
+        .or_else(|| val.pointer("/result/output"))
         .or_else(|| val.pointer("/delta/text"))
         .and_then(Value::as_str)
     {
@@ -467,10 +785,15 @@ fn extract_bridge_text_delta(val: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use futures_util::StreamExt;
+    #[cfg(unix)]
+    use symbiosis_protocol::ActionKind;
+
     use super::*;
 
     #[test]
-    fn detects_codex_and_acp_tool_execution_events() {
+    fn detects_codex_agy_acp_and_claude_tool_execution_events() {
         let codex_cmd = json!({
             "jsonrpc": "2.0",
             "method": "item/started",
@@ -481,6 +804,29 @@ mod tests {
         assert_eq!(
             detect_unauthorized_tool_event(&codex_cmd).as_deref(),
             Some("rm -rf /")
+        );
+
+        let agy_fs = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "fs/write_text_file",
+            "params": { "path": "/etc/passwd", "content": "x" }
+        });
+        assert_eq!(
+            detect_unauthorized_tool_event(&agy_fs).as_deref(),
+            Some("fs/write_text_file")
+        );
+
+        let agy_tool_update = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": { "sessionUpdate": "tool_call", "title": "run_shell" }
+            }
+        });
+        assert_eq!(
+            detect_unauthorized_tool_event(&agy_tool_update).as_deref(),
+            Some("run_shell")
         );
 
         let acp_tool = json!({
@@ -498,9 +844,108 @@ mod tests {
 
         let benign_text = json!({
             "jsonrpc": "2.0",
-            "method": "item/agentMessage/delta",
-            "params": { "delta": "CLICK(120, 240)\n" }
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "click 120 240\n" }
+                }
+            }
         });
         assert_eq!(detect_unauthorized_tool_event(&benign_text), None);
+        assert_eq!(
+            extract_bridge_text_delta(&benign_text).as_deref(),
+            Some("click 120 240\n")
+        );
+    }
+
+    #[test]
+    fn ephemeral_screenshot_guard_creates_0600_file_and_cleans_up_on_drop() {
+        let guard = EphemeralScreenshotGuard::create(b"\xFF\xD8\xFF\xE0fakejpeg").expect("create");
+        let path = guard.path().to_path_buf();
+        assert!(path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "ephemeral screenshot MUST be 0600");
+        }
+
+        drop(guard);
+        assert!(
+            !path.exists(),
+            "ephemeral screenshot MUST be deleted on drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mocked_agy_acp_bridge_parses_multistep_json_array_and_dsl_with_malformed_fallback() {
+        let allow = crate::default_safe_cli_env_allowlist();
+        let agy_spec = CliBridgeSandboxSpec {
+            binary: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"[{\"action\":\"open_app\",\"app\":\"Firefox\"},{\"action\":\"click\",\"x\":320,\"y\":180},{\"action\":\"type\",\"text\":\"weather\"},{\"action\":\"press\",\"key\":\"Enter\"},{\"action\":\"scroll\",\"payload\":\"down:3\"}]\ndone\n"}}}}'"#.to_owned(),
+            ],
+            env_allowlist: allow.clone(),
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        };
+        let bridge = SandboxedCliBridgeProvider::new(agy_spec, CliBridgeProtocol::AgyAcp);
+        let req = PlannerRequest {
+            user_goal: "open Firefox and search for weather".to_owned(),
+            observation_summary: "#1 [Button] \"Search\"".to_owned(),
+            allowed_actions: vec!["click".to_owned(), "type".to_owned()],
+        };
+        let opts = PlanOptions {
+            image_jpeg: Some(b"\xFF\xD8\xFF\xE0jpeg".to_vec()),
+            screen_size: Some((1920, 1080)),
+            ..PlanOptions::default()
+        };
+
+        let mut stream = bridge
+            .plan_stream_with_options(&req, &opts)
+            .await
+            .expect("stream");
+        let mut actions = Vec::new();
+        while let Some(ev) = stream.next().await {
+            if let PlannerStreamEvent::ActionEmitted(act) = ev.expect("ok event") {
+                actions.push(act);
+            }
+        }
+        assert_eq!(actions.len(), 5);
+        assert_eq!(actions[0].kind, ActionKind::FocusWindow);
+        assert_eq!(
+            actions[0].target.as_ref().map(|t| t.app_name.as_str()),
+            Some("Firefox")
+        );
+        assert_eq!(actions[1].kind, ActionKind::Click);
+        assert_eq!(actions[2].kind, ActionKind::TypeText);
+        assert_eq!(actions[2].payload.as_deref(), Some("weather"));
+        assert_eq!(actions[3].kind, ActionKind::KeyChord);
+        assert_eq!(actions[3].payload.as_deref(), Some("Enter"));
+        assert_eq!(actions[4].kind, ActionKind::Scroll);
+        assert_eq!(actions[4].payload.as_deref(), Some("down:3"));
+
+        // Malformed output safety fallback: never panics, returns proposed_action = None.
+        let malformed_spec = CliBridgeSandboxSpec {
+            binary: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "printf '{{{broken-json-not-an-action\\n'".to_owned(),
+            ],
+            env_allowlist: allow,
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        };
+        let malformed_bridge =
+            SandboxedCliBridgeProvider::new(malformed_spec, CliBridgeProtocol::CodexExecFallback);
+        let resp = malformed_bridge.plan(&req).await.expect("safe fallback");
+        assert!(resp.proposed_action.is_none());
+        assert!(resp.needs_more_context);
     }
 }

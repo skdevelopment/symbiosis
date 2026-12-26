@@ -6,21 +6,26 @@
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use symbiosis_api::{BrokerRuntimeState, LiveExecutionHook, SessionCommandResponse};
 use symbiosis_decider::{
     ApiSecret, CompositeDecider, Decider, DeciderError, GeminiDecision2Client, LocalDecider,
     OllamaLogprobsDecider, OpenAiDecisionsClient, SystemOneJevBackend, SystemOneJevClient,
 };
-use symbiosis_os::{DesktopDriver, FakeDesktop, SecretStore, create_native_driver};
+use symbiosis_os::{
+    DesktopDriver, FakeDesktop, SecretStore, create_native_driver, create_native_secret_store,
+};
 use symbiosis_policy::SecretString;
-use symbiosis_protocol::Mode;
+use symbiosis_protocol::{Action, ApprovalProfile, Mode, RiskTier};
 use symbiosis_providers::{
     AnthropicMessagesProvider, CliBridgeProtocol, CliBridgeSandboxSpec, GeminiProvider,
     OpenAiCompatProvider, OpenAiResponsesProvider, PlannerProvider, ProviderError, ProviderKind,
     ProviderProfile, ProviderSecret, SandboxedCliBridgeProvider, WireProtocol,
-    builtin_provider_catalog,
+    build_account_bridge_provider, builtin_provider_catalog, detect_provider_accounts,
+    primary_available_account,
 };
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -29,7 +34,7 @@ use crate::bridge::{default_bridge_path, default_config_dir, generate_bearer_tok
 use crate::config::{
     CliBridgePreset, DeciderKind, SymbiosisConfig, resolve_decider_secret, resolve_provider_secret,
 };
-use crate::{Broker, BrokerConfig, Orchestrator, OrchestratorConfig};
+use crate::{Broker, BrokerConfig, Orchestrator, OrchestratorConfig, TurnInput, TurnOutcome};
 
 /// Errors produced when wiring live providers or deciders from [`SymbiosisConfig`].
 #[derive(Debug, Error)]
@@ -63,6 +68,7 @@ impl LiveDriverKind {
 pub struct LiveBrokerOptions {
     pub bind_port: u16,
     pub mode_override: Option<Mode>,
+    pub safety_profile_override: Option<ApprovalProfile>,
     pub bearer_token: Option<SecretString>,
     pub config_dir: Option<PathBuf>,
     pub bridge_path: Option<PathBuf>,
@@ -75,6 +81,7 @@ impl Default for LiveBrokerOptions {
         Self {
             bind_port: 47777,
             mode_override: None,
+            safety_profile_override: None,
             bearer_token: None,
             config_dir: None,
             bridge_path: None,
@@ -144,6 +151,7 @@ impl SupervisorWatchdogHandle {
 ///
 /// Returns `Ok(None)` when a cloud provider is selected but no credential is configured yet,
 /// allowing Tier-0 instant commands, recipes, and local dry-run diagnostics to remain available.
+#[allow(clippy::too_many_lines)]
 pub async fn build_live_planner(
     config: &SymbiosisConfig,
     secret_store: Option<&dyn SecretStore>,
@@ -155,14 +163,39 @@ pub async fn build_live_planner(
         if !config.cli_bridge.enabled {
             return Err(WiringError::CliBridgeDisabled);
         }
-        let (mut spec, protocol) = match config.cli_bridge.preset {
+        let (mut spec, protocol, fallback) = match config.cli_bridge.preset {
+            CliBridgePreset::AgyAcp => (
+                CliBridgeSandboxSpec::agy_acp(),
+                CliBridgeProtocol::AgyAcp,
+                None,
+            ),
             CliBridgePreset::CodexAppServer => (
                 CliBridgeSandboxSpec::codex_app_server(),
                 CliBridgeProtocol::CodexAppServerJsonRpc,
+                Some((
+                    CliBridgeSandboxSpec::codex_exec(),
+                    CliBridgeProtocol::CodexExecFallback,
+                )),
+            ),
+            CliBridgePreset::CodexExec => (
+                CliBridgeSandboxSpec::codex_exec(),
+                CliBridgeProtocol::CodexExecFallback,
+                None,
+            ),
+            CliBridgePreset::OpencodeAcp => (
+                CliBridgeSandboxSpec::opencode_acp(),
+                CliBridgeProtocol::AgyAcp,
+                None,
+            ),
+            CliBridgePreset::GeminiAcp => (
+                CliBridgeSandboxSpec::gemini_acp(),
+                CliBridgeProtocol::AgyAcp,
+                None,
             ),
             CliBridgePreset::AcpClaude => (
                 CliBridgeSandboxSpec::acp_claude(),
                 CliBridgeProtocol::AcpStreamJson,
+                None,
             ),
         };
         if !config.cli_bridge.binary.trim().is_empty() {
@@ -171,9 +204,18 @@ pub async fn build_live_planner(
         spec.disable_builtin_tools = true;
         spec.disable_mcp_servers = true;
         spec.kill_on_tool_attempt = true;
-        return Ok(Some(Arc::new(SandboxedCliBridgeProvider::new(
-            spec, protocol,
-        ))));
+        let mut provider = SandboxedCliBridgeProvider::new(spec, protocol);
+        if let Some((mut fb_spec, fb_proto)) = fallback {
+            if !config.cli_bridge.binary.trim().is_empty() {
+                config
+                    .cli_bridge
+                    .binary
+                    .trim()
+                    .clone_into(&mut fb_spec.binary);
+            }
+            provider = provider.with_single_turn_fallback(fb_spec, fb_proto);
+        }
+        return Ok(Some(Arc::new(provider)));
     }
 
     let secret = resolve_provider_secret(config, secret_store).await;
@@ -342,8 +384,44 @@ pub async fn build_live_decider(
     }
 }
 
+/// Zero-config provider resolver: tries the explicitly configured planner first, and if
+/// no API key is configured yet, automatically detects and wires the first available
+/// primary signed-in provider account (`agy` Antigravity or `codex` `ChatGPT`) so
+/// `symbiosis up` works out of the box without requiring a pay-per-token API key.
+pub async fn build_live_planner_with_auto_accounts(
+    config: &SymbiosisConfig,
+    secret_store: Option<&dyn SecretStore>,
+) -> Result<Option<(Arc<dyn PlannerProvider>, String, String)>, WiringError> {
+    if let Some(planner) = build_live_planner(config, secret_store).await? {
+        let display = planner.profile().display_name.clone();
+        let brain = config.selected_brain.clone().unwrap_or_else(|| {
+            if planner.profile().kind == ProviderKind::CliBridge {
+                format!("account:{}", planner.profile().default_model)
+            } else if planner.profile().is_local {
+                format!("local:{:?}", planner.profile().kind).to_ascii_lowercase()
+            } else {
+                format!("byok:{:?}", planner.profile().kind).to_ascii_lowercase()
+            }
+        });
+        return Ok(Some((planner, brain, display)));
+    }
+
+    // Zero-config fallback: auto-wire first available primary signed-in account (`agy` or `codex`).
+    let detected = detect_provider_accounts();
+    if let Some(primary) = primary_available_account(&detected)
+        && let Ok(bridge) =
+            build_account_bridge_provider(&primary.id, primary.binary_path.as_deref())
+    {
+        let label = format!("{} ({})", primary.display_name, primary.transport);
+        let brain = format!("account:{}", primary.id);
+        return Ok(Some((Arc::new(bridge), brain, label)));
+    }
+
+    Ok(None)
+}
+
 /// Builds a live [`Orchestrator`] wired with the configured [`CompositeDecider`] and
-/// optional [`PlannerProvider`] from [`SymbiosisConfig`].
+/// optional [`PlannerProvider`] from [`SymbiosisConfig`] (with zero-config account auto-wiring).
 pub async fn build_configured_orchestrator<D: DesktopDriver>(
     driver: Arc<D>,
     user_config: &SymbiosisConfig,
@@ -351,14 +429,43 @@ pub async fn build_configured_orchestrator<D: DesktopDriver>(
     max_steps: usize,
     secret_store: Option<&dyn SecretStore>,
 ) -> Result<Orchestrator<D>, WiringError> {
+    build_configured_orchestrator_with_auto_accounts(
+        driver,
+        user_config,
+        mode_override,
+        max_steps,
+        secret_store,
+        true,
+    )
+    .await
+}
+
+/// Same as [`build_configured_orchestrator`], allowing callers (e.g. deterministic
+/// `--fake-desktop` CLI runs) to control whether unconfigured runs auto-probe host CLI accounts.
+pub async fn build_configured_orchestrator_with_auto_accounts<D: DesktopDriver>(
+    driver: Arc<D>,
+    user_config: &SymbiosisConfig,
+    mode_override: Option<Mode>,
+    max_steps: usize,
+    secret_store: Option<&dyn SecretStore>,
+    auto_detect_accounts: bool,
+) -> Result<Orchestrator<D>, WiringError> {
     let cfg = OrchestratorConfig {
         mode: mode_override.unwrap_or(user_config.default_mode),
+        safety_policy: user_config.safety.clone(),
         max_steps: max_steps.max(1),
         ..OrchestratorConfig::default()
     };
     let decider = build_live_decider(user_config, secret_store).await?;
     let mut orchestrator = Orchestrator::new(cfg, driver).with_decider(decider);
-    if let Some(planner) = build_live_planner(user_config, secret_store).await? {
+    let planner = if auto_detect_accounts {
+        build_live_planner_with_auto_accounts(user_config, secret_store)
+            .await?
+            .map(|(p, _, _)| p)
+    } else {
+        build_live_planner(user_config, secret_store).await?
+    };
+    if let Some(planner) = planner {
         orchestrator = orchestrator.with_planner(planner);
     }
     Ok(orchestrator)
@@ -398,15 +505,144 @@ pub struct LiveBrokerReadyInfo {
     pub driver_kind: LiveDriverKind,
     pub mode: Mode,
     pub planner_configured: bool,
+    pub planner_name: Option<String>,
     pub decider_name: &'static str,
     pub supervisor_active: bool,
 }
 
+/// Live execution hook bridging `symbiosis-api` mutations (`/v1/accounts/select`,
+/// `/v1/secrets`, `/v1/voice/transcript`, `/v1/approvals/attest`) to the running broker's
+/// `DesktopDriver`, `SecretStore`, hot-reloaded `PlannerProvider`, and `Orchestrator`.
+struct BrokerLiveExecutionHook<D: DesktopDriver> {
+    driver: Arc<D>,
+    runtime: Arc<BrokerRuntimeState>,
+    secret_store: Arc<dyn SecretStore>,
+    planner: RwLock<Option<Arc<dyn PlannerProvider>>>,
+    decider: RwLock<Arc<dyn Decider>>,
+}
+
+impl<D: DesktopDriver> BrokerLiveExecutionHook<D> {
+    fn new(
+        driver: Arc<D>,
+        runtime: Arc<BrokerRuntimeState>,
+        secret_store: Arc<dyn SecretStore>,
+        planner: Option<Arc<dyn PlannerProvider>>,
+        decider: Arc<dyn Decider>,
+    ) -> Self {
+        Self {
+            driver,
+            runtime,
+            secret_store,
+            planner: RwLock::new(planner),
+            decider: RwLock::new(decider),
+        }
+    }
+}
+
+#[async_trait]
+impl<D: DesktopDriver> LiveExecutionHook for BrokerLiveExecutionHook<D> {
+    async fn on_provider_changed(&self, config: &SymbiosisConfig) {
+        match build_live_planner_with_auto_accounts(config, Some(self.secret_store.as_ref())).await
+        {
+            Ok(Some((new_planner, brain, display))) => {
+                if let Ok(mut guard) = self.planner.write() {
+                    *guard = Some(new_planner);
+                }
+                self.runtime.set_active_brain_display(brain, display);
+            }
+            Ok(None) => {
+                if let Ok(mut guard) = self.planner.write() {
+                    *guard = None;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to hot-reload live planner after config/secret change");
+            }
+        }
+        if let Ok(new_decider) = build_live_decider(config, Some(self.secret_store.as_ref())).await
+            && let Ok(mut guard) = self.decider.write()
+        {
+            *guard = new_decider;
+        }
+    }
+
+    async fn on_execute_approved_action(&self, action: &Action) -> Result<(), String> {
+        self.driver
+            .execute(action)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn on_execute_voice_command(&self, text: &str) -> Option<SessionCommandResponse> {
+        let safety = self.runtime.safety().safety;
+        let mode = self.runtime.mode();
+        let cfg = OrchestratorConfig {
+            mode,
+            safety_policy: safety,
+            max_steps: 6,
+            ..OrchestratorConfig::default()
+        };
+        let decider = self.decider.read().ok()?.clone();
+        let planner = self.planner.read().ok()?.clone();
+        let mut orchestrator =
+            Orchestrator::with_runtime(cfg, Arc::clone(&self.driver), Arc::clone(&self.runtime))
+                .with_decider(decider);
+        if let Some(p) = planner {
+            orchestrator = orchestrator.with_planner(p);
+        }
+        let report = orchestrator.run_turn(TurnInput::voice(text)).await;
+        let action_id = report
+            .replay
+            .last()
+            .map_or_else(|| "voice-turn".to_owned(), |r| r.action_id.clone());
+        let (risk_tier, allowed, requires_human_approval, executed, verdict) = match &report.outcome
+        {
+            TurnOutcome::Completed
+            | TurnOutcome::InstantCompleted { .. }
+            | TurnOutcome::RecipeReplayed { .. } => (
+                RiskTier::Standard,
+                true,
+                false,
+                true,
+                "Executed finalized voice command via live Orchestrator".to_owned(),
+            ),
+            TurnOutcome::AwaitingApproval { .. } => (
+                RiskTier::Consequential,
+                true,
+                true,
+                false,
+                "Held for isolated symbiosis-approval popup".to_owned(),
+            ),
+            TurnOutcome::Blocked { reason } => {
+                (RiskTier::HardForbidden, false, false, false, reason.clone())
+            }
+            other => (
+                RiskTier::Standard,
+                true,
+                false,
+                report.steps_executed > 0,
+                format!("Voice turn settled: {other:?}"),
+            ),
+        };
+        Some(SessionCommandResponse {
+            action_id,
+            risk_tier,
+            allowed,
+            requires_human_approval,
+            executed,
+            verdict,
+            reasons: Vec::new(),
+        })
+    }
+}
+
 /// Boots the live `symbiosis-broker` daemon with native driver (default) or `FakeDesktop`,
-/// loads persistent `config.toml`, binds the `127.0.0.1` loopback API + `0600` `bridge.json`,
-/// invokes `on_ready`, spawns an optional `symbiosis-supervisor` watchdog, and tears down
-/// cleanly on `Ctrl-C` / `SIGTERM` (removing `bridge.json`, flushing Replay Timeline metadata,
-/// and calling `DesktopDriver::release_all_owned_inputs()`).
+/// loads persistent `config.toml`, auto-wires the first available signed-in provider account
+/// (`agy` or `codex`) when no BYOK API key is configured, binds the `127.0.0.1` loopback API +
+/// `0600` `bridge.json`, invokes `on_ready`, spawns an optional `symbiosis-supervisor` watchdog,
+/// and tears down cleanly on `Ctrl-C` / `SIGTERM` (removing `bridge.json`, flushing Replay
+/// Timeline metadata, and calling `DesktopDriver::release_all_owned_inputs()`).
+#[allow(clippy::too_many_lines)]
 pub async fn run_live_broker<F>(options: LiveBrokerOptions, on_ready: F) -> io::Result<()>
 where
     F: FnOnce(&LiveBrokerReadyInfo),
@@ -423,7 +659,11 @@ where
         Some(tok) if !tok.expose().trim().is_empty() => tok,
         _ => generate_bearer_token()?,
     };
-    let mode = options.mode_override.unwrap_or(user_config.default_mode);
+    let mode = options
+        .safety_profile_override
+        .map(ApprovalProfile::to_runtime_mode)
+        .or(options.mode_override)
+        .unwrap_or(user_config.default_mode);
     let broker_cfg = BrokerConfig {
         bind_port: options.bind_port,
         mode,
@@ -431,14 +671,31 @@ where
         bearer_token,
     };
 
-    let planner_configured = build_live_planner(&user_config, None)
+    let secret_store: Arc<dyn SecretStore> = match create_native_secret_store() {
+        Ok(native_store) => Arc::new(native_store),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "OS SecretStore unavailable; using zeroizing memory vault fallback"
+            );
+            Arc::new(FakeDesktop::default())
+        }
+    };
+
+    let resolved_planner =
+        build_live_planner_with_auto_accounts(&user_config, Some(secret_store.as_ref()))
+            .await
+            .ok()
+            .flatten();
+    let planner_configured = resolved_planner.is_some();
+    let (initial_planner, initial_brain, planner_name) = match resolved_planner {
+        Some((p, brain, name)) => (Some(p), Some(brain), Some(name)),
+        None => (None, None, None),
+    };
+    let live_decider = build_live_decider(&user_config, Some(secret_store.as_ref()))
         .await
-        .ok()
-        .flatten()
-        .is_some();
-    let decider_name = build_live_decider(&user_config, None)
-        .await
-        .map_or("local-deterministic", |d| d.name());
+        .unwrap_or_else(|_| Arc::new(CompositeDecider::new(LocalDecider::new())));
+    let decider_name = live_decider.name();
 
     let supervisor = options
         .spawn_supervisor
@@ -455,6 +712,27 @@ where
                     Arc::clone(&driver),
                     Some(config_dir.clone()),
                 );
+                broker.runtime().set_secret_store(Arc::clone(&secret_store));
+                if let Some(profile) = options.safety_profile_override {
+                    let _ = broker
+                        .runtime()
+                        .update_safety(symbiosis_api::UpdateSafetyRequest {
+                            mode: Some(profile),
+                            ..symbiosis_api::UpdateSafetyRequest::default()
+                        });
+                }
+                if let (Some(brain), Some(name)) = (initial_brain.clone(), planner_name.clone()) {
+                    broker.runtime().set_active_brain_display(brain, name);
+                }
+                broker
+                    .runtime()
+                    .set_execution_hook(Arc::new(BrokerLiveExecutionHook::new(
+                        Arc::clone(&driver),
+                        Arc::clone(broker.runtime()),
+                        Arc::clone(&secret_store),
+                        initial_planner,
+                        live_decider,
+                    )));
                 let bound = broker
                     .bind_loopback_server(Some(bridge_path.clone()))
                     .await?;
@@ -465,6 +743,7 @@ where
                     driver_kind: LiveDriverKind::Native,
                     mode,
                     planner_configured,
+                    planner_name,
                     decider_name,
                     supervisor_active,
                 };
@@ -489,6 +768,27 @@ where
 
     let driver = Arc::new(FakeDesktop::default());
     let broker = Broker::with_config_dir(broker_cfg, Arc::clone(&driver), Some(config_dir.clone()));
+    broker.runtime().set_secret_store(Arc::clone(&secret_store));
+    if let Some(profile) = options.safety_profile_override {
+        let _ = broker
+            .runtime()
+            .update_safety(symbiosis_api::UpdateSafetyRequest {
+                mode: Some(profile),
+                ..symbiosis_api::UpdateSafetyRequest::default()
+            });
+    }
+    if let (Some(brain), Some(name)) = (initial_brain, planner_name.clone()) {
+        broker.runtime().set_active_brain_display(brain, name);
+    }
+    broker
+        .runtime()
+        .set_execution_hook(Arc::new(BrokerLiveExecutionHook::new(
+            Arc::clone(&driver),
+            Arc::clone(broker.runtime()),
+            Arc::clone(&secret_store),
+            initial_planner,
+            live_decider,
+        )));
     let bound = broker
         .bind_loopback_server(Some(bridge_path.clone()))
         .await?;
@@ -499,6 +799,7 @@ where
         driver_kind: LiveDriverKind::FakeDesktop,
         mode,
         planner_configured,
+        planner_name,
         decider_name,
         supervisor_active,
     };
@@ -654,5 +955,84 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn hands_free_auto_and_live_execution_hook_execute_attested_approval_on_driver() {
+        use symbiosis_protocol::{ApprovalAttestation, ToctouSnapshot};
+
+        let driver = Arc::new(FakeDesktop::new("win-browser", "Firefox"));
+        let broker_cfg = BrokerConfig {
+            bind_port: 0,
+            mode: ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+            ..BrokerConfig::default()
+        };
+        let broker = Broker::new(broker_cfg, Arc::clone(&driver));
+        let decider: Arc<dyn Decider> = Arc::new(CompositeDecider::new(LocalDecider::new()));
+        let secret_store: Arc<dyn SecretStore> = Arc::clone(&driver) as Arc<dyn SecretStore>;
+        broker.runtime().set_secret_store(Arc::clone(&secret_store));
+        broker
+            .runtime()
+            .set_execution_hook(Arc::new(BrokerLiveExecutionHook::new(
+                Arc::clone(&driver),
+                Arc::clone(broker.runtime()),
+                secret_store,
+                None,
+                decider,
+            )));
+
+        // Switch to HandsFreeAuto via runtime safety update.
+        let safety = broker
+            .runtime()
+            .update_safety(symbiosis_api::UpdateSafetyRequest {
+                mode: Some(ApprovalProfile::HandsFreeAuto),
+                confirm_send: Some(false),
+                ..symbiosis_api::UpdateSafetyRequest::default()
+            })
+            .expect("enable hands_free_auto");
+        assert_eq!(safety.safety.mode, ApprovalProfile::HandsFreeAuto);
+        assert_eq!(safety.runtime_mode, Mode::Assist);
+
+        // Create a test delete approval challenge and attest it with valid HMAC + >= 350ms dwell.
+        let test_chal = broker.runtime().create_test_approval_challenge();
+        let att = ApprovalAttestation {
+            nonce: test_chal.challenge.nonce.clone(),
+            action_digest: test_chal.challenge.action_digest.clone(),
+            approved: true,
+            dwell_ms: 400,
+            scrolled_to_end: true,
+            physical_press_release: true,
+            f8_2fa_verified: false,
+            timed_out: false,
+            decided_at_ms: test_chal.challenge.issued_at_ms + 400,
+        };
+        let sig = broker
+            .runtime()
+            .approval_ipc_secret()
+            .sign_attestation(&att);
+        let toctou = ToctouSnapshot {
+            current_window_id: test_chal.challenge.target_window_id.clone(),
+            current_bounds: test_chal.challenge.target_bounds,
+            pixel_diff_ratio: 0.001,
+            captured_at_ms: test_chal.challenge.issued_at_ms + 410,
+        };
+
+        let res = broker
+            .runtime()
+            .attest_approval(symbiosis_api::ApprovalAttestRequest {
+                attestation: att,
+                signature_hex: sig,
+                toctou,
+                now_ms: Some(test_chal.challenge.issued_at_ms + 420),
+            })
+            .await
+            .expect("attested approval executes");
+        assert!(res.approved);
+        assert!(res.executed);
+        assert_eq!(
+            driver.executed_actions().len(),
+            1,
+            "attested approval MUST execute on live DesktopDriver"
+        );
     }
 }

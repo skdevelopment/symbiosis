@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 pub use symbiosis_api::{
     CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
-    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceMode,
-    default_env_var_for_provider, default_excluded_apps, default_secret_key_for_provider,
-    looks_like_plaintext_secret, parse_provider_preset,
+    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceInputMode,
+    VoiceMode, default_env_var_for_provider, default_excluded_apps,
+    default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
 };
 use symbiosis_os::SecretStore;
 use symbiosis_policy::SecretString;
@@ -93,10 +93,13 @@ mod tests {
 
         let cfg = SymbiosisConfig {
             default_mode: Mode::Assist,
+            selected_brain: Some("account:agy".to_owned()),
+            safety: symbiosis_protocol::SafetyPolicyConfig::hands_free_auto(),
             provider: ProviderConfig::for_preset(ProviderKind::Anthropic),
             decider: DeciderConfig::for_kind(DeciderKind::GeminiDecision2),
             voice: VoiceConfig {
                 mode: VoiceMode::GeminiLive,
+                input_mode: VoiceInputMode::HandsFreeVad,
                 api_key_env: Some("GEMINI_API_KEY".to_owned()),
                 secret_store_key: Some("voice.gemini_live.api_key".to_owned()),
                 triple_clap_stop: true,
