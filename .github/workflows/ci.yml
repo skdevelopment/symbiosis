@@ -63,5 +63,8 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
+      - name: Run Vitest unit tests
+        run: npm run test
+
       - name: Vite production build
         run: npm run build

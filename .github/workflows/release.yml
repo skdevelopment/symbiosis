@@ -1,0 +1,351 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-binaries:
+    name: Release Binaries (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            cross_aarch64: false
+          - platform: linux-aarch64
+            os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+            cross_aarch64: true
+          - platform: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            cross_aarch64: false
+          - platform: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            cross_aarch64: false
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            cross_aarch64: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.cross_aarch64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      - name: Build stripped release CLI & daemon binaries
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target "${{ matrix.target }}" \
+            -p symbiosis-cli \
+            -p symbiosis-broker \
+            -p symbiosis-approval \
+            -p symbiosis-supervisor
+
+      - name: Optional macOS Apple Developer codesign & notarization
+        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/symbiosis-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          for bin in symbiosis symbiosis-broker symbiosis-approval symbiosis-supervisor; do
+            codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" \
+              "target/${{ matrix.target }}/release/${bin}"
+          done
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            ditto -c -k --keepParent "target/${{ matrix.target }}/release/symbiosis" "$RUNNER_TEMP/notarize.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+          fi
+
+      - name: Optional Windows Authenticode codesigning
+        if: runner.os == 'Windows' && env.WINDOWS_SIGNING_CERT_BASE64 != ''
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $certPath = Join-Path $env:RUNNER_TEMP "symbiosis-signing.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_BASE64))
+          $bins = @("symbiosis.exe", "symbiosis-broker.exe", "symbiosis-approval.exe", "symbiosis-supervisor.exe")
+          foreach ($bin in $bins) {
+            $path = "target/${{ matrix.target }}/release/$bin"
+            signtool sign /f $certPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $path
+          }
+          Remove-Item $certPath -Force
+
+      - name: Package Unix tarball (.tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          STAGE="dist/symbiosis-${{ steps.version.outputs.version }}-${{ matrix.platform }}"
+          mkdir -p "${STAGE}"
+          for bin in symbiosis symbiosis-broker symbiosis-approval symbiosis-supervisor; do
+            cp "target/${{ matrix.target }}/release/${bin}" "${STAGE}/${bin}"
+            chmod +x "${STAGE}/${bin}"
+          done
+          cp LICENSE-MIT LICENSE-APACHE README.md "${STAGE}/"
+          mkdir -p release-out
+          tar -C dist -czf "release-out/symbiosis-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz" \
+            "symbiosis-${{ steps.version.outputs.version }}-${{ matrix.platform }}"
+
+      - name: Package Windows archive (.zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $name = "symbiosis-${{ steps.version.outputs.version }}-${{ matrix.platform }}"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($bin in @("symbiosis.exe", "symbiosis-broker.exe", "symbiosis-approval.exe", "symbiosis-supervisor.exe")) {
+            Copy-Item "target/${{ matrix.target }}/release/$bin" "$stage/$bin"
+          }
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md $stage
+          New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "release-out/$name.zip" -Force
+
+      - name: Upload packaged binary archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.platform }}
+          path: release-out/*
+          if-no-files-found: error
+
+  build-desktop:
+    name: Tauri v2 Desktop Installer (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bundles: "deb,appimage"
+          - platform: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: "dmg"
+          - platform: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: "dmg"
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: "msi,nsis"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 system prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Tauri Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: desktop-${{ matrix.platform }}
+
+      - name: Install frontend dependencies & test
+        working-directory: apps/desktop
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm run test
+
+      - name: Build Tauri v2 desktop bundle
+        working-directory: apps/desktop
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npx --yes @tauri-apps/cli@^2 build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}"
+
+      - name: Collect desktop installer artifacts
+        shell: bash
+        run: |
+          mkdir -p desktop-out
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          find "${BUNDLE_DIR}" -maxdepth 2 -type f \( \
+            -name "*.AppImage" -o \
+            -name "*.deb" -o \
+            -name "*.dmg" -o \
+            -name "*.msi" -o \
+            -name "*-setup.exe" \
+          \) -exec cp {} desktop-out/ \;
+          ls -la desktop-out
+
+      - name: Upload desktop installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: desktop-out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate Checksums, Signed Manifest & Publish Release
+    needs: [build-binaries, build-desktop]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+          VERSION="${TAG#v}"
+          CHANNEL="stable"
+          if [[ "${VERSION}" == *-* ]]; then
+            CHANNEL="beta"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Install Python cryptography for Ed25519 signing (when key configured)
+        if: env.SYMBIOSIS_RELEASE_SIGNING_KEY != ''
+        env:
+          SYMBIOSIS_RELEASE_SIGNING_KEY: ${{ secrets.SYMBIOSIS_RELEASE_SIGNING_KEY }}
+        run: python3 -m pip install --quiet cryptography
+
+      - name: Generate SHA256SUMS.txt and signed manifest.json
+        env:
+          SYMBIOSIS_RELEASE_SIGNING_KEY: ${{ secrets.SYMBIOSIS_RELEASE_SIGNING_KEY }}
+          SYMBIOSIS_RELEASE_KEY_ID: ${{ vars.SYMBIOSIS_RELEASE_KEY_ID || 'symbiosis-release-2026' }}
+        run: |
+          python3 scripts/release/generate_manifest.py \
+            --dir release-assets \
+            --version "${{ steps.meta.outputs.version }}" \
+            --channel "${{ steps.meta.outputs.channel }}" \
+            --key-id "${SYMBIOSIS_RELEASE_KEY_ID}" \
+            --sums-out release-assets/SHA256SUMS.txt \
+            --manifest-out release-assets/manifest.json
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Symbiosis ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          files: release-assets/*

@@ -10,6 +10,7 @@
 //! - [`PrivacyRedactor`] (Luhn cards, IBAN mod-97, API/JWT/PEM secrets) & [`SecretString`]
 //! - Stateful [`CommitGuard`] anti-double-submit protection
 //! - [`MemoryProvenanceGate`] enforcing `Origin::User`-only memory writes
+//! - Cryptographic Ed25519 [`SignedUpdateVerifier`] with `SemVer` monotonicity and zip-slip defense
 
 pub mod approval;
 pub mod commit_guard;
@@ -20,6 +21,7 @@ pub mod redactor;
 pub mod safety_gate;
 pub mod scope;
 pub mod sensitive_sites;
+pub mod updater;
 
 pub use approval::{ApprovalAuthority, ApprovalError, ReviewApproval};
 pub use commit_guard::{CommitError, CommitGuard};
@@ -37,6 +39,11 @@ pub use safety_gate::{SafetyDecision, SafetyGate, detect_dangerous_uri_scheme};
 pub use scope::{ScopeError, ScopeGuard};
 pub use sensitive_sites::{
     SensitiveCategory, SensitiveRule, SensitiveSiteDecision, SensitiveSiteGuard,
+};
+pub use updater::{
+    ArchiveEntryMeta, PreReleaseIdent, ReleaseManifest, SemVer, SignedReleaseManifest,
+    SignedUpdateVerifier, TrustedReleaseKey, UpdateVerificationError, VerifiedUpdate,
+    decode_hex_bytes, encode_hex_lower, sign_manifest,
 };
 
 /// Computes a lowercase hex SHA-256 digest of arbitrary input bytes.

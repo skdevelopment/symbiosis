@@ -1,0 +1,53 @@
+# Maintainer: Symbiosis Contributors <https://github.com/skdevelopment/symbiosis>
+# Arch Linux / Omarchy PKGBUILD template for Symbiosis
+pkgname=symbiosis
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cross-platform, security-hardened voice-and-screen computer-use desktop agent"
+arch=('x86_64' 'aarch64')
+url="https://github.com/skdevelopment/symbiosis"
+license=('MIT' 'Apache-2.0')
+depends=('gcc-libs' 'dbus')
+makedepends=('cargo' 'rust>=1.85')
+optdepends=(
+  'xdg-desktop-portal: Wayland ScreenCast and RemoteDesktop support'
+  'at-spi2-core: Linux accessibility tree grounding'
+  'ollama: 100% local offline LLM planning and System-1 logprobs'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/skdevelopment/symbiosis/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP') # Replace with exact SHA-256 from release tarball before publishing to AUR
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --offline \
+    -p symbiosis-cli \
+    -p symbiosis-broker \
+    -p symbiosis-approval \
+    -p symbiosis-supervisor
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --offline -p symbiosis-policy
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 "target/release/symbiosis" "${pkgdir}/usr/bin/symbiosis"
+  install -Dm755 "target/release/symbiosis-broker" "${pkgdir}/usr/bin/symbiosis-broker"
+  install -Dm755 "target/release/symbiosis-approval" "${pkgdir}/usr/bin/symbiosis-approval"
+  install -Dm755 "target/release/symbiosis-supervisor" "${pkgdir}/usr/bin/symbiosis-supervisor"
+  install -Dm644 "LICENSE-MIT" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 "LICENSE-APACHE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+  install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

@@ -12,8 +12,11 @@ description = "Core security invariants: sealed ReviewApproval, L0 SafetyGate, S
 workspace = true
 
 [dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 symbiosis-protocol.workspace = true
 thiserror.workspace = true
 unicode-normalization = "0.1"
