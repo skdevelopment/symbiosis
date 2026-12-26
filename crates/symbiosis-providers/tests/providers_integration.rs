@@ -772,7 +772,7 @@ async fn cli_bridge_strips_ambient_env_and_kills_process_group_on_unauthorized_t
             binary: "cmd".to_owned(),
             args: vec![
                 "/C".to_owned(),
-                r#"if defined CARGO_PKG_NAME (echo ENV_CHECK=LEAKED) else (echo ENV_CHECK=STRIPPED^|STRIPPED) & echo CLICK(11, 22)"#.to_owned(),
+                "if defined CARGO_PKG_NAME (echo ENV_CHECK=LEAKED) else (echo ENV_CHECK=STRIPPED^|STRIPPED) & echo CLICK(11, 22)".to_owned(),
             ],
             env_allowlist: allow.clone(),
             disable_builtin_tools: true,
