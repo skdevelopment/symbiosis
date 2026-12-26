@@ -136,7 +136,7 @@ fn process_integrity_rid(process_handle: HANDLE) -> Option<u32> {
             let _ = CloseHandle(token);
             return None;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
         let ok = GetTokenInformation(
             token,
             TokenIntegrityLevel,

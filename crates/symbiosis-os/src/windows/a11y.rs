@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 
 use symbiosis_protocol::{ControlNode, ControlRole, Rect};
+use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -148,14 +149,14 @@ fn collect_cached_uia_nodes(root: IUIAutomationElement, window_id: &str) -> Vec<
             if controls.len() >= MAX_UIA_NODES {
                 break;
             }
-            let is_password = elem.CachedIsPassword().is_ok_and(|b| b.as_bool());
+            let is_password = elem.CachedIsPassword().is_ok_and(BOOL::as_bool);
             let ctrl_type = elem.CachedControlType().map_or(0, |t| t.0);
             let role = map_uia_role(ctrl_type, is_password);
             let name = elem
                 .CachedName()
                 .map_or_else(|_| String::new(), |b| b.to_string());
-            let enabled = elem.CachedIsEnabled().is_ok_and(|b| b.as_bool());
-            let focused = elem.CachedHasKeyboardFocus().is_ok_and(|b| b.as_bool());
+            let enabled = elem.CachedIsEnabled().is_ok_and(BOOL::as_bool);
+            let focused = elem.CachedHasKeyboardFocus().is_ok_and(BOOL::as_bool);
             let bounds = elem.CachedBoundingRectangle().map_or(
                 Rect {
                     x: 0,
@@ -231,7 +232,7 @@ fn invoke_foreground_control_mta(target_label: &str) -> bool {
                     break;
                 }
                 if let Ok(name) = elem.CachedName()
-                    && name.to_string() == target_label
+                    && name == target_label
                     && let Ok(pattern) =
                         elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 {

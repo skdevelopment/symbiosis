@@ -31,7 +31,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, RGBQUAD, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, SM_CXSCREEN,
@@ -272,7 +273,7 @@ fn capture_gdi_bgra() -> Result<(u32, u32, Vec<u8>), OsError> {
                 biCompression: BI_RGB.0,
                 ..Default::default()
             },
-            bmiColors: [Default::default()],
+            bmiColors: [RGBQUAD::default()],
         };
         let mut pixels = vec![
             0u8;
