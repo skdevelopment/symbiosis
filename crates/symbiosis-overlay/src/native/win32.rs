@@ -13,7 +13,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::{Mutex, Once};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, RGBQUAD,
@@ -101,10 +101,12 @@ impl Win32OverlayBackend {
             let hmodule = GetModuleHandleW(None)
                 .map_err(|err| OverlayError::Backend(format!("GetModuleHandleW failed: {err}")))?;
 
+            let hinstance: HINSTANCE = hmodule.into();
+
             REGISTER_OVERLAY_CLASS.call_once(|| {
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(overlay_wnd_proc),
-                    hInstance: hmodule.into(),
+                    hInstance: hinstance,
                     lpszClassName: PCWSTR(class_name.as_ptr()),
                     ..WNDCLASSW::default()
                 };
@@ -128,7 +130,7 @@ impl Win32OverlayBackend {
                 height_i32,
                 None,
                 None,
-                Some(hmodule.into()),
+                Some(&hinstance),
                 None,
             )
             .map_err(|err| OverlayError::Backend(format!("CreateWindowExW failed: {err}")))?;

@@ -346,10 +346,7 @@ impl MacOsOverlayBackend {
 
     /// Returns whether `NSWindowSharingNone` capture stealth is enabled on this panel.
     pub fn is_capture_excluded(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.exclude_from_capture)
-            .unwrap_or(false)
+        self.inner.lock().is_ok_and(|g| g.exclude_from_capture)
     }
 }
 
