@@ -1,22 +1,30 @@
 //! Hybrid local/cloud voice and audio pipeline for Symbiosis:
-//! - Bounded `16 kHz`/`24 kHz` `20 ms` `PCM16LE` frame rings, `300 ms` pre-roll buffer, and
-//!   pluggable [`capture::AudioDeviceBackend`] (`NullAudioBackend`, `SyntheticAudioBackend`, and
+//! - Cross-OS zero-C-dep live microphone discovery & capture ([`live_mic::LiveMicDevice`],
+//!   [`live_mic::PipeWireSubprocessMic`], [`live_mic::WaveformMeter`]) plus bounded
+//!   `16 kHz`/`24 kHz` `20 ms` `PCM16LE` frame rings, `300 ms` pre-roll buffer, and pluggable
+//!   [`capture::AudioDeviceBackend`] (`NullAudioBackend`, `SyntheticAudioBackend`, and
 //!   feature-gated `CpalAudioBackend`)
 //! - Pure-Rust linear & windowed-sinc resampling (`48 kHz <-> 24 kHz <-> 16 kHz`), stereo-to-mono
 //!   mixing, and real-time RMS/dBFS + Liquid Glass Dynamic Island waveform metering
 //! - Pure-Rust DSP stack: adaptive `300-3400 Hz` [`vad::SpeechBandVad`], [`aec::PbfdafAec`]
 //!   echo canceller with Ochiai two-path double-talk protection, and out-of-band `10 ms`
 //!   [`emergency_stop::TripleClapDetector`]
-//! - Hybrid local STT: [`speculative::SpeculativeStt`], [`speculative::WhisperArtefactFilter`],
+//! - Auto-managed local CPU `whisper.cpp` ([`local_stt_manager::LocalWhisperManager`],
+//!   [`local_stt_manager::ManagedWhisperServer`], [`local_stt_manager::WhisperModelCatalog`]),
+//!   [`speculative::SpeculativeStt`], [`speculative::WhisperArtefactFilter`],
 //!   [`speculative::BargeInFilter`], [`stt::LoopbackWhisperStt`], and [`stt::SherpaWorkerStt`]
 //! - Cloud full-duplex Live `WebSockets`: [`realtime::GeminiLiveTransport`] and
 //!   [`realtime::OpenAiRealtimeTransport`]
+//! - Unified hot-swappable [`controller::LiveVoiceController`]
 //! - Enhanced [`VoiceGuard`] completion audio & transcript gate with `2.5 s` buffer cap and
 //!   `0.15x` overlap ducking.
 
 pub mod aec;
 pub mod capture;
+pub mod controller;
 pub mod emergency_stop;
+pub mod live_mic;
+pub mod local_stt_manager;
 pub mod realtime;
 pub mod resample;
 pub mod speculative;
@@ -36,7 +44,24 @@ pub use capture::{
     RouteRecoveryAction, SAMPLE_RATE_16K, SAMPLE_RATE_24K, SAMPLE_RATE_48K, SyntheticAudioBackend,
     frame_samples_for_rate,
 };
+pub use controller::{
+    ListeningTrigger, LiveVoiceConfig, LiveVoiceController, VoiceControllerState, VoiceEvent,
+};
 pub use emergency_stop::{EmergencyStopEvent, TripleClapConfig, TripleClapDetector};
+pub use live_mic::{
+    AudioRingBuffer, DEFAULT_WAVEFORM_INTERVAL_MS, LiveMicBackendKind, LiveMicDevice,
+    PipeWireSubprocessConfig, PipeWireSubprocessMic, SubprocessCaptureCommand, WAVEFORM_BAR_COUNT,
+    WaveformFrame, WaveformMeter, list_input_devices, list_input_devices_async,
+    open_best_live_backend, parse_macos_system_profiler_audio, parse_pactl_short_sources,
+    parse_windows_ffmpeg_dshow_audio,
+};
+pub use local_stt_manager::{
+    DEFAULT_WHISPER_STARTUP_TIMEOUT_MS, LocalWhisperDiscovery, LocalWhisperManager,
+    ManagedWhisperServer, ManagedWhisperServerConfig, ManagedWhisperStt, WhisperCliStt,
+    WhisperModelCatalog, WhisperModelEntry, default_binary_search_dirs, default_models_dir,
+    download_and_verify_model, download_and_verify_model_with_progress,
+    verify_whisper_model_sha256,
+};
 pub use realtime::{
     GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig, OpenAiRealtimeTransport,
     RealtimeEvent, ResumptionCheckpoint,
@@ -66,13 +91,20 @@ pub use voice_guard::{
 #[cfg(feature = "native-audio")]
 pub use capture::native::CpalAudioBackend;
 
-/// Audio transport mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Audio transport mode for [`LiveVoiceController`] and audio pipelines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceMode {
-    /// Default: local `cpal` + PBFDAF AEC + speech-band VAD + speculative local STT.
+    /// Default (`$0` offline): live mic -> pure-Rust VAD/AEC/triple-clap -> local CPU `whisper.cpp`.
+    #[default]
+    LocalWhisper,
+    /// Cloud full-duplex `Gemini Live` (`BidiGenerateContent`) WebSocket transport.
+    GeminiLive,
+    /// Cloud full-duplex `OpenAI Realtime` (`session.update`) WebSocket transport.
+    OpenAiRealtime,
+    /// Hybrid local microphone + local STT alias.
     HybridLocal,
-    /// Optional cloud full-duplex Live WebSocket (`Gemini Live`, `OpenAI Realtime`, `Qwen Omni`).
+    /// Generic cloud full-duplex Live WebSocket alias.
     FullDuplexCloud,
     /// Disabled / text-only.
     Disabled,
