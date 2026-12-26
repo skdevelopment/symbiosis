@@ -21,7 +21,7 @@ import type {
 
 const PREVIEW_THEME_STORAGE_KEY = "symbiosis.studio.theme.v1";
 
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
     "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>)
@@ -32,9 +32,15 @@ function loadPreviewTheme(): ThemeSpec {
   try {
     const raw = window.localStorage.getItem(PREVIEW_THEME_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as ThemeSpec;
+      const parsed = JSON.parse(raw) as Partial<ThemeSpec>;
       if (parsed && typeof parsed.accentHex === "string" && parsed.glass) {
-        return parsed;
+        const base = presetById(parsed.preset ?? "obsidian_glass");
+        return {
+          ...base,
+          ...parsed,
+          secondaryHex: parsed.secondaryHex ?? base.secondaryHex,
+          glass: { ...base.glass, ...parsed.glass },
+        };
       }
     }
   } catch {
@@ -220,6 +226,11 @@ function createPreviewSnapshot(): {
         app: "Firefox · docs.rs",
         surface: "foreground_primary",
         action_summary: "Capture + Pre-JPEG Password Blackout (+4 px)",
+        action_payload: {
+          kind: "observe_frame",
+          window_id: "win-firefox-docs",
+          redacted_regions: [{ role: "PasswordField", padding_px: 4 }],
+        },
         grounding_tier: "Tier 0 (<1 ms)",
         risk_tier: "read_only",
         safety_verdict: "Verified (1 password box masked +4px)",
@@ -227,7 +238,9 @@ function createPreviewSnapshot(): {
         status: "Verified",
         latency: {
           capture_ms: 1.8,
+          vad_stt_ms: 0,
           grounding_ms: 0.4,
+          planner_ms: 0,
           safety_gate_ms: 0.2,
           decider_ms: 0,
           execution_ms: 0,
@@ -240,6 +253,12 @@ function createPreviewSnapshot(): {
         app: "Firefox · docs.rs",
         surface: "foreground_primary",
         action_summary: "Move pointer & click 'Search' input (foreground voice)",
+        action_payload: {
+          kind: "click",
+          target_control: "textbox[name='Search']",
+          point: { x: 412, y: 128 },
+          origin: "voice_command",
+        },
         grounding_tier: "Tier 1 A11y+OCR",
         risk_tier: "standard",
         safety_verdict: "Allowed (reversible navigation)",
@@ -247,9 +266,11 @@ function createPreviewSnapshot(): {
         status: "Executed",
         latency: {
           capture_ms: 1.2,
+          vad_stt_ms: 14.6,
           grounding_ms: 1.9,
+          planner_ms: 4.2,
           safety_gate_ms: 0.2,
-          decider_ms: 0,
+          decider_ms: 12.1,
           execution_ms: 0.8,
         },
       },
@@ -260,6 +281,12 @@ function createPreviewSnapshot(): {
         app: "Slack",
         surface: "background_best_effort",
         action_summary: "Invoke 'Mark Thread Read' via AT-SPI Action bonus",
+        action_payload: {
+          kind: "a11y_action",
+          action: "press",
+          control_id: "ax-thread-read",
+          surface: "background_best_effort",
+        },
         grounding_tier: "Tier 1 A11y",
         risk_tier: "standard",
         safety_verdict: "Allowed (BG best-effort bonus)",
@@ -267,9 +294,11 @@ function createPreviewSnapshot(): {
         status: "Executed (BG Bonus)",
         latency: {
           capture_ms: 0.8,
+          vad_stt_ms: 11.2,
           grounding_ms: 1.4,
+          planner_ms: 3.1,
           safety_gate_ms: 0.2,
-          decider_ms: 0,
+          decider_ms: 8.4,
           execution_ms: 0.8,
         },
       },
@@ -280,6 +309,13 @@ function createPreviewSnapshot(): {
         app: "Mail",
         surface: "foreground_primary",
         action_summary: "Propose 'Send' to external recipient -> symbiosis-approval pill",
+        action_payload: {
+          kind: "click",
+          target_control: "button[name='Send']",
+          recipient: "finance@external.example",
+          requires_approval_dwell_ms: 350,
+          toctou_max_diff: 0.02,
+        },
         grounding_tier: "Tier 2 System-1 Choice (p=0.96)",
         risk_tier: "consequential",
         safety_verdict: "Held for 350ms physical dwell + TOCTOU <= 2%",
@@ -287,7 +323,9 @@ function createPreviewSnapshot(): {
         status: "Pending Approval Pill",
         latency: {
           capture_ms: 1.6,
+          vad_stt_ms: 16.4,
           grounding_ms: 2.3,
+          planner_ms: 11.8,
           safety_gate_ms: 0.3,
           decider_ms: 36.8,
           execution_ms: 0,
@@ -450,17 +488,35 @@ export class BrokerClient {
     };
   }
 
+  public async toggleNativeIsland(visible?: boolean): Promise<boolean | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      return await invoke<boolean>("toggle_island", { visible: visible ?? null });
+    } catch {
+      return null;
+    }
+  }
+
   public async saveTheme(theme: ThemeSpec): Promise<ThemeSpec> {
     const wire = toWireThemeSpec(theme);
+    savePreviewTheme(theme);
+
+    if (isTauriRuntime()) {
+      try {
+        await invoke("sync_theme", { theme: wire });
+      } catch {
+        // fallback to direct HTTP below
+      }
+    }
+
     if (this.connection) {
       const saved = await this.fetchJson<WireThemeSpec>("/v1/theme", {
         method: "PUT",
         body: JSON.stringify(wire),
       });
-      return fromWireThemeSpec(saved);
+      return fromWireThemeSpec(saved, theme.secondaryHex);
     }
 
-    savePreviewTheme(theme);
     this.preview.status = { ...this.preview.status, theme: wire };
     this.emitPreview({
       stream_event: "theme_updated",
@@ -587,6 +643,12 @@ export class BrokerClient {
       app: targetApp || "Desktop",
       surface: surface ?? this.preview.status.surface,
       action_summary: text,
+      action_payload: {
+        command: text,
+        target_app: targetApp ?? "Desktop",
+        surface: surface ?? this.preview.status.surface,
+        risk_tier: riskTier,
+      },
       grounding_tier: requiresApproval ? "Tier 2 System-1 Choice (p=0.96)" : "Tier 1 A11y+OCR",
       risk_tier: riskTier,
       safety_verdict: verdict,
@@ -598,7 +660,9 @@ export class BrokerClient {
           : "Blocked (L0)",
       latency: {
         capture_ms: 1.7,
+        vad_stt_ms: 14.2,
         grounding_ms: 2.8,
+        planner_ms: requiresApproval ? 11.4 : 4.6,
         safety_gate_ms: 0.3,
         decider_ms: requiresApproval ? 36.2 : 11.4,
         execution_ms: executed ? 2.4 : 0,
@@ -608,6 +672,21 @@ export class BrokerClient {
       ...this.preview.replay,
       steps: [...this.preview.replay.steps, step],
     };
+
+    const burstLevels = [38, 72, 91, 66, 84, 58, 79, 44];
+    this.preview.status = {
+      ...this.preview.status,
+      dynamic_island: {
+        ...this.preview.status.dynamic_island,
+        status_text: verdict,
+        waveform_bars: burstLevels,
+      },
+    };
+    this.emitPreview({
+      stream_event: "island_updated",
+      island: this.preview.status.dynamic_island,
+      timestamp_ms: Date.now(),
+    });
 
     if (requiresApproval) {
       this.preview.approvals = {
@@ -650,6 +729,13 @@ export class BrokerClient {
   }
 
   public async emergencyStop(): Promise<StopResponse> {
+    if (isTauriRuntime()) {
+      try {
+        await invoke("emergency_stop");
+      } catch {
+        // continue with HTTP/preview stop
+      }
+    }
     if (this.connection) {
       return this.fetchJson<StopResponse>("/v1/session/stop", {
         method: "POST",

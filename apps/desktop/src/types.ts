@@ -44,6 +44,7 @@ export interface ThemeSpec {
   label: string;
   mode: ThemeMode;
   accentHex: string;
+  secondaryHex: string;
   surfaceHex: string;
   textHex: string;
   glass: GlassParams;
@@ -191,7 +192,9 @@ export interface UpdateProvidersRequest {
 
 export interface LatencyBreakdown {
   capture_ms: number;
+  vad_stt_ms?: number;
   grounding_ms: number;
+  planner_ms?: number;
   safety_gate_ms: number;
   decider_ms: number;
   execution_ms: number;
@@ -204,6 +207,7 @@ export interface ReplayStep {
   app: string;
   surface: ExecutionSurface;
   action_summary: string;
+  action_payload?: Record<string, unknown>;
   grounding_tier: string;
   risk_tier: RiskTier;
   safety_verdict: string;

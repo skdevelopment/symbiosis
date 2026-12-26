@@ -1,8 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
-import { Layers, LayoutDashboard, PauseCircle, Radio, ShieldCheck } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import {
+  ExternalLink,
+  Layers,
+  LayoutDashboard,
+  PauseCircle,
+  Radio,
+  ShieldCheck,
+} from "lucide-react";
 import { FloatingIslandPreview } from "./components/FloatingIslandPreview";
+import { LiveCommandPanel, type StreamFeedItem } from "./components/LiveCommandPanel";
 import { StudioConsole } from "./components/StudioConsole";
-import { brokerClient } from "./lib/brokerClient";
+import { brokerClient, isTauriRuntime } from "./lib/brokerClient";
 import { buildThemeCssVars, fromWireThemeSpec, presetById, resolveIsLight } from "./theme";
 import type {
   CapabilitiesView,
@@ -12,15 +21,24 @@ import type {
   PendingApprovalsResponse,
   ProvidersResponse,
   ReplayResponse,
+  SessionCommandResponse,
   SessionSpend,
   StudioTab,
   ThemeSpec,
   UpdateProvidersRequest,
+  WireThemeSpec,
   WorkflowDefinition,
 } from "./types";
 
+function detectHashWindowRoute(): "studio" | "island" {
+  if (typeof window === "undefined") return "studio";
+  return window.location.hash.toLowerCase().startsWith("#island") ? "island" : "studio";
+}
+
 export function App() {
+  const [windowRoute, setWindowRoute] = useState<"studio" | "island">(detectHashWindowRoute);
   const [viewMode, setViewMode] = useState<"studio" | "island">("studio");
+  const [nativeIslandVisible, setNativeIslandVisible] = useState(false);
   const [activeTab, setActiveTab] = useState<StudioTab>("overview");
   const [mode, setMode] = useState<OperatingMode>("confirm_risky");
   const [surface, setSurface] = useState<ExecutionSurface>("foreground_primary");
@@ -34,6 +52,7 @@ export function App() {
   const [spend, setSpend] = useState<SessionSpend | null>(null);
   const [replay, setReplay] = useState<ReplayResponse>({ session_id: "sess-init", steps: [] });
   const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
+  const [recentEvents, setRecentEvents] = useState<StreamFeedItem[]>([]);
   const [providers, setProviders] = useState<ProvidersResponse>({
     active_planner: "open_router_zdr",
     active_decider: "gemini_decision2",
@@ -55,8 +74,40 @@ export function App() {
       "Approvals are structurally read-only over HTTP/API and require physical confirmation in isolated symbiosis-approval.",
   });
 
+  const pushStreamEvent = (
+    kind: string,
+    summary: string,
+    tone: StreamFeedItem["tone"] = "neutral"
+  ) => {
+    const item: StreamFeedItem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestampMs: Date.now(),
+      kind,
+      summary,
+      tone,
+    };
+    setRecentEvents((prev) => [item, ...prev].slice(0, 12));
+  };
+
+  useEffect(() => {
+    const onHash = () => setWindowRoute(detectHashWindowRoute());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    if (windowRoute === "island") {
+      document.body.classList.add("island-transparent");
+    } else {
+      document.body.classList.remove("island-transparent");
+    }
+    return () => document.body.classList.remove("island-transparent");
+  }, [windowRoute]);
+
   useEffect(() => {
     let unsubscribe = () => {};
+    let unlistenTheme: (() => void) | null = null;
+    let unlistenStop: (() => void) | null = null;
     let cancelled = false;
 
     void (async () => {
@@ -69,13 +120,35 @@ export function App() {
       setVoiceListening(snapshot.status.voice.listening);
       setWaveformBars(snapshot.status.dynamic_island.waveform_bars);
       setStatusText(snapshot.status.dynamic_island.status_text);
-      setTheme(fromWireThemeSpec(snapshot.status.theme));
+      setTheme((prev) => fromWireThemeSpec(snapshot.status.theme, prev.secondaryHex));
       setCapabilities(snapshot.status.capabilities);
       setSpend(snapshot.status.spend);
       setProviders(snapshot.providers);
       setReplay(snapshot.replay);
       setWorkflows(snapshot.workflows);
       setApprovals(snapshot.approvals);
+      pushStreamEvent(
+        "connected",
+        snapshot.live
+          ? `Connected to loopback broker on 127.0.0.1:${snapshot.connection?.port ?? 47777}`
+          : "Standalone Liquid Glass preview stream active",
+        "accent"
+      );
+
+      if (isTauriRuntime()) {
+        try {
+          unlistenTheme = await listen<WireThemeSpec>("symbiosis:theme-updated", (event) => {
+            setTheme((prev) => fromWireThemeSpec(event.payload, prev.secondaryHex));
+          });
+          unlistenStop = await listen<boolean>("symbiosis:emergency-stop", () => {
+            setMode("preempted");
+            setVoiceListening(false);
+            setStatusText("Preempted · Emergency Stop");
+          });
+        } catch {
+          // ignore if Tauri event plugin is unavailable
+        }
+      }
 
       unsubscribe = brokerClient.subscribeEvents((evt) => {
         if (evt.stream_event === "waveform") {
@@ -87,11 +160,23 @@ export function App() {
           setVoiceListening(evt.island.voice_active);
           setWaveformBars(evt.island.waveform_bars);
           setStatusText(evt.island.status_text);
+          pushStreamEvent(
+            "island",
+            `${evt.island.mode} · ${evt.island.status_text}`,
+            evt.island.mode === "preempted" ? "danger" : "accent"
+          );
         } else if (evt.stream_event === "theme_updated") {
-          setTheme(fromWireThemeSpec(evt.theme));
+          setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
+          pushStreamEvent("theme", `Synced preset '${evt.theme.preset}'`, "accent");
+        } else if (evt.stream_event === "safety_verdict") {
+          pushStreamEvent(
+            "safety",
+            `${evt.action_id} (${evt.risk_tier}): ${evt.reasons[0] ?? "evaluated"}`,
+            !evt.allowed ? "danger" : evt.requires_human_approval ? "warn" : "accent"
+          );
         } else if (evt.stream_event === "connected") {
           setMode(evt.mode);
-          setTheme(fromWireThemeSpec(evt.theme));
+          setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
           setWaveformBars(evt.island.waveform_bars);
           setStatusText(evt.island.status_text);
         }
@@ -101,6 +186,8 @@ export function App() {
     return () => {
       cancelled = true;
       unsubscribe();
+      if (unlistenTheme) unlistenTheme();
+      if (unlistenStop) unlistenStop();
     };
   }, []);
 
@@ -122,7 +209,10 @@ export function App() {
     setWorkflows((prev) => [...prev, created]);
   };
 
-  const handleSubmitCommand = async (text: string, targetApp?: string) => {
+  const handleSubmitCommand = async (
+    text: string,
+    targetApp?: string
+  ): Promise<SessionCommandResponse> => {
     const res = await brokerClient.submitCommand(text, targetApp, surface);
     setStatusText(res.verdict);
     const [nextReplay, nextApprovals] = await Promise.all([
@@ -131,6 +221,7 @@ export function App() {
     ]);
     setReplay(nextReplay);
     setApprovals(nextApprovals);
+    return res;
   };
 
   const handleTriggerWorkflow = async (wf: WorkflowDefinition) => {
@@ -143,14 +234,47 @@ export function App() {
       setMode(stop.mode);
       setVoiceListening(false);
       setStatusText(`Preempted · Emergency Stop (${stop.latency_us}µs)`);
+      pushStreamEvent("stop", `Emergency stop triggered (${stop.latency_us}µs)`, "danger");
       const nextReplay = await brokerClient.fetchReplay();
       setReplay(nextReplay);
     })();
   };
 
+  const handleToggleNativeIsland = async () => {
+    const visible = await brokerClient.toggleNativeIsland();
+    if (visible !== null) {
+      setNativeIslandVisible(visible);
+    } else {
+      setViewMode((cur) => (cur === "island" ? "studio" : "island"));
+    }
+  };
+
+  // Dedicated second Tauri window route (`index.html#island`): transparent always-on-top pill.
+  if (windowRoute === "island") {
+    return (
+      <div
+        style={themeVars}
+        className={isLight ? "text-slate-900" : "text-zinc-100"}
+      >
+        <FloatingIslandPreview
+          mode={mode}
+          onModeChange={setMode}
+          voiceListening={voiceListening}
+          onToggleVoice={() => setVoiceListening((v) => !v)}
+          surface={surface}
+          waveformBars={waveformBars}
+          statusText={statusText}
+          onEmergencyStop={handleEmergencyStop}
+          framelessWindow
+          isLight={isLight}
+        />
+      </div>
+    );
+  }
+
   const backdropGradient = isLight
-    ? `radial-gradient(circle at 18% 12%, rgba(var(--lg-accent-rgb), 0.22), transparent 44%), radial-gradient(circle at 84% 80%, rgba(var(--lg-accent-rgb), 0.14), transparent 48%), linear-gradient(160deg, #f1f5f9 0%, #e2e8f0 100%)`
-    : `radial-gradient(circle at 18% 10%, rgba(var(--lg-accent-rgb), 0.20), transparent 42%), radial-gradient(circle at 82% 86%, rgba(var(--lg-accent-rgb), 0.12), transparent 46%), linear-gradient(165deg, #05070d 0%, #0b101b 100%)`;
+    ? `radial-gradient(circle at 16% 12%, rgba(var(--lg-accent-rgb), 0.22), transparent 44%), radial-gradient(circle at 86% 80%, rgba(var(--lg-secondary-rgb), 0.16), transparent 48%), linear-gradient(160deg, #f1f5f9 0%, #e2e8f0 100%)`
+    : `radial-gradient(circle at 16% 10%, rgba(var(--lg-accent-rgb), 0.22), transparent 42%), radial-gradient(circle at 84% 86%, rgba(var(--lg-secondary-rgb), 0.16), transparent 46%), linear-gradient(165deg, #05070d 0%, #0b101b 100%)`;
 
   return (
     <div
@@ -237,6 +361,18 @@ export function App() {
               </button>
             </div>
 
+            {isTauriRuntime() && (
+              <button
+                type="button"
+                onClick={() => void handleToggleNativeIsland()}
+                className="flex items-center gap-1 rounded-full border border-current/15 px-3 py-1.5 text-xs font-medium transition hover:border-[var(--lg-accent)]"
+                style={nativeIslandVisible ? { color: "var(--lg-accent)" } : undefined}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {nativeIslandVisible ? "Hide Island HUD" : "Pop Out Island"}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleEmergencyStop}
@@ -268,28 +404,49 @@ export function App() {
             workflows={workflows}
             providers={providers}
             approvals={approvals}
+            recentEvents={recentEvents}
             theme={theme}
             onThemeChange={handleThemeChange}
             themeSyncedLive={liveBroker}
             onSaveProviders={handleSaveProviders}
             onCreateWorkflow={handleCreateWorkflow}
             onTriggerWorkflow={handleTriggerWorkflow}
+            onSubmitCommand={handleSubmitCommand}
             onEmergencyStop={handleEmergencyStop}
             isLight={isLight}
           />
         ) : (
-          <FloatingIslandPreview
-            mode={mode}
-            onModeChange={setMode}
-            voiceListening={voiceListening}
-            onToggleVoice={() => setVoiceListening((v) => !v)}
-            surface={surface}
-            waveformBars={waveformBars}
-            statusText={statusText}
-            onEmergencyStop={handleEmergencyStop}
-            onSubmitCommand={(text) => handleSubmitCommand(text)}
-            isLight={isLight}
-          />
+          <div className="space-y-6">
+            <FloatingIslandPreview
+              mode={mode}
+              onModeChange={setMode}
+              voiceListening={voiceListening}
+              onToggleVoice={() => setVoiceListening((v) => !v)}
+              surface={surface}
+              waveformBars={waveformBars}
+              statusText={statusText}
+              onEmergencyStop={handleEmergencyStop}
+              onSubmitCommand={async (text) => {
+                await handleSubmitCommand(text);
+              }}
+              isLight={isLight}
+            />
+            <div className="mx-auto max-w-4xl">
+              <LiveCommandPanel
+                mode={mode}
+                onModeChange={setMode}
+                voiceListening={voiceListening}
+                onToggleVoice={() => setVoiceListening((v) => !v)}
+                waveformBars={waveformBars}
+                statusText={statusText}
+                liveBroker={liveBroker}
+                recentEvents={recentEvents}
+                onSubmitCommand={handleSubmitCommand}
+                onEmergencyStop={handleEmergencyStop}
+                isLight={isLight}
+              />
+            </div>
+          </div>
         )}
       </main>
     </div>

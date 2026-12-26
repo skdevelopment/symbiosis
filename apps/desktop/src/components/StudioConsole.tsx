@@ -20,6 +20,7 @@ import type {
   PendingApprovalsResponse,
   ProvidersResponse,
   ReplayResponse,
+  SessionCommandResponse,
   SessionSpend,
   StudioTab,
   ThemeSpec,
@@ -27,6 +28,7 @@ import type {
   WorkflowDefinition,
 } from "../types";
 import { AppearancePanel } from "./AppearancePanel";
+import { LiveCommandPanel, type StreamFeedItem } from "./LiveCommandPanel";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { ReplayPanel } from "./ReplayPanel";
 import { WorkflowsPanel } from "./WorkflowsPanel";
@@ -48,12 +50,14 @@ interface StudioConsoleProps {
   workflows: WorkflowDefinition[];
   providers: ProvidersResponse;
   approvals: PendingApprovalsResponse;
+  recentEvents: StreamFeedItem[];
   theme: ThemeSpec;
   onThemeChange: (next: ThemeSpec) => void;
   themeSyncedLive: boolean;
   onSaveProviders: (update: UpdateProvidersRequest) => Promise<void>;
   onCreateWorkflow: (req: CreateWorkflowRequest) => Promise<void>;
   onTriggerWorkflow: (wf: WorkflowDefinition) => Promise<void>;
+  onSubmitCommand: (text: string, targetApp?: string) => Promise<SessionCommandResponse>;
   onEmergencyStop: () => void;
   isLight: boolean;
 }
@@ -86,12 +90,14 @@ export function StudioConsole({
   workflows,
   providers,
   approvals,
+  recentEvents,
   theme,
   onThemeChange,
   themeSyncedLive,
   onSaveProviders,
   onCreateWorkflow,
   onTriggerWorkflow,
+  onSubmitCommand,
   onEmergencyStop,
   isLight,
 }: StudioConsoleProps) {
@@ -186,6 +192,20 @@ export function StudioConsole({
                 </button>
               </div>
             </div>
+
+            <LiveCommandPanel
+              mode={mode}
+              onModeChange={onModeChange}
+              voiceListening={voiceListening}
+              onToggleVoice={onToggleVoice}
+              waveformBars={waveformBars}
+              statusText={statusText}
+              liveBroker={themeSyncedLive}
+              recentEvents={recentEvents}
+              onSubmitCommand={onSubmitCommand}
+              onEmergencyStop={onEmergencyStop}
+              isLight={isLight}
+            />
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <StatCard

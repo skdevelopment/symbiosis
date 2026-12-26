@@ -5,6 +5,7 @@
 
 pub mod hit_test;
 pub mod island_renderer;
+pub mod native;
 pub mod scene_renderer;
 pub mod surfaces;
 
@@ -17,6 +18,11 @@ pub use hit_test::{
     hit_test_click, hit_test_hover, is_on_hollow_stroke_band,
 };
 pub use island_renderer::{IslandLayout, render_dynamic_island, render_dynamic_island_frame};
+pub use native::{
+    NativeOverlayConfig, StealthAffinityVerification, WDA_EXCLUDE_FROM_CAPTURE_FLAG,
+    create_native_overlay_backend, interactive_input_rects, rgba_premul_to_bgra_premul,
+    rgba_premul_to_bgra_premul_into, try_create_native_overlay_backend, verify_capture_affinity,
+};
 pub use scene_renderer::{
     RenderedFrame, SoftwareOverlayBackend, opposite_luminance_rim, render_hud_scene,
 };

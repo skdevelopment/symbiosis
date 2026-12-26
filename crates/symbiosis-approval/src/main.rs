@@ -1,5 +1,8 @@
 use clap::Parser;
-use symbiosis_approval::{ApprovalIpcServer, ApprovalVisualStyle, IpcSecretKey};
+use symbiosis_approval::{
+    ApprovalCaptureExclusion, ApprovalIpcServer, ApprovalPresenter, ApprovalVisualStyle,
+    IpcSecretKey, LiquidGlassApprovalPresenter,
+};
 use symbiosis_protocol::MIN_APPROVAL_DWELL_MS;
 
 #[derive(Debug, Parser)]
@@ -33,14 +36,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.info {
         let style = ApprovalVisualStyle::default();
+        let presenter = LiquidGlassApprovalPresenter::default();
+        let exclusion = ApprovalCaptureExclusion::host_enforced();
         println!(
             "{}",
             serde_json::json!({
                 "binary": "symbiosis-approval",
+                "presenter": presenter.presenter_name(),
                 "min_dwell_ms": MIN_APPROVAL_DWELL_MS,
                 "enter_space_blocked": true,
                 "auto_approve_on_timeout": false,
-                "capture_excluded": style.capture_excluded,
+                "capture_excluded": style.capture_excluded && exclusion.is_enforced(),
+                "capture_exclusion": exclusion,
                 "visual_style": style,
             })
         );

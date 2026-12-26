@@ -11,6 +11,7 @@
 //! - Timeouts **always deny** (never auto-approve)
 
 pub mod ipc;
+pub mod presenter;
 
 use symbiosis_protocol::{ApprovalAttestation, ApprovalChallenge, MIN_APPROVAL_DWELL_MS};
 use thiserror::Error;
@@ -19,7 +20,11 @@ pub use ipc::{
     ApprovalIpcClient, ApprovalIpcError, ApprovalIpcRequest, ApprovalIpcResponse,
     ApprovalIpcServer, ApprovalKeyWire, ApprovalVisualStyle, IpcAddress, IpcSecretKey,
     PillInteraction, SignedApprovalEnvelope, constant_time_eq_nonce, constant_time_eq_str,
-    process_ipc_request, verify_signed_envelope,
+    process_ipc_request, process_ipc_request_with_presenter, verify_signed_envelope,
+};
+pub use presenter::{
+    ApprovalCaptureExclusion, ApprovalPillViewModel, ApprovalPresenter, ApprovalPresenterError,
+    ApprovalRenderedCard, LiquidGlassApprovalPresenter, render_approval_pill_card,
 };
 
 /// Physical keys recognized by the confirmation pill.
@@ -50,10 +55,12 @@ pub enum PillError {
 }
 
 /// Tamper-proof confirmation pill state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct ApprovalPillMachine {
     challenge: ApprovalChallenge,
     shown_at_ms: u64,
+    requires_scroll: bool,
     scrolled_to_end: bool,
     f8_2fa_verified: bool,
     armed_press_active: bool,
@@ -68,11 +75,38 @@ impl ApprovalPillMachine {
         Self {
             challenge,
             shown_at_ms,
+            requires_scroll,
             scrolled_to_end,
             f8_2fa_verified: false,
             armed_press_active: false,
             settled: None,
         }
+    }
+
+    pub fn challenge(&self) -> &ApprovalChallenge {
+        &self.challenge
+    }
+
+    pub fn shown_at_ms(&self) -> u64 {
+        self.shown_at_ms
+    }
+
+    pub fn requires_scroll(&self) -> bool {
+        self.requires_scroll
+    }
+
+    pub fn scrolled_to_end(&self) -> bool {
+        self.scrolled_to_end
+    }
+
+    pub fn f8_2fa_verified(&self) -> bool {
+        self.f8_2fa_verified
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn arming_progress(&self, now_ms: u64) -> f32 {
+        let elapsed = now_ms.saturating_sub(self.shown_at_ms);
+        (elapsed as f32 / MIN_APPROVAL_DWELL_MS as f32).clamp(0.0, 1.0)
     }
 
     pub fn is_armed(&self, now_ms: u64) -> bool {

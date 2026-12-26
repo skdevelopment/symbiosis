@@ -13,12 +13,13 @@ interface FloatingIslandPreviewProps {
   onEmergencyStop: () => void;
   onSubmitCommand?: (text: string) => Promise<void>;
   compact?: boolean;
+  framelessWindow?: boolean;
   isLight: boolean;
 }
 
 const MODE_LABELS: Record<OperatingMode, string> = {
-  observe: "Observe",
-  assist: "Assist HUD",
+  observe: "Dry-Run",
+  assist: "Guide",
   confirm_risky: "Confirm Risky",
   preempted: "Preempted",
 };
@@ -34,6 +35,7 @@ export function FloatingIslandPreview({
   onEmergencyStop,
   onSubmitCommand,
   compact = false,
+  framelessWindow = false,
   isLight,
 }: FloatingIslandPreviewProps) {
   const [commandDraft, setCommandDraft] = useState("");
@@ -52,8 +54,113 @@ export function FloatingIslandPreview({
     await onSubmitCommand(text);
   };
 
+  const islandPill = (
+    <div
+      data-tauri-drag-region={framelessWindow ? "" : undefined}
+      className="lg-island flex flex-wrap items-center justify-center gap-3.5 rounded-full px-5 py-3 transition-all duration-300 select-none"
+    >
+      {/* Mic + Live Acoustic Waveform */}
+      <button
+        type="button"
+        onClick={onToggleVoice}
+        className={`flex items-center gap-2.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${subtlePill}`}
+      >
+        {voiceListening ? (
+          <Mic className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
+        ) : (
+          <MicOff className="h-3.5 w-3.5 opacity-60" />
+        )}
+
+        <div className="flex items-center gap-1 h-6" aria-label="Live acoustic waveform">
+          {bars.slice(0, 10).map((amp, idx) => {
+            const clamped = Math.max(12, Math.min(100, amp));
+            const heightPx = voiceListening ? Math.round((clamped / 100) * 24) : 5;
+            return (
+              <span
+                key={idx}
+                className="w-0.5 rounded-full transition-all duration-200"
+                style={{
+                  height: `${Math.max(4, heightPx)}px`,
+                  opacity: voiceListening ? 0.95 : 0.3,
+                  backgroundColor:
+                    mode === "preempted"
+                      ? "#F43F5E"
+                      : idx % 2 === 0
+                        ? "var(--lg-accent)"
+                        : "var(--lg-secondary)",
+                }}
+              />
+            );
+          })}
+        </div>
+
+        <span>{voiceListening ? "Listening" : "Muted"}</span>
+      </button>
+
+      <div className={`h-5 w-px ${isLight ? "bg-slate-900/15" : "bg-white/15"}`} />
+
+      {/* Status & Primary Foreground Control Readout */}
+      <div className="flex items-center gap-2.5 text-xs">
+        <MousePointer2
+          className="h-3.5 w-3.5"
+          style={{ color: mode === "preempted" ? "#F43F5E" : "var(--lg-accent)" }}
+        />
+        <div className="flex flex-col leading-tight max-w-[200px]">
+          <span className="font-semibold tracking-tight">{MODE_LABELS[mode]}</span>
+          <span className={`text-[10px] truncate ${mutedText}`}>
+            {statusText ||
+              (surface === "foreground_primary"
+                ? "Foreground Voice · BG Bonus Ready"
+                : "Best-Effort Background Active")}
+          </span>
+        </div>
+        <span
+          className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+            isLight ? "bg-slate-900/8 text-slate-700" : "bg-white/10 text-zinc-300"
+          }`}
+        >
+          Esc×2 &lt;5ms
+        </span>
+      </div>
+
+      <div className={`h-5 w-px ${isLight ? "bg-slate-900/15" : "bg-white/15"}`} />
+
+      {/* Sealed Safety Indicator */}
+      <div
+        className="flex items-center gap-1.5 text-xs font-medium"
+        style={{ color: "var(--lg-accent)" }}
+      >
+        <ShieldCheck className="h-3.5 w-3.5" />
+        <span>Sealed L0</span>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => {
+          if (mode === "preempted") {
+            onModeChange("confirm_risky");
+          } else {
+            onEmergencyStop();
+          }
+        }}
+        className="flex items-center gap-1 rounded-full bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/25 transition"
+      >
+        <PauseCircle className="h-3.5 w-3.5" />
+        {mode === "preempted" ? "Resume" : "Stop"}
+      </button>
+    </div>
+  );
+
+  if (framelessWindow) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-transparent p-2">
+        {islandPill}
+      </div>
+    );
+  }
+
   return (
-    <div className={`flex flex-col items-center justify-center ${compact ? "gap-4 py-3" : "gap-7 py-10"}`}>
+    <div className={`flex flex-col items-center justify-center ${compact ? "gap-4 py-3" : "gap-6 py-4"}`}>
       {!compact && (
         <div className="text-center max-w-lg space-y-1.5">
           <p
@@ -70,94 +177,7 @@ export function FloatingIslandPreview({
         </div>
       )}
 
-      {/* Floating Dynamic Island */}
-      <div className="lg-island flex flex-wrap items-center justify-center gap-3.5 rounded-full px-5 py-3 transition-all duration-300">
-        {/* Mic + Live Acoustic Waveform */}
-        <button
-          type="button"
-          onClick={onToggleVoice}
-          className={`flex items-center gap-2.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${subtlePill}`}
-        >
-          {voiceListening ? (
-            <Mic className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
-          ) : (
-            <MicOff className="h-3.5 w-3.5 opacity-60" />
-          )}
-
-          <div className="flex items-center gap-1 h-6" aria-label="Live acoustic waveform">
-            {bars.slice(0, 10).map((amp, idx) => {
-              const clamped = Math.max(12, Math.min(100, amp));
-              const heightPx = voiceListening ? Math.round((clamped / 100) * 24) : 5;
-              return (
-                <span
-                  key={idx}
-                  className="w-0.5 rounded-full transition-all duration-200"
-                  style={{
-                    height: `${Math.max(4, heightPx)}px`,
-                    opacity: voiceListening ? 0.95 : 0.3,
-                    backgroundColor:
-                      mode === "preempted" ? "#F43F5E" : "var(--lg-accent)",
-                  }}
-                />
-              );
-            })}
-          </div>
-
-          <span>{voiceListening ? "Listening" : "Muted"}</span>
-        </button>
-
-        <div className={`h-5 w-px ${isLight ? "bg-slate-900/15" : "bg-white/15"}`} />
-
-        {/* Status & Primary Foreground Control Readout */}
-        <div className="flex items-center gap-2.5 text-xs">
-          <MousePointer2
-            className="h-3.5 w-3.5"
-            style={{ color: mode === "preempted" ? "#F43F5E" : "var(--lg-accent)" }}
-          />
-          <div className="flex flex-col leading-tight">
-            <span className="font-semibold tracking-tight">{MODE_LABELS[mode]}</span>
-            <span className={`text-[10px] ${mutedText}`}>
-              {statusText ||
-                (surface === "foreground_primary"
-                  ? "Foreground Voice · BG Bonus Ready"
-                  : "Best-Effort Background Active")}
-            </span>
-          </div>
-          <span
-            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-              isLight ? "bg-slate-900/8 text-slate-700" : "bg-white/10 text-zinc-300"
-            }`}
-          >
-            Esc×2 &lt;5ms
-          </span>
-        </div>
-
-        <div className={`h-5 w-px ${isLight ? "bg-slate-900/15" : "bg-white/15"}`} />
-
-        {/* Sealed Safety Indicator */}
-        <div
-          className="flex items-center gap-1.5 text-xs font-medium"
-          style={{ color: "var(--lg-accent)" }}
-        >
-          <ShieldCheck className="h-3.5 w-3.5" />
-          <span>Sealed L0</span>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            if (mode === "preempted") {
-              onModeChange("confirm_risky");
-            } else {
-              onEmergencyStop();
-            }
-          }}
-          className="flex items-center gap-1 rounded-full bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/25 transition"
-        >
-          <PauseCircle className="h-3.5 w-3.5" />
-          {mode === "preempted" ? "Resume" : "Stop"}
-        </button>
-      </div>
+      {islandPill}
 
       {/* Quick Voice/Text Command Bar in Island View */}
       {!compact && onSubmitCommand && (
