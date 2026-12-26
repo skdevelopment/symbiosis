@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/skdevelopment/symbiosis"
 description = "Tauri v2 Studio Console and Floating Island desktop shell for Symbiosis"
 
 [lib]

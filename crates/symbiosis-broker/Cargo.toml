@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 authors.workspace = true
 description = "Core Symbiosis broker daemon wiring policy, System-1 decider, providers, OS driver, audio guard, and loopback API"
 

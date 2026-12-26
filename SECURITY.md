@@ -7,7 +7,7 @@ Symbiosis operates directly on desktop input, screen capture, audio, and local I
 **Please do not open public GitHub issues for suspected security vulnerabilities.**
 
 Instead:
-1. Use GitHub Private Vulnerability Reporting (Security Advisories) once the public repository is live, or contact the maintainers directly via the security address listed in the repository profile.
+1. Use [GitHub Private Vulnerability Reporting](https://github.com/skdevelopment/symbiosis/security/advisories/new) (Security Advisories), or contact the maintainers directly via the security address listed in the repository profile.
 2. Include reproduction steps, affected crate(s) or OS target(s), and impact assessment.
 3. We aim to acknowledge reports within **48 hours** and provide an initial remediation plan within **7 days**.
 

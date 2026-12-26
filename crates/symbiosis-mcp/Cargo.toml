@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 authors.workspace = true
 description = "Stdio JSON-RPC 2.0 MCP server (2026-07-28 & 2024-11-05 compat) with Observe-First single-use epoch tokens"
 

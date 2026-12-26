@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 authors.workspace = true
 description = "Loopback HTTP/REST + WebSocket API with LocalOriginGuard (CSRF/CSWSH/DNS-rebinding defense) and constant-time Bearer auth"
 
