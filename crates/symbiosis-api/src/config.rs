@@ -70,6 +70,7 @@ pub enum VoiceMode {
     LocalOnly,
     LocalWhisper,
     GeminiLive,
+    #[serde(rename = "openai_realtime", alias = "open_ai_realtime")]
     OpenAiRealtime,
 }
 
@@ -80,7 +81,7 @@ impl VoiceMode {
             "local" | "local-only" | "local_only" => Some(Self::LocalOnly),
             "whisper" | "local-whisper" | "local_whisper" => Some(Self::LocalWhisper),
             "gemini" | "gemini-live" | "gemini_live" => Some(Self::GeminiLive),
-            "openai" | "openai-realtime" | "open_ai_realtime" | "realtime" => {
+            "openai" | "openai-realtime" | "openai_realtime" | "open_ai_realtime" | "realtime" => {
                 Some(Self::OpenAiRealtime)
             }
             _ => None,

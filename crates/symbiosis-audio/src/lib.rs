@@ -101,6 +101,7 @@ pub enum VoiceMode {
     /// Cloud full-duplex `Gemini Live` (`BidiGenerateContent`) WebSocket transport.
     GeminiLive,
     /// Cloud full-duplex `OpenAI Realtime` (`session.update`) WebSocket transport.
+    #[serde(rename = "openai_realtime", alias = "open_ai_realtime")]
     OpenAiRealtime,
     /// Hybrid local microphone + local STT alias.
     HybridLocal,

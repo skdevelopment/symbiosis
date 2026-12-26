@@ -10,7 +10,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use symbiosis_api::{BrokerRuntimeState, LiveExecutionHook, SessionCommandResponse};
+use symbiosis_api::{
+    BrokerRuntimeState, LiveExecutionHook, SessionCommandResponse, VoiceInputMode, VoiceMode,
+    VoiceReadinessSnapshot,
+};
 use symbiosis_decider::{
     ApiSecret, CompositeDecider, Decider, DeciderError, GeminiDecision2Client, LocalDecider,
     OllamaLogprobsDecider, OpenAiDecisionsClient, SystemOneJevBackend, SystemOneJevClient,
@@ -34,6 +37,7 @@ use crate::bridge::{default_bridge_path, default_config_dir, generate_bearer_tok
 use crate::config::{
     CliBridgePreset, DeciderKind, SymbiosisConfig, resolve_decider_secret, resolve_provider_secret,
 };
+use crate::voice_bridge::LiveVoiceBridge;
 use crate::{Broker, BrokerConfig, Orchestrator, OrchestratorConfig, TurnInput, TurnOutcome};
 
 /// Errors produced when wiring live providers or deciders from [`SymbiosisConfig`].
@@ -511,36 +515,44 @@ pub struct LiveBrokerReadyInfo {
 }
 
 /// Live execution hook bridging `symbiosis-api` mutations (`/v1/accounts/select`,
-/// `/v1/secrets`, `/v1/voice/transcript`, `/v1/approvals/attest`) to the running broker's
-/// `DesktopDriver`, `SecretStore`, hot-reloaded `PlannerProvider`, and `Orchestrator`.
-struct BrokerLiveExecutionHook<D: DesktopDriver> {
+/// `/v1/secrets`, `/v1/voice/*`, `/v1/approvals/attest`, `/v1/session/stop`) to the running
+/// broker's `DesktopDriver`, `SecretStore`, `LiveVoiceBridge`, hot-reloaded `PlannerProvider`,
+/// and `Orchestrator`.
+pub struct BrokerLiveExecutionHook<D: DesktopDriver> {
     driver: Arc<D>,
     runtime: Arc<BrokerRuntimeState>,
     secret_store: Arc<dyn SecretStore>,
     planner: RwLock<Option<Arc<dyn PlannerProvider>>>,
     decider: RwLock<Arc<dyn Decider>>,
+    voice_bridge: LiveVoiceBridge<D>,
 }
 
-impl<D: DesktopDriver> BrokerLiveExecutionHook<D> {
-    fn new(
+impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
+    pub fn new(
         driver: Arc<D>,
         runtime: Arc<BrokerRuntimeState>,
         secret_store: Arc<dyn SecretStore>,
         planner: Option<Arc<dyn PlannerProvider>>,
         decider: Arc<dyn Decider>,
     ) -> Self {
+        let voice_bridge = LiveVoiceBridge::new(
+            Arc::clone(&driver),
+            Arc::clone(&runtime),
+            Arc::clone(&secret_store),
+        );
         Self {
             driver,
             runtime,
             secret_store,
             planner: RwLock::new(planner),
             decider: RwLock::new(decider),
+            voice_bridge,
         }
     }
 }
 
 #[async_trait]
-impl<D: DesktopDriver> LiveExecutionHook for BrokerLiveExecutionHook<D> {
+impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D> {
     async fn on_provider_changed(&self, config: &SymbiosisConfig) {
         match build_live_planner_with_auto_accounts(config, Some(self.secret_store.as_ref())).await
         {
@@ -633,6 +645,43 @@ impl<D: DesktopDriver> LiveExecutionHook for BrokerLiveExecutionHook<D> {
             verdict,
             reasons: Vec::new(),
         })
+    }
+
+    async fn on_voice_start(
+        &self,
+        voice_mode: VoiceMode,
+        input_mode: VoiceInputMode,
+    ) -> Option<VoiceReadinessSnapshot> {
+        Some(self.voice_bridge.start(voice_mode, input_mode).await)
+    }
+
+    async fn on_voice_stop(&self) -> Option<VoiceReadinessSnapshot> {
+        Some(self.voice_bridge.stop().await)
+    }
+
+    async fn on_voice_mode_changed(
+        &self,
+        voice_mode: VoiceMode,
+        input_mode: VoiceInputMode,
+    ) -> Option<VoiceReadinessSnapshot> {
+        Some(self.voice_bridge.set_mode(voice_mode, input_mode).await)
+    }
+
+    async fn on_voice_status(
+        &self,
+        voice_mode: VoiceMode,
+        input_mode: VoiceInputMode,
+    ) -> Option<VoiceReadinessSnapshot> {
+        Some(
+            self.voice_bridge
+                .probe_readiness(voice_mode, input_mode)
+                .await,
+        )
+    }
+
+    async fn on_emergency_stop(&self) {
+        let _ = self.voice_bridge.stop().await;
+        let _ = self.driver.release_all_owned_inputs().await;
     }
 }
 

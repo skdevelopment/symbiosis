@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use symbiosis_os::{HostDiagnostics, OsCapabilities, OsTarget};
 use symbiosis_overlay::DynamicIslandState;
 use symbiosis_protocol::{
-    ApprovalAttestation, ApprovalChallenge, ApprovalProfile, ExecutionSurface, Mode, RiskTier,
-    SafetyPolicyConfig, SessionEvent, ThemeSpec, ToctouSnapshot,
+    ApprovalAttestation, ApprovalChallenge, ApprovalProfile, ExecutionSurface, Mode, Rect,
+    RiskTier, SafetyPolicyConfig, SessionEvent, ThemeSpec, ToctouSnapshot,
 };
 use symbiosis_providers::{DetectedAccount, ProviderKind, ProviderProfile};
 
@@ -52,6 +52,10 @@ pub struct BridgeDiscovery {
     pub pid: u32,
     pub protocol_version: String,
     pub started_at_ms: u64,
+    /// Ephemeral per-session 256-bit HMAC-SHA256 key hex shared strictly via `0600` `bridge.json`
+    /// with the native isolated approval popup process. NEVER returned by any HTTP endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_key_hex: Option<String>,
 }
 
 /// Live microphone & voice pipeline telemetry reported by `GET /v1/status`.
@@ -66,10 +70,12 @@ pub struct VoiceState {
 impl Default for VoiceState {
     fn default() -> Self {
         Self {
-            listening: true,
-            pipeline: "cpal + AEC3 + Silero VAD + Smart Turn + sherpa-onnx".to_owned(),
+            listening: false,
+            pipeline: "PipeWire/cpal + AEC3 + SpeechBandVAD + Local CPU Whisper".to_owned(),
             voice_guard_armed: true,
-            waveform_bars: vec![18, 42, 74, 56, 30, 62, 48, 22],
+            waveform_bars: vec![
+                16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18,
+            ],
         }
     }
 }
@@ -290,6 +296,12 @@ pub struct PendingApprovalView {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bounds: Option<Rect>,
 }
 
 /// Response returned by `GET /v1/approvals/pending`.
@@ -347,6 +359,8 @@ pub enum BrokerStreamEvent {
     Waveform {
         levels: Vec<u8>,
         voice_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rms_db: Option<f32>,
         timestamp_ms: u64,
     },
     IslandUpdated {
@@ -398,7 +412,9 @@ pub struct AccountsResponse {
 pub struct SelectAccountRequest {
     /// Brain identifier such as `account:agy`, `account:codex`, `account:opencode`,
     /// `account:gemini`, `account:claude`, `byok:gemini`, `byok:openai`, `byok:anthropic`,
-    /// `byok:openrouter`, `byok:deepseek`, or `local:ollama`.
+    /// `byok:openrouter`, `byok:deepseek`, or `local:ollama` (also accepts bare `account_id`
+    /// aliases such as `antigravity`, `codex`, `acp`, or `claude`).
+    #[serde(alias = "account_id")]
     pub brain: String,
     /// Optional explicit model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +422,9 @@ pub struct SelectAccountRequest {
     /// Optional explicit base URL override (validated against embedded credentials).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Optional explicit `ToS` opt-in confirmation for opt-in accounts such as `claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tos_opt_in: Option<bool>,
 }
 
 /// Response returned by `PUT /v1/accounts/select`.
@@ -423,9 +442,14 @@ pub struct SelectAccountResponse {
 /// fallback when headless) and NEVER written to `config.toml` or echoed in any response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveSecretRequest {
-    /// Target provider slug (`gemini`, `openai`, `anthropic`, `openrouter`, `deepseek`, `jev`).
+    /// Target provider slug (`gemini`, `openai`/`open_ai`, `anthropic`, `openrouter`/`open_router_zdr`, `deepseek`, `jev`).
     pub provider: String,
+    #[serde(alias = "secret")]
     pub api_key: String,
+}
+
+fn default_secret_storage() -> String {
+    "os_keychain".to_owned()
 }
 
 /// Sanitized response returned by `POST /v1/secrets` (NEVER contains the raw secret!).
@@ -434,6 +458,8 @@ pub struct SaveSecretResponse {
     pub saved: bool,
     pub provider: String,
     pub masked_hint: String,
+    #[serde(default = "default_secret_storage")]
+    pub storage: String,
 }
 
 /// Response returned by `GET /v1/safety` and `PUT /v1/safety`.
@@ -450,9 +476,9 @@ pub struct SafetyResponse {
 pub struct UpdateSafetyRequest {
     #[serde(default)]
     pub mode: Option<ApprovalProfile>,
-    #[serde(default)]
+    #[serde(default, alias = "confirm_outbound_messages")]
     pub confirm_send: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "confirm_new_recipients")]
     pub confirm_new_recipient: Option<bool>,
     #[serde(default)]
     pub confirm_system_settings: Option<bool>,
@@ -467,7 +493,31 @@ pub struct UpdateSafetyRequest {
     pub lock_credentials: Option<bool>,
 }
 
-/// Response returned by `GET /v1/voice/status` and `PUT /v1/voice/mode`.
+/// Live microphone and STT readiness snapshot supplied by `symbiosis-broker` (`symbiosis-audio`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceReadinessSnapshot {
+    pub mic_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device: Option<String>,
+    pub mic_status: String,
+    pub local_stt_available: bool,
+    pub stt_hint: String,
+}
+
+impl Default for VoiceReadinessSnapshot {
+    fn default() -> Self {
+        Self {
+            mic_detected: false,
+            mic_device: None,
+            mic_status: "Microphone standby — click Start Listening or press Alt+Space".to_owned(),
+            local_stt_available: false,
+            stt_hint: "Install whisper-server/whisper-cli + a GGML model for $0 offline STT, or switch to Gemini Live / OpenAI Realtime.".to_owned(),
+        }
+    }
+}
+
+/// Response returned by `GET /v1/voice/status`, `PUT /v1/voice/mode`, `POST /v1/voice/start`, and `POST /v1/voice/stop`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceStatusResponse {
     pub listening: bool,
@@ -480,20 +530,31 @@ pub struct VoiceStatusResponse {
     pub last_partial_transcript: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_final_transcript: Option<String>,
+    #[serde(default)]
+    pub mic_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device: Option<String>,
+    #[serde(default)]
+    pub mic_status: String,
+    #[serde(default)]
+    pub local_stt_available: bool,
+    #[serde(default)]
+    pub stt_hint: String,
 }
 
-/// Request payload for `PUT /v1/voice/mode`.
+/// Request payload for `PUT /v1/voice/mode` (and optional body for `POST /v1/voice/start`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateVoiceModeRequest {
-    #[serde(default)]
+    #[serde(default, alias = "mode")]
     pub voice_mode: Option<VoiceMode>,
-    #[serde(default)]
+    #[serde(default, alias = "trigger_mode")]
     pub input_mode: Option<VoiceInputMode>,
 }
 
 /// Request payload for `POST /v1/voice/transcript`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceTranscriptRequest {
+    #[serde(alias = "transcript")]
     pub text: String,
     #[serde(default)]
     pub is_final: bool,
@@ -531,6 +592,13 @@ pub struct ApprovalAttestResponse {
     pub action_id: String,
     pub executed: bool,
     pub verdict: String,
+}
+
+/// Optional request payload for `POST /v1/approvals/test`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestApprovalRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 /// Response returned by `POST /v1/approvals/test`.

@@ -125,8 +125,19 @@ impl Drop for BridgeDiscoveryGuard {
 }
 
 /// Constructs a [`BridgeDiscovery`] payload for a bound `127.0.0.1:<port>` listener.
-#[allow(clippy::cast_possible_truncation)]
 pub fn build_discovery(port: u16, token: &SecretString) -> BridgeDiscovery {
+    build_discovery_with_approval_key(port, token, None)
+}
+
+/// Constructs a [`BridgeDiscovery`] payload for a bound `127.0.0.1:<port>` listener,
+/// optionally embedding the per-session ephemeral 256-bit HMAC approval authority key
+/// strictly inside the `0600` `bridge.json` file (NEVER exposed over HTTP).
+#[allow(clippy::cast_possible_truncation)]
+pub fn build_discovery_with_approval_key(
+    port: u16,
+    token: &SecretString,
+    approval_key_hex: Option<String>,
+) -> BridgeDiscovery {
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
@@ -137,6 +148,7 @@ pub fn build_discovery(port: u16, token: &SecretString) -> BridgeDiscovery {
         pid: std::process::id(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
         started_at_ms,
+        approval_key_hex,
     }
 }
 

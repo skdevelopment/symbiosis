@@ -44,9 +44,9 @@ pub use models::{
     ProviderView, ProvidersResponse, ReplayResponse, ReplayStep, SafetyResponse, SaveSecretRequest,
     SaveSecretResponse, SelectAccountRequest, SelectAccountResponse, SessionCommandRequest,
     SessionCommandResponse, SessionSpend, StatusResponse, StopResponse, System1DeciderTier,
-    TestApprovalResponse, UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest,
-    VoiceState, VoiceStatusResponse, VoiceTranscriptRequest, VoiceTranscriptResponse,
-    WorkflowDefinition,
+    TestApprovalRequest, TestApprovalResponse, UpdateProvidersRequest, UpdateSafetyRequest,
+    UpdateVoiceModeRequest, VoiceReadinessSnapshot, VoiceState, VoiceStatusResponse,
+    VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
 };
 pub use store::{BrokerRuntimeState, LiveExecutionHook, probe_ollama_loopback};
 
@@ -476,14 +476,14 @@ async fn put_safety_handler(
 }
 
 async fn get_voice_status_handler(State(state): State<Arc<ApiState>>) -> Json<VoiceStatusResponse> {
-    Json(state.runtime.voice_status())
+    Json(state.runtime.voice_status_live().await)
 }
 
 async fn put_voice_mode_handler(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<UpdateVoiceModeRequest>,
 ) -> Response {
-    match state.runtime.update_voice_mode(req) {
+    match state.runtime.update_voice_mode_live(req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(msg) => (
             StatusCode::BAD_REQUEST,
@@ -493,12 +493,20 @@ async fn put_voice_mode_handler(
     }
 }
 
-async fn post_voice_start_handler(State(state): State<Arc<ApiState>>) -> Json<VoiceStatusResponse> {
-    Json(state.runtime.set_voice_listening(true))
+async fn post_voice_start_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<UpdateVoiceModeRequest>>,
+) -> Json<VoiceStatusResponse> {
+    Json(
+        state
+            .runtime
+            .start_voice_listening(body.map(|Json(v)| v))
+            .await,
+    )
 }
 
 async fn post_voice_stop_handler(State(state): State<Arc<ApiState>>) -> Json<VoiceStatusResponse> {
-    Json(state.runtime.set_voice_listening(false))
+    Json(state.runtime.stop_voice_listening().await)
 }
 
 async fn post_voice_transcript_handler(
@@ -517,8 +525,14 @@ async fn post_voice_transcript_handler(
 
 async fn post_approvals_test_handler(
     State(state): State<Arc<ApiState>>,
+    body: Option<Json<TestApprovalRequest>>,
 ) -> Json<TestApprovalResponse> {
-    Json(state.runtime.create_test_approval_challenge())
+    let category = body.and_then(|Json(b)| b.category);
+    Json(
+        state
+            .runtime
+            .create_test_approval_challenge_for_category(category.as_deref()),
+    )
 }
 
 async fn post_approvals_attest_handler(
@@ -599,7 +613,7 @@ async fn post_command_handler(
 }
 
 async fn post_stop_handler(State(state): State<Arc<ApiState>>) -> Json<StopResponse> {
-    Json(state.runtime.emergency_stop())
+    Json(state.runtime.emergency_stop_async().await)
 }
 
 /// Dual-protocol live event stream: upgrades to WebSocket when `Upgrade: websocket` is
@@ -1362,6 +1376,7 @@ mod tests {
                     brain: "account:agy".to_owned(),
                     model: None,
                     base_url: None,
+                    tos_opt_in: None,
                 })
                 .expect("ser"),
             ))

@@ -9,6 +9,7 @@ pub mod grounding;
 pub mod instant;
 pub mod live_wiring;
 pub mod recipes;
+pub mod voice_bridge;
 
 use std::io;
 use std::net::SocketAddr;
@@ -34,8 +35,8 @@ use symbiosis_providers::{ProviderProfile, builtin_provider_catalog};
 use thiserror::Error;
 
 pub use bridge::{
-    BridgeDiscoveryGuard, build_discovery, default_bridge_path, default_config_dir,
-    generate_bearer_token, read_bridge_discovery, write_bridge_discovery,
+    BridgeDiscoveryGuard, build_discovery, build_discovery_with_approval_key, default_bridge_path,
+    default_config_dir, generate_bearer_token, read_bridge_discovery, write_bridge_discovery,
 };
 pub use config::{
     CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
@@ -56,14 +57,18 @@ pub use grounding::{
 };
 pub use instant::{InstantCommand, InstantMatch, InstantMatcher};
 pub use live_wiring::{
-    LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind, SupervisorWatchdogHandle, WiringError,
-    build_configured_orchestrator, build_configured_orchestrator_with_auto_accounts,
-    build_live_decider, build_live_planner, build_live_planner_with_auto_accounts, run_live_broker,
-    shutdown_signal,
+    BrokerLiveExecutionHook, LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind,
+    SupervisorWatchdogHandle, WiringError, build_configured_orchestrator,
+    build_configured_orchestrator_with_auto_accounts, build_live_decider, build_live_planner,
+    build_live_planner_with_auto_accounts, run_live_broker, shutdown_signal,
 };
 pub use recipes::{
     AxRecipe, DEFAULT_MAX_RECIPE_DRIFTS, DEFAULT_RECIPE_CAPACITY, RecipeDriftError, RecipeKey,
     RecipeReplayOutcome, RecipeStep, RecipeStore,
+};
+pub use voice_bridge::{
+    LiveVoiceBridge, dispatch_voice_event_to_runtime, map_api_input_mode, map_api_voice_mode,
+    waveform_f32_to_u8,
 };
 
 /// Configuration for the Symbiosis broker daemon.
@@ -157,6 +162,7 @@ impl BoundLoopbackServer {
             .with_graceful_shutdown(shutdown)
             .await;
 
+        let _ = runtime.stop_voice_listening().await;
         if let Err(err) = runtime.flush_replay_metadata() {
             tracing::warn!(error = %err, "failed to flush Replay Timeline metadata on shutdown");
         }
@@ -375,7 +381,11 @@ impl<D: DesktopDriver> Broker<D> {
     ) -> io::Result<BoundLoopbackServer> {
         let listener = tokio::net::TcpListener::bind(self.loopback_addr()).await?;
         let addr = listener.local_addr()?;
-        let discovery = build_discovery(addr.port(), &self.config.bearer_token);
+        let discovery = build_discovery_with_approval_key(
+            addr.port(),
+            &self.config.bearer_token,
+            Some(self.runtime.approval_ipc_secret().to_hex()),
+        );
         let bridge_guard = match bridge_path {
             Some(path) => Some(write_bridge_discovery(&path, &discovery)?),
             None => None,

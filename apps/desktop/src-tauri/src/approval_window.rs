@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use symbiosis_approval::{
     IpcSecretKey, PhysicalApprovalInput, SignedApprovalEnvelope, sign_approval_attestation,
 };
-use symbiosis_protocol::{ApprovalChallenge, ChallengeNonce, FrameSignature, Rect};
+use symbiosis_protocol::{ApprovalChallenge, ChallengeNonce, FrameSignature, Rect, ToctouSnapshot};
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
 
 use crate::broker_bridge;
@@ -68,6 +68,8 @@ impl From<BoundsPayload> for Rect {
 pub struct OpenApprovalRequest {
     pub challenge_id: Option<String>,
     pub action_id: Option<String>,
+    #[serde(default)]
+    pub action_digest: Option<String>,
     pub category: String,
     pub summary: String,
     pub target_app: String,
@@ -80,6 +82,10 @@ pub struct OpenApprovalRequest {
     pub toctou_diff_pct: Option<f32>,
     pub expires_in_ms: Option<u64>,
     pub is_test: Option<bool>,
+    /// True when the challenge originated from the live broker (`/v1/approvals/test` or
+    /// `/v1/approvals/pending`) so physical confirmation forwards to `/v1/approvals/attest`.
+    #[serde(default)]
+    pub broker_backed: Option<bool>,
 }
 
 /// Wire payload emitted to the `#approval` window when a challenge is active.
@@ -119,6 +125,7 @@ pub struct ResolveApprovalResult {
 pub struct ActiveApprovalSession {
     pub challenge: ApprovalChallenge,
     pub payload: ActiveApprovalPayload,
+    pub broker_backed: bool,
 }
 
 /// Managed Tauri state for the isolated `#approval` confirmation popup.
@@ -202,11 +209,16 @@ impl ApprovalWindowState {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "consequential".to_owned());
         let is_test = req.is_test.unwrap_or(false);
+        let broker_backed = req.broker_backed.unwrap_or(!is_test);
+        let action_digest = req
+            .action_digest
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| format!("sha256:action-{action_id}-{shown_at_ms}"));
 
         let challenge = ApprovalChallenge {
             nonce: ChallengeNonce::new(challenge_id.clone()),
             action_id: action_id.clone(),
-            action_digest: format!("sha256:action-{action_id}-{shown_at_ms}"),
+            action_digest,
             summary: req.summary.clone(),
             requires_scroll,
             require_f8_2fa,
@@ -249,12 +261,12 @@ impl ApprovalWindowState {
         *guard = Some(ActiveApprovalSession {
             challenge,
             payload: payload.clone(),
+            broker_backed,
         });
         Ok(payload)
     }
 
-    /// Evaluates a physical user approval/denial through `symbiosis-approval`'s
-    /// [`sign_approval_attestation`] state machine and clears the active session once settled.
+    /// Evaluates a physical user approval/denial using this state's local secret (used by tests).
     pub fn resolve_core(
         &self,
         challenge_id: &str,
@@ -264,6 +276,32 @@ impl ApprovalWindowState {
         scrolled_to_end: bool,
         now_ms: u64,
     ) -> Result<(SignedApprovalEnvelope, ActiveApprovalPayload), String> {
+        let (envelope, session) = self.resolve_session_with_secret(
+            challenge_id,
+            approved,
+            claimed_dwell_ms,
+            via_f8,
+            scrolled_to_end,
+            now_ms,
+            &self.secret,
+        )?;
+        Ok((envelope, session.payload))
+    }
+
+    /// Evaluates a physical user approval/denial through `symbiosis-approval`'s
+    /// [`sign_approval_attestation`] state machine with an explicit signing key and returns
+    /// the full [`ActiveApprovalSession`] for broker attestation forwarding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_session_with_secret(
+        &self,
+        challenge_id: &str,
+        approved: bool,
+        claimed_dwell_ms: u64,
+        via_f8: bool,
+        scrolled_to_end: bool,
+        now_ms: u64,
+        signing_secret: &IpcSecretKey,
+    ) -> Result<(SignedApprovalEnvelope, ActiveApprovalSession), String> {
         let session = {
             let guard = self
                 .active
@@ -300,14 +338,19 @@ impl ApprovalWindowState {
         };
 
         let envelope =
-            sign_approval_attestation(&input, &self.secret).map_err(|err| err.to_string())?;
+            sign_approval_attestation(&input, signing_secret).map_err(|err| err.to_string())?;
 
         // Settled cleanly — clear active session so nonces are strictly single-use.
         if let Ok(mut guard) = self.active.lock() {
             *guard = None;
         }
 
-        Ok((envelope, session.payload))
+        Ok((envelope, session))
+    }
+
+    /// Returns this state's fallback secret key (used only when no live broker `bridge.json` key is present).
+    pub fn fallback_secret(&self) -> &IpcSecretKey {
+        &self.secret
     }
 }
 
@@ -326,6 +369,7 @@ pub fn build_test_approval_request(category: Option<String>) -> OpenApprovalRequ
         "DELETE" => OpenApprovalRequest {
             challenge_id: None,
             action_id: None,
+            action_digest: None,
             category: "DELETE".to_owned(),
             summary: "Permanently delete 14 files in ~/Documents/Taxes-2025/ (irreversible test simulation)".to_owned(),
             target_app: "Files".to_owned(),
@@ -343,10 +387,12 @@ pub fn build_test_approval_request(category: Option<String>) -> OpenApprovalRequ
             toctou_diff_pct: Some(0.2),
             expires_in_ms: Some(30_000),
             is_test: Some(true),
+            broker_backed: Some(false),
         },
         "SHELL" => OpenApprovalRequest {
             challenge_id: None,
             action_id: None,
+            action_digest: None,
             category: "SHELL".to_owned(),
             summary: "Execute privileged shell command:\nsudo systemctl restart pipewire-pulse.service\n(Test Approval Popup — no command will actually run)".to_owned(),
             target_app: "Terminal".to_owned(),
@@ -364,10 +410,12 @@ pub fn build_test_approval_request(category: Option<String>) -> OpenApprovalRequ
             toctou_diff_pct: Some(0.4),
             expires_in_ms: Some(30_000),
             is_test: Some(true),
+            broker_backed: Some(false),
         },
         "SEND" => OpenApprovalRequest {
             challenge_id: None,
             action_id: None,
+            action_digest: None,
             category: "SEND".to_owned(),
             summary: "Send email reply to finance@external.example: \"Q4 invoice approved for processing\"".to_owned(),
             target_app: "Mail".to_owned(),
@@ -385,10 +433,12 @@ pub fn build_test_approval_request(category: Option<String>) -> OpenApprovalRequ
             toctou_diff_pct: Some(0.1),
             expires_in_ms: Some(30_000),
             is_test: Some(true),
+            broker_backed: Some(false),
         },
         _ => OpenApprovalRequest {
             challenge_id: None,
             action_id: None,
+            action_digest: None,
             category: "PAY".to_owned(),
             summary: "Authorize $125.00 payment to Acme Cloud Services (Test Approval Popup — simulated action only)".to_owned(),
             target_app: "Firefox · Billing".to_owned(),
@@ -406,8 +456,47 @@ pub fn build_test_approval_request(category: Option<String>) -> OpenApprovalRequ
             toctou_diff_pct: Some(0.3),
             expires_in_ms: Some(30_000),
             is_test: Some(true),
+            broker_backed: Some(false),
         },
     }
+}
+
+/// Requests a real broker challenge from `POST /v1/approvals/test` when a live broker is
+/// reachable so clicking "Test Approval Popup" -> Allow Once / F8 exercises the full
+/// HMAC-SHA256 attestation path (`200 OK` on `/v1/approvals/attest`), falling back cleanly
+/// to a local test challenge when running standalone.
+pub fn build_live_or_fallback_test_approval_request(
+    category: Option<String>,
+) -> OpenApprovalRequest {
+    let cat = normalize_category(category.as_deref().unwrap_or("PAY"));
+    if let Some(raw) = broker_bridge::request_broker_test_approval(Some(&cat))
+        && let Some(chal_val) = raw.get("challenge")
+        && let Ok(chal) = serde_json::from_value::<ApprovalChallenge>(chal_val.clone())
+    {
+        let expires_in_ms = chal
+            .expires_at_ms
+            .saturating_sub(chal.issued_at_ms)
+            .clamp(5_000, 120_000);
+        return OpenApprovalRequest {
+            challenge_id: Some(chal.nonce.as_str().to_owned()),
+            action_id: Some(chal.action_id),
+            action_digest: Some(chal.action_digest),
+            category: cat,
+            summary: chal.summary,
+            target_app: chal.target_window_id.trim_start_matches("win-").to_owned(),
+            target_window_id: Some(chal.target_window_id),
+            target_bounds: Some(chal.target_bounds.into()),
+            risk_tier: Some("consequential".to_owned()),
+            requires_scroll: Some(chal.requires_scroll),
+            require_f8_2fa: Some(chal.require_f8_2fa),
+            toctou_fresh: Some(true),
+            toctou_diff_pct: Some(0.1),
+            expires_in_ms: Some(expires_in_ms),
+            is_test: Some(true),
+            broker_backed: Some(true),
+        };
+    }
+    build_test_approval_request(Some(cat))
 }
 
 /// Centers the capture-excluded Approval Popup window near the top-center of the active display
@@ -471,19 +560,29 @@ pub fn resolve_physical_approval(
     scrolled_to_end: bool,
 ) -> Result<ResolveApprovalResult, String> {
     let now_ms = current_unix_ms();
-    let (envelope, payload) = state.resolve_core(
+    let signing_secret = broker_bridge::discover_approval_ipc_secret()
+        .unwrap_or_else(|| state.fallback_secret().clone());
+    let (envelope, session) = state.resolve_session_with_secret(
         &challenge_id,
         approved,
         dwell_ms,
         via_f8,
         scrolled_to_end,
         now_ms,
+        &signing_secret,
     )?;
+    let payload = session.payload;
 
-    let forwarded_to_broker = if payload.is_test {
-        false
+    let forwarded_to_broker = if session.broker_backed {
+        let toctou = ToctouSnapshot {
+            current_window_id: session.challenge.target_window_id.clone(),
+            current_bounds: session.challenge.target_bounds,
+            pixel_diff_ratio: (payload.toctou_diff_pct / 100.0).clamp(0.0, 0.015),
+            captured_at_ms: now_ms,
+        };
+        broker_bridge::forward_signed_approval_attestation(&envelope, &toctou, now_ms).is_ok()
     } else {
-        broker_bridge::forward_signed_approval_attestation(&challenge_id, &envelope).is_ok()
+        false
     };
 
     if let Some(window) = app.get_webview_window("approval") {

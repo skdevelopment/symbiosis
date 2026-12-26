@@ -2772,6 +2772,20 @@ impl<D: DesktopDriver> Orchestrator<D> {
             latency: ledger.clone(),
         };
         turn_replay.push(record.clone());
+        self.runtime.record_replay_step(symbiosis_api::ReplayStep {
+            epoch: record.epoch,
+            action_id: record.action_id.clone(),
+            timestamp_ms: record.timestamp_ms,
+            app: record.app_name.clone(),
+            surface: record.surface,
+            action_summary: record.action_summary.clone(),
+            grounding_tier: record.grounding_tier.clone(),
+            risk_tier: record.risk_tier,
+            safety_verdict: record.safety_verdict.clone(),
+            masked_password_boxes: record.masked_password_boxes,
+            status: record.status.clone(),
+            latency: record.latency.to_api_breakdown(),
+        });
         self.replay_timeline.push(record);
     }
 

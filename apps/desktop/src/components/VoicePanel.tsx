@@ -277,9 +277,16 @@ export function VoicePanel({
             </div>
             <p className={`text-xs ${muted}`}>
               {mic.micActive
-                ? `Active input: ${mic.deviceLabel ?? "System Microphone"} — speak now to watch the bars react!`
-                : "Click Test Microphone to verify your USB or built-in mic is live."}
+                ? `Active input: ${mic.deviceLabel ?? voiceState.mic_device ?? "System Microphone"} — speak now to watch the bars react!`
+                : voiceState.mic_status
+                  ? voiceState.mic_status
+                  : "Click Test Microphone to verify your USB or built-in mic is live."}
             </p>
+            {voiceState.stt_hint && (
+              <p className={`text-[11px] ${muted}`}>
+                <strong>STT Readiness:</strong> {voiceState.stt_hint}
+              </p>
+            )}
           </div>
 
           <div className="flex items-center gap-2">

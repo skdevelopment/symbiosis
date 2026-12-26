@@ -178,10 +178,11 @@ export function App() {
     let cancelled = false;
 
     void (async () => {
-      const [snapshot, accs, safety, pendingActive] = await Promise.all([
+      const [snapshot, accs, safety, voiceStatus, pendingActive] = await Promise.all([
         brokerClient.connect(),
         brokerClient.listProviderAccounts(),
         brokerClient.getSafetySettings(),
+        brokerClient.getVoiceStatus(),
         brokerClient.getActiveApproval(),
       ]);
       if (cancelled) return;
@@ -189,10 +190,10 @@ export function App() {
       setBrokerPort(snapshot.connection?.port ?? null);
       setMode(safety.mode ?? snapshot.status.mode);
       setSurface(snapshot.status.surface);
-      setVoiceState((prev) => ({
-        ...prev,
-        listening: snapshot.status.voice.listening,
-      }));
+      setVoiceState({
+        ...voiceStatus,
+        listening: snapshot.live ? voiceStatus.listening : snapshot.status.voice.listening,
+      });
       setWaveformBars(snapshot.status.dynamic_island.waveform_bars);
       setStatusText(snapshot.status.dynamic_island.status_text);
       setTheme((prev) => fromWireThemeSpec(snapshot.status.theme, prev.secondaryHex));
@@ -297,7 +298,22 @@ export function App() {
       unsubscribe = brokerClient.subscribeEvents((evt) => {
         if (evt.stream_event === "waveform") {
           setWaveformBars(evt.levels);
-          setVoiceState((prev) => ({ ...prev, listening: evt.voice_active }));
+          setVoiceState((prev) => ({ ...prev, listening: prev.listening || evt.voice_active }));
+        } else if (evt.stream_event === "transcript") {
+          setVoiceState((prev) => ({
+            ...prev,
+            last_transcript: evt.text,
+            status: `Heard: ${evt.text}`,
+          }));
+          setStatusText(`Heard: ${evt.text}`);
+          pushStreamEvent(
+            evt.is_final ? "voice" : "hearing",
+            `${evt.is_final ? "Heard" : "Hearing"}: "${evt.text}"`,
+            "accent"
+          );
+          if (evt.is_final) {
+            void brokerClient.fetchReplay().then(setReplay);
+          }
         } else if (evt.stream_event === "island_updated") {
           setMode(evt.island.mode);
           setSurface(evt.island.surface);
@@ -312,12 +328,44 @@ export function App() {
         } else if (evt.stream_event === "theme_updated") {
           setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
           pushStreamEvent("theme", `Synced preset '${evt.theme.preset}'`, "accent");
+        } else if (evt.stream_event === "safety_policy_updated") {
+          const uiMode: OperatingMode =
+            evt.safety.mode === "guide"
+              ? "assist"
+              : evt.safety.mode === "dry_run"
+                ? "observe"
+                : evt.safety.mode === "confirm_risky"
+                  ? "confirm_risky"
+                  : "hands_free_auto";
+          setMode(uiMode);
+          setSafetySettings({
+            mode: uiMode,
+            confirm_outbound_messages: evt.safety.confirm_send,
+            confirm_new_recipients: evt.safety.confirm_new_recipient,
+            confirm_system_settings: evt.safety.confirm_system_settings,
+            locked_protections: { delete: true, pay: true, shell: true, credentials: true },
+          });
+        } else if (evt.stream_event === "account_selected") {
+          pushStreamEvent("account", `Active brain: ${evt.provider_name}`, "accent");
+          void brokerClient.listProviderAccounts().then(setAccounts);
         } else if (evt.stream_event === "safety_verdict") {
           pushStreamEvent(
             "safety",
             `${evt.action_id} (${evt.risk_tier}): ${evt.reasons[0] ?? "evaluated"}`,
             !evt.allowed ? "danger" : evt.requires_human_approval ? "warn" : "accent"
           );
+        } else if (evt.stream_event === "session") {
+          const inner = evt.event;
+          if (inner.type === "action_executed") {
+            void brokerClient.fetchReplay().then(setReplay);
+            void brokerClient.fetchPendingApprovals().then(setApprovals);
+          } else if (inner.type === "approval_requested") {
+            void brokerClient.fetchPendingApprovals().then(setApprovals);
+          } else if (inner.type === "preempted") {
+            setMode("preempted");
+            setVoiceState((prev) => ({ ...prev, listening: false }));
+            setStatusText("Stopped · Emergency Stop");
+          }
         } else if (evt.stream_event === "connected") {
           setMode(evt.mode);
           setTheme((prev) => fromWireThemeSpec(evt.theme, prev.secondaryHex));
@@ -407,14 +455,18 @@ export function App() {
 
   const handleOpenPendingApproval = async (item: PendingApprovalView) => {
     const challenge = await brokerClient.openApprovalPopup({
+      challenge_id: item.nonce,
       action_id: item.action_id,
+      action_digest: item.action_digest,
       category: inferCategoryFromSummary(item.summary),
       summary: item.summary,
       target_app: item.target_window_id.replace(/^win-/, ""),
       target_window_id: item.target_window_id,
+      target_bounds: item.target_bounds,
       requires_scroll: item.requires_scroll,
       require_f8_2fa: item.require_f8_2fa,
       is_test: false,
+      broker_backed: true,
     });
     if (!isTauriRuntime()) {
       setActiveApproval(challenge);
@@ -474,7 +526,27 @@ export function App() {
   };
 
   const handleSubmitVoiceTranscript = async (transcript: string) => {
-    await handleSubmitCommand(transcript, "Desktop");
+    setVoiceState((prev) => ({
+      ...prev,
+      last_transcript: transcript,
+      status: `Heard: ${transcript}`,
+    }));
+    const res = await brokerClient.submitVoiceTranscript(transcript, "Desktop");
+    setStatusText(res.verdict);
+    const [nextReplay, nextApprovals] = await Promise.all([
+      brokerClient.fetchReplay(),
+      brokerClient.fetchPendingApprovals(),
+    ]);
+    setReplay(nextReplay);
+    setApprovals(nextApprovals);
+    if (res.requires_human_approval) {
+      const pendingItem =
+        nextApprovals.pending.find((p) => p.action_id === res.action_id) ??
+        nextApprovals.pending[nextApprovals.pending.length - 1];
+      if (pendingItem) {
+        await handleOpenPendingApproval(pendingItem);
+      }
+    }
   };
 
   const handleTriggerWorkflow = async (wf: WorkflowDefinition) => {

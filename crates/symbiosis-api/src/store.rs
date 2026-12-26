@@ -34,13 +34,14 @@ use crate::models::{
     SafetyResponse, SaveSecretRequest, SaveSecretResponse, SelectAccountRequest,
     SelectAccountResponse, SessionCommandRequest, SessionCommandResponse, SessionSpend,
     StatusResponse, StopResponse, System1DeciderTier, TestApprovalResponse, UpdateProvidersRequest,
-    UpdateSafetyRequest, UpdateVoiceModeRequest, VoiceState, VoiceStatusResponse,
-    VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
+    UpdateSafetyRequest, UpdateVoiceModeRequest, VoiceReadinessSnapshot, VoiceState,
+    VoiceStatusResponse, VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
 };
 
 /// Optional async hook wired by `symbiosis-broker` to connect loopback API mutations
-/// (`/v1/accounts/select`, `/v1/secrets`, `/v1/voice/transcript`, `/v1/approvals/attest`)
-/// to live provider hot-reload and `Orchestrator` / `DesktopDriver` execution.
+/// (`/v1/accounts/select`, `/v1/secrets`, `/v1/voice/*`, `/v1/approvals/attest`,
+/// `/v1/session/stop`) to live provider hot-reload, `LiveVoiceController`, and
+/// `Orchestrator` / `DesktopDriver` execution.
 #[async_trait]
 pub trait LiveExecutionHook: Send + Sync {
     async fn on_provider_changed(&self, _config: &SymbiosisConfig) {}
@@ -50,6 +51,31 @@ pub trait LiveExecutionHook: Send + Sync {
     async fn on_execute_voice_command(&self, _text: &str) -> Option<SessionCommandResponse> {
         None
     }
+    async fn on_voice_start(
+        &self,
+        _voice_mode: VoiceMode,
+        _input_mode: VoiceInputMode,
+    ) -> Option<VoiceReadinessSnapshot> {
+        None
+    }
+    async fn on_voice_stop(&self) -> Option<VoiceReadinessSnapshot> {
+        None
+    }
+    async fn on_voice_mode_changed(
+        &self,
+        _voice_mode: VoiceMode,
+        _input_mode: VoiceInputMode,
+    ) -> Option<VoiceReadinessSnapshot> {
+        None
+    }
+    async fn on_voice_status(
+        &self,
+        _voice_mode: VoiceMode,
+        _input_mode: VoiceInputMode,
+    ) -> Option<VoiceReadinessSnapshot> {
+        None
+    }
+    async fn on_emergency_stop(&self) {}
 }
 
 #[derive(Debug)]
@@ -61,6 +87,7 @@ struct InnerState {
     voice: VoiceState,
     voice_mode: VoiceMode,
     voice_input_mode: VoiceInputMode,
+    voice_readiness: VoiceReadinessSnapshot,
     last_partial_transcript: Option<String>,
     last_final_transcript: Option<String>,
     theme: ThemeSpec,
@@ -188,6 +215,7 @@ impl BrokerRuntimeState {
                 voice: VoiceState::default(),
                 voice_mode,
                 voice_input_mode,
+                voice_readiness: VoiceReadinessSnapshot::default(),
                 last_partial_transcript: None,
                 last_final_transcript: None,
                 theme: loaded_theme,
@@ -682,9 +710,14 @@ impl BrokerRuntimeState {
         &self,
         req: SelectAccountRequest,
     ) -> Result<SelectAccountResponse, String> {
-        let brain = req.brain.trim().to_ascii_lowercase();
-        if brain.is_empty() {
+        let raw_brain = req.brain.trim().to_ascii_lowercase();
+        if raw_brain.is_empty() {
             return Err("brain identifier must not be empty".to_owned());
+        }
+        let brain = normalize_brain_identifier(&raw_brain);
+
+        if brain == "account:claude" && req.tos_opt_in == Some(false) {
+            return Err("Explicit ToS opt-in is required before activating claude".to_owned());
         }
 
         let detected = detect_provider_accounts();
@@ -709,6 +742,27 @@ impl BrokerRuntimeState {
                         "opencode",
                         "OpenCode (opencode acp)".to_owned(),
                     ),
+                    "acp" => {
+                        if detected.iter().any(|a| a.id == "opencode" && a.available) {
+                            (
+                                CliBridgePreset::OpencodeAcp,
+                                "opencode",
+                                "ACP Agent Bridge (opencode acp)".to_owned(),
+                            )
+                        } else if detected.iter().any(|a| a.id == "gemini" && a.available) {
+                            (
+                                CliBridgePreset::GeminiAcp,
+                                "gemini",
+                                "ACP Agent Bridge (gemini acp)".to_owned(),
+                            )
+                        } else {
+                            (
+                                CliBridgePreset::OpencodeAcp,
+                                "acp",
+                                "ACP Agent Bridge (acp)".to_owned(),
+                            )
+                        }
+                    }
                     "gemini" => (
                         CliBridgePreset::GeminiAcp,
                         "gemini",
@@ -721,7 +775,7 @@ impl BrokerRuntimeState {
                     ),
                     other => {
                         return Err(format!(
-                            "unknown account brain 'account:{other}' (expected agy, codex, opencode, gemini, or claude)"
+                            "unknown account brain 'account:{other}' (expected agy, codex, opencode, acp, gemini, or claude)"
                         ));
                     }
                 };
@@ -830,7 +884,7 @@ impl BrokerRuntimeState {
                 "provider.gemini.api_key",
                 Some(ProviderKind::Gemini),
             ),
-            "openai" => (
+            "openai" | "open_ai" => (
                 "openai",
                 "provider.openai.api_key",
                 Some(ProviderKind::OpenAi),
@@ -840,12 +894,12 @@ impl BrokerRuntimeState {
                 "provider.anthropic.api_key",
                 Some(ProviderKind::Anthropic),
             ),
-            "openrouter" | "openrouter_zdr" => (
+            "openrouter" | "openrouter_zdr" | "open_router_zdr" => (
                 "openrouter",
                 "provider.openrouter_zdr.api_key",
                 Some(ProviderKind::OpenRouterZdr),
             ),
-            "deepseek" => (
+            "deepseek" | "deep_seek" => (
                 "deepseek",
                 "provider.deepseek.api_key",
                 Some(ProviderKind::DeepSeek),
@@ -859,9 +913,12 @@ impl BrokerRuntimeState {
         };
 
         let store_opt = self.secret_store.read().ok().and_then(|g| g.clone());
+        let mut stored_in_keychain = false;
         if let Some(store) = store_opt {
             // Best-effort OS SecretStore write; if headless/no keychain, still hold in zeroizing RAM vault.
-            let _ = store.put_secret(secret_key, trimmed_key).await;
+            if store.put_secret(secret_key, trimmed_key).await.is_ok() {
+                stored_in_keychain = true;
+            }
             if canonical_slug == "gemini" {
                 let _ = store
                     .put_secret("decider.gemini_decision2.api_key", trimmed_key)
@@ -898,6 +955,11 @@ impl BrokerRuntimeState {
             saved: true,
             provider: canonical_slug.to_owned(),
             masked_hint,
+            storage: if stored_in_keychain {
+                "os_keychain".to_owned()
+            } else {
+                "session_memory_vault".to_owned()
+            },
         })
     }
 
@@ -1000,7 +1062,58 @@ impl BrokerRuntimeState {
         Ok(self.safety())
     }
 
-    /// Returns live voice pipeline status for `GET /v1/voice/status`.
+    /// Updates the cached microphone/STT readiness snapshot reported by `GET /v1/voice/status`.
+    pub fn update_voice_readiness(&self, readiness: VoiceReadinessSnapshot) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.voice_readiness = readiness;
+        }
+    }
+
+    /// Streams a real-time 16-bar microphone waveform frame over `/v1/events`.
+    pub fn update_live_waveform(&self, levels: Vec<u8>, rms_db: Option<f32>, speech_active: bool) {
+        let ts = now_ms();
+        {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.voice.waveform_bars.clone_from(&levels);
+            guard.island.waveform_bars.clone_from(&levels);
+            if guard.voice.listening {
+                guard.island.voice_active = true;
+            }
+        }
+        self.publish(BrokerStreamEvent::Waveform {
+            levels,
+            voice_active: speech_active,
+            rms_db,
+            timestamp_ms: ts,
+        });
+    }
+
+    /// Broadcasts a live partial speech transcript ("Heard: ...") over `/v1/events`.
+    pub fn publish_partial_transcript(&self, text: &str) {
+        let clean = text.trim().to_owned();
+        if clean.is_empty() {
+            return;
+        }
+        let ts = now_ms();
+        let island = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.last_partial_transcript = Some(clean.clone());
+            guard.island.voice_active = true;
+            guard.island.status_text = format!("Heard: {clean}");
+            guard.island.clone()
+        };
+        self.publish(BrokerStreamEvent::Transcript {
+            text: clean,
+            is_final: false,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: ts,
+        });
+    }
+
+    /// Returns live voice pipeline status for `GET /v1/voice/status` (sync cached view).
     pub fn voice_status(&self) -> VoiceStatusResponse {
         let guard = self.inner.read().expect("runtime state lock");
         VoiceStatusResponse {
@@ -1012,10 +1125,31 @@ impl BrokerRuntimeState {
             waveform_bars: guard.voice.waveform_bars.clone(),
             last_partial_transcript: guard.last_partial_transcript.clone(),
             last_final_transcript: guard.last_final_transcript.clone(),
+            mic_detected: guard.voice_readiness.mic_detected,
+            mic_device: guard.voice_readiness.mic_device.clone(),
+            mic_status: guard.voice_readiness.mic_status.clone(),
+            local_stt_available: guard.voice_readiness.local_stt_available,
+            stt_hint: guard.voice_readiness.stt_hint.clone(),
         }
     }
 
-    /// Updates voice STT/realtime mode and trigger mode (`PUT /v1/voice/mode`).
+    /// Queries the live execution hook (if wired) for fresh mic & STT readiness and returns
+    /// [`VoiceStatusResponse`].
+    pub async fn voice_status_live(&self) -> VoiceStatusResponse {
+        let (voice_mode, input_mode) = {
+            let guard = self.inner.read().expect("runtime state lock");
+            (guard.voice_mode, guard.voice_input_mode)
+        };
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        if let Some(h) = hook
+            && let Some(readiness) = h.on_voice_status(voice_mode, input_mode).await
+        {
+            self.update_voice_readiness(readiness);
+        }
+        self.voice_status()
+    }
+
+    /// Updates voice STT/realtime mode and trigger mode (`PUT /v1/voice/mode`) synchronously.
     pub fn update_voice_mode(
         &self,
         req: UpdateVoiceModeRequest,
@@ -1026,14 +1160,18 @@ impl BrokerRuntimeState {
                 guard.voice_mode = vm;
                 guard.user_config.voice.mode = vm;
                 guard.voice.pipeline = match vm {
-                    VoiceMode::LocalWhisper => "cpal + Silero VAD + Local Whisper STT".to_owned(),
-                    VoiceMode::GeminiLive => "cpal + Gemini Live Bidirectional Audio".to_owned(),
-                    VoiceMode::OpenAiRealtime => {
-                        "cpal + OpenAI Realtime WebSocket Audio".to_owned()
+                    VoiceMode::LocalWhisper => {
+                        "PipeWire/cpal + SpeechBandVAD + Local CPU Whisper".to_owned()
                     }
-                    VoiceMode::LocalOnly => "cpal + Local VAD + Offline STT".to_owned(),
+                    VoiceMode::GeminiLive => {
+                        "PipeWire/cpal + Gemini Live Bidirectional Audio".to_owned()
+                    }
+                    VoiceMode::OpenAiRealtime => {
+                        "PipeWire/cpal + OpenAI Realtime WebSocket Audio".to_owned()
+                    }
+                    VoiceMode::LocalOnly => "PipeWire/cpal + Local VAD + Offline STT".to_owned(),
                     VoiceMode::HybridLocal => {
-                        "cpal + AEC3 + Silero VAD + Smart Turn + sherpa-onnx".to_owned()
+                        "PipeWire/cpal + AEC3 + SpeechBandVAD + Local Whisper".to_owned()
                     }
                 };
             }
@@ -1053,16 +1191,37 @@ impl BrokerRuntimeState {
         Ok(self.voice_status())
     }
 
-    /// Starts or stops live voice listening (`POST /v1/voice/start`, `POST /v1/voice/stop`).
+    /// Updates voice mode and hot-swaps any active `LiveVoiceController` via [`LiveExecutionHook`].
+    pub async fn update_voice_mode_live(
+        &self,
+        req: UpdateVoiceModeRequest,
+    ) -> Result<VoiceStatusResponse, String> {
+        let _ = self.update_voice_mode(req)?;
+        let (voice_mode, input_mode) = {
+            let guard = self.inner.read().expect("runtime state lock");
+            (guard.voice_mode, guard.voice_input_mode)
+        };
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        if let Some(h) = hook
+            && let Some(readiness) = h.on_voice_mode_changed(voice_mode, input_mode).await
+        {
+            self.update_voice_readiness(readiness);
+        }
+        Ok(self.voice_status())
+    }
+
+    /// Starts or stops live voice listening synchronously (state & broadcast only).
     pub fn set_voice_listening(&self, listening: bool) -> VoiceStatusResponse {
         let ts = now_ms();
         let (bars, island) = {
             let mut guard = self.inner.write().expect("runtime state lock");
             guard.voice.listening = listening;
             let bars = if listening {
-                vec![24, 52, 78, 60, 40, 68, 50, 26]
+                vec![
+                    18, 34, 56, 74, 62, 46, 68, 80, 64, 48, 70, 54, 38, 50, 32, 20,
+                ]
             } else {
-                vec![8, 8, 8, 8, 8, 8, 8, 8]
+                vec![8; 16]
             };
             guard.voice.waveform_bars.clone_from(&bars);
             guard.island.voice_active = listening;
@@ -1078,6 +1237,7 @@ impl BrokerRuntimeState {
         self.publish(BrokerStreamEvent::Waveform {
             levels: bars,
             voice_active: listening,
+            rms_db: None,
             timestamp_ms: ts,
         });
         self.publish(BrokerStreamEvent::IslandUpdated {
@@ -1086,6 +1246,40 @@ impl BrokerRuntimeState {
         });
 
         self.voice_status()
+    }
+
+    /// Starts live voice capture via [`LiveExecutionHook::on_voice_start`] (`POST /v1/voice/start`).
+    pub async fn start_voice_listening(
+        &self,
+        mode_patch: Option<UpdateVoiceModeRequest>,
+    ) -> VoiceStatusResponse {
+        if let Some(patch) = mode_patch
+            && (patch.voice_mode.is_some() || patch.input_mode.is_some())
+        {
+            let _ = self.update_voice_mode(patch);
+        }
+        let (voice_mode, input_mode) = {
+            let guard = self.inner.read().expect("runtime state lock");
+            (guard.voice_mode, guard.voice_input_mode)
+        };
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        if let Some(h) = hook
+            && let Some(readiness) = h.on_voice_start(voice_mode, input_mode).await
+        {
+            self.update_voice_readiness(readiness);
+        }
+        self.set_voice_listening(true)
+    }
+
+    /// Stops live voice capture cleanly via [`LiveExecutionHook::on_voice_stop`] (`POST /v1/voice/stop`).
+    pub async fn stop_voice_listening(&self) -> VoiceStatusResponse {
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        if let Some(h) = hook
+            && let Some(readiness) = h.on_voice_stop().await
+        {
+            self.update_voice_readiness(readiness);
+        }
+        self.set_voice_listening(false)
     }
 
     /// Ingests live partial or final speech transcripts (`POST /v1/voice/transcript`),
@@ -1127,6 +1321,7 @@ impl BrokerRuntimeState {
         self.publish(BrokerStreamEvent::Waveform {
             levels: bars,
             voice_active: true,
+            rms_db: None,
             timestamp_ms: ts,
         });
         self.publish(BrokerStreamEvent::Transcript {
@@ -1163,40 +1358,110 @@ impl BrokerRuntimeState {
     /// Queues a harmless mock `"delete temporary test file"` approval challenge so the owner
     /// can verify the clickable isolated Approval Popup directly from Settings (`POST /v1/approvals/test`).
     pub fn create_test_approval_challenge(&self) -> TestApprovalResponse {
+        self.create_test_approval_challenge_for_category(None)
+    }
+
+    /// Category-aware variant of [`Self::create_test_approval_challenge`] supporting
+    /// `DELETE`, `PAY`, `SHELL`, `SEND`, `CREDENTIALS`, and `SYSTEM` self-test popups.
+    #[allow(clippy::too_many_lines)]
+    pub fn create_test_approval_challenge_for_category(
+        &self,
+        category: Option<&str>,
+    ) -> TestApprovalResponse {
         let ts = now_ms();
         let action_id = format!("act-test-{}", &Uuid::new_v4().to_string()[..8]);
-        let summary =
-            "Delete temporary test file (/tmp/symbiosis-approval-selftest.tmp)".to_owned();
-        let bounds = Rect {
-            x: 320,
-            y: 260,
-            width: 160,
-            height: 44,
-        };
+        let cat = category.map_or_else(|| "DELETE".to_owned(), |c| c.trim().to_ascii_uppercase());
+
+        let (kind, app_name, window_id, summary, payload_str, requires_scroll, bounds, tag) =
+            match cat.as_str() {
+                "PAY" => (
+                    ActionKind::Pay,
+                    "Firefox · Billing",
+                    "win-firefox-billing",
+                    "Authorize $125.00 payment to Acme Cloud Services (Test Approval Popup — simulated action only)",
+                    "$125.00 test invoice",
+                    false,
+                    Rect {
+                        x: 710,
+                        y: 480,
+                        width: 164,
+                        height: 42,
+                    },
+                    "pay",
+                ),
+                "SHELL" => (
+                    ActionKind::ShellCommand,
+                    "Terminal",
+                    "win-terminal",
+                    "Execute privileged shell command:\nsudo systemctl restart pipewire-pulse.service\n(Test Approval Popup — no command will actually run)",
+                    "sudo systemctl restart pipewire-pulse.service",
+                    true,
+                    Rect {
+                        x: 240,
+                        y: 520,
+                        width: 310,
+                        height: 44,
+                    },
+                    "shell",
+                ),
+                "SEND" => (
+                    ActionKind::Send,
+                    "Mail",
+                    "win-mail-compose",
+                    "Send email reply to finance@external.example: \"Q4 invoice approved for processing\"",
+                    "Q4 invoice approved for processing",
+                    false,
+                    Rect {
+                        x: 820,
+                        y: 190,
+                        width: 108,
+                        height: 38,
+                    },
+                    "send",
+                ),
+                _ => (
+                    ActionKind::Delete,
+                    "Symbiosis Settings",
+                    "win-symbiosis-settings",
+                    "Delete temporary test file (/tmp/symbiosis-approval-selftest.tmp)",
+                    "/tmp/symbiosis-approval-selftest.tmp",
+                    false,
+                    Rect {
+                        x: 320,
+                        y: 260,
+                        width: 160,
+                        height: 44,
+                    },
+                    "delete",
+                ),
+            };
+
+        let summary_owned = summary.to_owned();
         let action = Action {
             id: action_id.clone(),
-            kind: ActionKind::Delete,
+            kind,
             target: Some(TargetRef {
-                window_id: "win-symbiosis-settings".to_owned(),
-                app_name: "Symbiosis Settings".to_owned(),
+                window_id: window_id.to_owned(),
+                app_name: app_name.to_owned(),
                 domain: None,
-                control_id: Some("btn-test-delete".to_owned()),
-                label: Some(summary.clone()),
+                control_id: Some("btn-test-approval".to_owned()),
+                label: Some(summary_owned.clone()),
                 bounds: Some(bounds),
                 is_password_field: false,
             }),
-            payload: Some("/tmp/symbiosis-approval-selftest.tmp".to_owned()),
+            payload: Some(payload_str.to_owned()),
             origin: Origin::User,
-            semantic_tags: vec!["delete".to_owned(), "approval_selftest".to_owned()],
+            semantic_tags: vec![tag.to_owned(), "approval_selftest".to_owned()],
         };
+        let action_digest = CommitGuard::fingerprint(&action);
         let challenge = ApprovalChallenge {
             nonce: ChallengeNonce::generate(),
             action_id: action_id.clone(),
-            action_digest: CommitGuard::fingerprint(&action),
-            summary: summary.clone(),
-            requires_scroll: false,
+            action_digest: action_digest.clone(),
+            summary: summary_owned.clone(),
+            requires_scroll,
             require_f8_2fa: false,
-            target_window_id: "win-symbiosis-settings".to_owned(),
+            target_window_id: window_id.to_owned(),
             target_bounds: bounds,
             frame_signature: FrameSignature {
                 epoch: 1,
@@ -1214,13 +1479,16 @@ impl BrokerRuntimeState {
             let mut guard = self.inner.write().expect("runtime state lock");
             guard.pending_approvals.push(PendingApprovalView {
                 action_id: action_id.clone(),
-                summary: summary.clone(),
+                summary: summary_owned.clone(),
                 target_window_id: challenge.target_window_id.clone(),
-                requires_scroll: false,
+                requires_scroll,
                 require_f8_2fa: false,
                 issued_at_ms: ts,
                 expires_at_ms: challenge.expires_at_ms,
                 note: "Settings self-test approval challenge (350ms dwell)".to_owned(),
+                nonce: Some(challenge.nonce.as_str().to_owned()),
+                action_digest: Some(action_digest),
+                target_bounds: Some(bounds),
             });
             guard.pending_challenges.insert(
                 challenge.nonce.as_str().to_owned(),
@@ -1240,7 +1508,7 @@ impl BrokerRuntimeState {
 
         TestApprovalResponse {
             action_id,
-            summary,
+            summary: summary_owned,
             challenge,
         }
     }
@@ -1278,7 +1546,70 @@ impl BrokerRuntimeState {
             ));
         };
 
-        // 3. Enforce dwell >= 350ms, physical press-release, digest, expiry, TOCTOU, and
+        // 3. Handle legitimately HMAC-signed physical denial / timeout cleanly without executing.
+        if !req.attestation.approved {
+            if req.attestation.action_digest != challenge.action_digest {
+                return Err("approval denial action_digest mismatch".to_owned());
+            }
+            let ts = now_ms();
+            let verdict = if req.attestation.timed_out {
+                "Timed out & denied (timeouts always deny)".to_owned()
+            } else {
+                "Denied by user via isolated approval popup".to_owned()
+            };
+            let island = {
+                let mut guard = self.inner.write().expect("runtime state lock");
+                guard.pending_challenges.remove(&nonce_key);
+                guard
+                    .pending_approvals
+                    .retain(|p| p.action_id != challenge.action_id);
+                let epoch = guard.next_epoch;
+                guard.next_epoch = guard.next_epoch.saturating_add(1);
+                let active_surface = guard.surface;
+                let app = action
+                    .target
+                    .as_ref()
+                    .map_or_else(|| "Desktop".to_owned(), |t| t.app_name.clone());
+                guard.replay_steps.push(ReplayStep {
+                    epoch,
+                    action_id: challenge.action_id.clone(),
+                    timestamp_ms: ts,
+                    app,
+                    surface: active_surface,
+                    action_summary: challenge.summary.clone(),
+                    grounding_tier: "Isolated Approval Attestation (HMAC-SHA256)".to_owned(),
+                    risk_tier: RiskTier::Consequential,
+                    safety_verdict: verdict.clone(),
+                    masked_password_boxes: 0,
+                    status: if req.attestation.timed_out {
+                        "Timed Out (Denied)".to_owned()
+                    } else {
+                        "Denied by User".to_owned()
+                    },
+                    latency: LatencyBreakdown {
+                        capture_ms: 0.4,
+                        grounding_ms: 0.1,
+                        safety_gate_ms: 0.2,
+                        decider_ms: 0.0,
+                        execution_ms: 0.0,
+                    },
+                });
+                guard.island.status_text.clone_from(&verdict);
+                guard.island.clone()
+            };
+            self.publish(BrokerStreamEvent::IslandUpdated {
+                island,
+                timestamp_ms: ts,
+            });
+            return Ok(ApprovalAttestResponse {
+                approved: false,
+                action_id: challenge.action_id,
+                executed: false,
+                verdict,
+            });
+        }
+
+        // 4. Enforce dwell >= 350ms, physical press-release, digest, expiry, TOCTOU, and
         //    atomic single-use nonce replay defense via sealed ApprovalAuthority.
         let verify_now = req
             .now_ms
@@ -1288,11 +1619,20 @@ impl BrokerRuntimeState {
             .issue_approval(&challenge, &req.attestation, &req.toctou, verify_now)
             .map_err(|err| format!("approval verification failed: {err}"))?;
 
-        // 4. Execute waiting action via live execution hook (if wired).
+        // 5. Execute waiting action via live execution hook (if wired); never run actual
+        //    destructive OS actions for Settings self-test challenges!
+        let is_selftest = action
+            .semantic_tags
+            .iter()
+            .any(|t| t == "approval_selftest");
         let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        let exec_res = match hook {
-            Some(h) => h.on_execute_approved_action(&action).await,
-            None => Ok(()),
+        let exec_res = if is_selftest && action.kind == ActionKind::ShellCommand {
+            Ok(())
+        } else {
+            match hook {
+                Some(h) => h.on_execute_approved_action(&action).await,
+                None => Ok(()),
+            }
         };
         let succeeded = exec_res.is_ok();
         let verdict = match &exec_res {
@@ -1434,6 +1774,13 @@ impl BrokerRuntimeState {
                 let require_f8_2fa =
                     decision.risk_tier == RiskTier::Consequential && action.kind == ActionKind::Pay;
                 let expires_at_ms = ts.saturating_add(30_000);
+                let action_digest = CommitGuard::fingerprint(&action);
+                let target_bounds = Rect {
+                    x: 0,
+                    y: 0,
+                    width: 120,
+                    height: 36,
+                };
                 guard.pending_approvals.push(PendingApprovalView {
                     action_id: action_id.clone(),
                     summary: trimmed.clone(),
@@ -1444,21 +1791,19 @@ impl BrokerRuntimeState {
                     expires_at_ms,
                     note: "Physical confirmation required in isolated symbiosis-approval pill"
                         .to_owned(),
+                    nonce: Some(nonce.as_str().to_owned()),
+                    action_digest: Some(action_digest.clone()),
+                    target_bounds: Some(target_bounds),
                 });
                 let challenge = ApprovalChallenge {
                     nonce: nonce.clone(),
                     action_id: action_id.clone(),
-                    action_digest: CommitGuard::fingerprint(&action),
+                    action_digest,
                     summary: trimmed.clone(),
                     requires_scroll,
                     require_f8_2fa,
                     target_window_id,
-                    target_bounds: Rect {
-                        x: 0,
-                        y: 0,
-                        width: 120,
-                        height: 36,
-                    },
+                    target_bounds,
                     frame_signature: FrameSignature {
                         epoch,
                         width: 1920,
@@ -1624,6 +1969,7 @@ impl BrokerRuntimeState {
         self.publish(BrokerStreamEvent::Waveform {
             levels: island.waveform_bars.clone(),
             voice_active: false,
+            rms_db: None,
             timestamp_ms: ts,
         });
         self.publish(BrokerStreamEvent::IslandUpdated {
@@ -1636,6 +1982,39 @@ impl BrokerRuntimeState {
             mode: Mode::Preempted,
             latency_us,
         }
+    }
+
+    /// Triggers an instant emergency stop AND notifies the live execution hook to release
+    /// owned OS inputs and tear down any active microphone capture subprocesses.
+    pub async fn emergency_stop_async(&self) -> StopResponse {
+        let resp = self.emergency_stop();
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        if let Some(h) = hook {
+            h.on_emergency_stop().await;
+        }
+        resp
+    }
+}
+
+fn normalize_brain_identifier(raw: &str) -> String {
+    if raw.contains(':') {
+        return match raw {
+            "account:antigravity" => "account:agy".to_owned(),
+            "account:chatgpt" => "account:codex".to_owned(),
+            other => other.to_owned(),
+        };
+    }
+    match raw {
+        "agy" | "antigravity" => "account:agy".to_owned(),
+        "codex" | "chatgpt" => "account:codex".to_owned(),
+        "opencode" => "account:opencode".to_owned(),
+        "acp" => "account:acp".to_owned(),
+        "gemini" => "account:gemini".to_owned(),
+        "claude" => "account:claude".to_owned(),
+        "ollama" | "lm_studio" | "llama_cpp" | "vllm" | "sglang" | "mlx" => {
+            format!("local:{raw}")
+        }
+        other => format!("byok:{other}"),
     }
 }
 

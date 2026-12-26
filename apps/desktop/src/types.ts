@@ -25,6 +25,11 @@ export interface VoiceBridgeState {
   trigger_mode: VoiceTriggerMode;
   status: string;
   last_transcript?: string | null;
+  mic_detected?: boolean;
+  mic_device?: string | null;
+  mic_status?: string | null;
+  local_stt_available?: boolean;
+  stt_hint?: string | null;
 }
 
 export type ProviderAccountKind = "antigravity" | "codex" | "acp" | "claude";
@@ -114,6 +119,7 @@ export interface ActiveApprovalPayload {
 export interface OpenApprovalRequest {
   challenge_id?: string;
   action_id?: string;
+  action_digest?: string;
   category: ApprovalCategory;
   summary: string;
   target_app: string;
@@ -126,6 +132,7 @@ export interface OpenApprovalRequest {
   toctou_diff_pct?: number;
   expires_in_ms?: number;
   is_test?: boolean;
+  broker_backed?: boolean;
 }
 
 export interface ResolveApprovalResult {
@@ -377,6 +384,9 @@ export interface PendingApprovalView {
   issued_at_ms: number;
   expires_at_ms: number;
   note: string;
+  nonce?: string;
+  action_digest?: string;
+  target_bounds?: ApprovalBounds;
 }
 
 export interface PendingApprovalsResponse {
@@ -414,6 +424,7 @@ export type BrokerStreamEvent =
       stream_event: "waveform";
       levels: number[];
       voice_active: boolean;
+      rms_db?: number;
       timestamp_ms: number;
     }
   | {
@@ -433,6 +444,33 @@ export type BrokerStreamEvent =
       allowed: boolean;
       requires_human_approval: boolean;
       reasons: string[];
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "transcript";
+      text: string;
+      is_final: boolean;
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "safety_policy_updated";
+      safety: {
+        mode: string;
+        confirm_send: boolean;
+        confirm_new_recipient: boolean;
+        confirm_system_settings: boolean;
+        lock_delete: boolean;
+        lock_pay: boolean;
+        lock_shell: boolean;
+        lock_credentials: boolean;
+      };
+      mode: OperatingMode;
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "account_selected";
+      brain: string;
+      provider_name: string;
       timestamp_ms: number;
     }
   | {

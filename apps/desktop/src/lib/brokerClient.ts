@@ -77,6 +77,147 @@ function maskSecretPreview(secret: string): string {
   return `••••${trimmed.slice(-4)}`;
 }
 
+function mapBrokerBrainToUiAccount(selectedBrain: string): ProviderAccountKind | null {
+  const slug = selectedBrain.trim().toLowerCase().replace(/^account:/, "");
+  if (slug === "agy" || slug === "antigravity") return "antigravity";
+  if (slug === "codex" || slug === "chatgpt") return "codex";
+  if (slug === "opencode" || slug === "gemini" || slug === "acp") return "acp";
+  if (slug === "claude") return "claude";
+  return null;
+}
+
+function mapUiAccountToBrokerBrain(accountId: ProviderAccountKind): string {
+  switch (accountId) {
+    case "antigravity":
+      return "account:agy";
+    case "codex":
+      return "account:codex";
+    case "acp":
+      return "account:acp";
+    case "claude":
+      return "account:claude";
+  }
+}
+
+function adaptBrokerAccountsResponse(
+  raw: Record<string, unknown>,
+  fallback: ProviderAccountsReport
+): ProviderAccountsReport {
+  if ("active_account_id" in raw && Array.isArray(raw.accounts)) {
+    return raw as unknown as ProviderAccountsReport;
+  }
+  const brokerAccounts = Array.isArray(raw.accounts)
+    ? (raw.accounts as Record<string, unknown>[])
+    : [];
+  const selectedBrain = typeof raw.selected_brain === "string" ? raw.selected_brain : "";
+  const activeId = mapBrokerBrainToUiAccount(selectedBrain);
+  const find = (id: string) => brokerAccounts.find((a) => a.id === id);
+  const opencode = find("opencode");
+  const gemini = find("gemini");
+  const acpEntry =
+    (opencode?.available ? opencode : undefined) ??
+    (gemini?.available ? gemini : undefined) ??
+    opencode ??
+    gemini;
+
+  const mapEntry = (
+    base: ProviderAccountsReport["accounts"][number],
+    entry: Record<string, unknown> | undefined
+  ) => {
+    const active = activeId === base.id;
+    return {
+      ...base,
+      binary: typeof entry?.id === "string" ? entry.id : base.binary,
+      detected: typeof entry?.available === "boolean" ? entry.available : base.detected,
+      binary_path: typeof entry?.binary_path === "string" ? entry.binary_path : null,
+      active,
+      tos_accepted: base.requires_tos_opt_in ? base.tos_accepted || active : true,
+      tos_note:
+        typeof entry?.opt_in_warning === "string" ? entry.opt_in_warning : base.tos_note,
+    };
+  };
+
+  return {
+    source: "broker",
+    active_account_id: activeId,
+    accounts: fallback.accounts.map((acc) => {
+      if (acc.id === "antigravity") return mapEntry(acc, find("agy"));
+      if (acc.id === "codex") return mapEntry(acc, find("codex"));
+      if (acc.id === "acp") return mapEntry(acc, acpEntry);
+      if (acc.id === "claude") return mapEntry(acc, find("claude"));
+      return acc;
+    }),
+  };
+}
+
+function adaptBrokerSafetyResponse(raw: Record<string, unknown>): SafetySettings {
+  const inner =
+    raw.safety && typeof raw.safety === "object"
+      ? (raw.safety as Record<string, unknown>)
+      : raw;
+  const rawMode = typeof inner.mode === "string" ? inner.mode : "hands_free_auto";
+  const mode =
+    rawMode === "guide"
+      ? "assist"
+      : rawMode === "dry_run"
+        ? "observe"
+        : rawMode === "confirm_risky" ||
+            rawMode === "hands_free_auto" ||
+            rawMode === "assist" ||
+            rawMode === "observe" ||
+            rawMode === "preempted"
+          ? rawMode
+          : "hands_free_auto";
+  return {
+    mode,
+    confirm_outbound_messages: Boolean(
+      inner.confirm_send ?? inner.confirm_outbound_messages ?? false
+    ),
+    confirm_new_recipients: Boolean(
+      inner.confirm_new_recipient ?? inner.confirm_new_recipients ?? true
+    ),
+    confirm_system_settings: Boolean(inner.confirm_system_settings ?? false),
+    locked_protections: { delete: true, pay: true, shell: true, credentials: true },
+  };
+}
+
+function adaptBrokerVoiceStatus(raw: Record<string, unknown>): VoiceBridgeState {
+  const listening = Boolean(raw.listening);
+  const rawMode = String(raw.voice_mode ?? raw.mode ?? "local_whisper");
+  const voiceMode: VoiceEngineMode =
+    rawMode === "gemini_live" || rawMode === "openai_realtime" ? rawMode : "local_whisper";
+  const rawTrigger = String(raw.input_mode ?? raw.trigger_mode ?? "hands_free_vad");
+  const triggerMode: VoiceTriggerMode =
+    rawTrigger === "push_to_talk" ? "push_to_talk" : "hands_free_vad";
+  const micStatus = typeof raw.mic_status === "string" ? raw.mic_status : null;
+  const lastTranscript =
+    typeof raw.last_final_transcript === "string"
+      ? raw.last_final_transcript
+      : typeof raw.last_partial_transcript === "string"
+        ? raw.last_partial_transcript
+        : typeof raw.last_transcript === "string"
+          ? raw.last_transcript
+          : null;
+  return {
+    listening,
+    voice_mode: voiceMode,
+    trigger_mode: triggerMode,
+    status:
+      micStatus && micStatus.length > 0
+        ? micStatus
+        : listening
+          ? "Listening..."
+          : "Click mic or press Alt+Space to talk",
+    last_transcript: lastTranscript,
+    mic_detected: typeof raw.mic_detected === "boolean" ? raw.mic_detected : undefined,
+    mic_device: typeof raw.mic_device === "string" ? raw.mic_device : null,
+    mic_status: micStatus,
+    local_stt_available:
+      typeof raw.local_stt_available === "boolean" ? raw.local_stt_available : undefined,
+    stt_hint: typeof raw.stt_hint === "string" ? raw.stt_hint : null,
+  };
+}
+
 function createDefaultProviderAccounts(): ProviderAccountsReport {
   return {
     active_account_id: "antigravity",
@@ -831,7 +972,8 @@ export class BrokerClient {
     }
     if (this.connection) {
       try {
-        return await this.fetchJson<ProviderAccountsReport>("/v1/accounts");
+        const raw = await this.fetchJson<Record<string, unknown>>("/v1/accounts");
+        return adaptBrokerAccountsResponse(raw, this.preview.accounts);
       } catch {
         // fall through when broker predates /v1/accounts
       }
@@ -857,11 +999,18 @@ export class BrokerClient {
     }
     if (this.connection) {
       try {
-        return await this.fetchJson<ProviderAccountsReport>("/v1/accounts/select", {
+        await this.fetchJson<Record<string, unknown>>("/v1/accounts/select", {
           method: "PUT",
-          body: JSON.stringify({ account_id: accountId, tos_opt_in: Boolean(tosOptIn) }),
+          body: JSON.stringify({
+            brain: mapUiAccountToBrokerBrain(accountId),
+            tos_opt_in: tosOptIn ?? undefined,
+          }),
         });
-      } catch {
+        return await this.listProviderAccounts();
+      } catch (err) {
+        if (accountId === "claude" && !tosOptIn) {
+          throw err;
+        }
         // fallback below
       }
     }
@@ -905,13 +1054,23 @@ export class BrokerClient {
     }
     if (this.connection) {
       try {
-        const resp = await this.fetchJson<SaveSecretResponse>("/v1/secrets", {
+        const resp = await this.fetchJson<Record<string, unknown>>("/v1/secrets", {
           method: "POST",
-          body: JSON.stringify({ provider, secret: cleanSecret }),
+          body: JSON.stringify({ provider, api_key: cleanSecret }),
         });
-        return resp;
+        return {
+          saved: Boolean(resp.saved ?? true),
+          provider: typeof resp.provider === "string" ? resp.provider : provider,
+          masked:
+            typeof resp.masked_hint === "string"
+              ? resp.masked_hint
+              : typeof resp.masked === "string"
+                ? resp.masked
+                : maskSecretPreview(cleanSecret),
+          storage: typeof resp.storage === "string" ? resp.storage : "os_keychain",
+        };
       } catch {
-        // fallback to PUT /v1/providers when broker predates /v1/secrets
+        // fallback to local preview when broker predates /v1/secrets
       }
     }
 
@@ -946,11 +1105,8 @@ export class BrokerClient {
     }
     if (this.connection) {
       try {
-        const raw = await this.fetchJson<SafetySettings>("/v1/safety");
-        return {
-          ...raw,
-          locked_protections: { delete: true, pay: true, shell: true, credentials: true },
-        };
+        const raw = await this.fetchJson<Record<string, unknown>>("/v1/safety");
+        return adaptBrokerSafetyResponse(raw);
       } catch {
         // fallback below
       }
@@ -978,14 +1134,24 @@ export class BrokerClient {
     };
     if (this.connection) {
       try {
-        const saved = await this.fetchJson<SafetySettings>("/v1/safety", {
+        const brokerMode =
+          next.mode === "assist"
+            ? "guide"
+            : next.mode === "observe"
+              ? "dry_run"
+              : next.mode === "confirm_risky"
+                ? "confirm_risky"
+                : "hands_free_auto";
+        const saved = await this.fetchJson<Record<string, unknown>>("/v1/safety", {
           method: "PUT",
-          body: JSON.stringify(next),
+          body: JSON.stringify({
+            mode: brokerMode,
+            confirm_send: next.confirm_outbound_messages,
+            confirm_new_recipient: next.confirm_new_recipients,
+            confirm_system_settings: next.confirm_system_settings,
+          }),
         });
-        this.preview.safety = {
-          ...saved,
-          locked_protections: { delete: true, pay: true, shell: true, credentials: true },
-        };
+        this.preview.safety = adaptBrokerSafetyResponse(saved);
         return this.preview.safety;
       } catch {
         // fallback to local preview state
@@ -998,6 +1164,26 @@ export class BrokerClient {
       dynamic_island: { ...this.preview.status.dynamic_island, mode: next.mode },
     };
     return next;
+  }
+
+  public async getVoiceStatus(): Promise<VoiceBridgeState> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<VoiceBridgeState>("get_voice_status");
+      } catch {
+        // fall through
+      }
+    }
+    if (this.connection) {
+      try {
+        const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/status");
+        this.preview.voice = adaptBrokerVoiceStatus(raw);
+        return this.preview.voice;
+      } catch {
+        // fallback below
+      }
+    }
+    return this.preview.voice;
   }
 
   public async voiceStart(
@@ -1016,13 +1202,15 @@ export class BrokerClient {
     }
     if (this.connection) {
       try {
-        await this.fetchJson("/v1/voice/start", {
+        const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/start", {
           method: "POST",
           body: JSON.stringify({
-            mode: voiceMode ?? this.preview.voice.voice_mode,
-            trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
+            voice_mode: voiceMode ?? this.preview.voice.voice_mode,
+            input_mode: triggerMode ?? this.preview.voice.trigger_mode,
           }),
         });
+        this.preview.voice = adaptBrokerVoiceStatus(raw);
+        return this.preview.voice;
       } catch {
         // tolerate older broker
       }
@@ -1056,7 +1244,11 @@ export class BrokerClient {
     }
     if (this.connection) {
       try {
-        await this.fetchJson("/v1/voice/stop", { method: "POST" });
+        const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/stop", {
+          method: "POST",
+        });
+        this.preview.voice = adaptBrokerVoiceStatus(raw);
+        return this.preview.voice;
       } catch {
         // tolerate older broker
       }
@@ -1094,13 +1286,15 @@ export class BrokerClient {
     }
     if (this.connection) {
       try {
-        await this.fetchJson("/v1/voice/mode", {
+        const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/mode", {
           method: "PUT",
           body: JSON.stringify({
-            mode: voiceMode,
-            trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
+            voice_mode: voiceMode,
+            input_mode: triggerMode ?? this.preview.voice.trigger_mode,
           }),
         });
+        this.preview.voice = adaptBrokerVoiceStatus(raw);
+        return this.preview.voice;
       } catch {
         // tolerate older broker
       }
@@ -1125,12 +1319,38 @@ export class BrokerClient {
     };
     if (isTauriRuntime()) {
       try {
-        await invoke("submit_voice_transcript", {
+        const res = await invoke<Record<string, unknown>>("submit_voice_transcript", {
           transcript: clean,
           targetApp: targetApp ?? null,
         });
+        if (res && typeof res === "object" && "command_result" in res && res.command_result) {
+          return res.command_result as SessionCommandResponse;
+        }
+        if (res && typeof res === "object" && "action_id" in res) {
+          return res as unknown as SessionCommandResponse;
+        }
       } catch {
-        // fall through to submitCommand
+        // fall through to direct HTTP / submitCommand
+      }
+    }
+    if (this.connection) {
+      try {
+        const res = await this.fetchJson<{ command_result?: SessionCommandResponse }>(
+          "/v1/voice/transcript",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              text: clean,
+              is_final: true,
+              target_app: targetApp,
+            }),
+          }
+        );
+        if (res.command_result) {
+          return res.command_result;
+        }
+      } catch {
+        // fall through
       }
     }
     return this.submitCommand(clean, targetApp);

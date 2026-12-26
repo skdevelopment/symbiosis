@@ -167,8 +167,12 @@ export function StudioConsole({
     {
       id: "mic",
       label: "Mic",
-      detail: voiceListening ? "Listening" : "Click to test",
-      ready: voiceListening,
+      detail: voiceListening
+        ? voiceState.mic_device ?? "Listening"
+        : voiceState.mic_detected
+          ? voiceState.mic_device ?? "Ready"
+          : "Click to test",
+      ready: voiceListening || Boolean(voiceState.mic_detected),
       targetTab: "voice",
     },
     {
@@ -176,11 +180,14 @@ export function StudioConsole({
       label: "Voice STT",
       detail:
         voiceState.voice_mode === "local_whisper"
-          ? "Local Whisper ($0)"
+          ? voiceState.local_stt_available === false
+            ? "Install whisper / switch"
+            : "Local Whisper ($0)"
           : voiceState.voice_mode === "gemini_live"
             ? "Gemini Live"
             : "OpenAI Realtime",
-      ready: true,
+      ready:
+        voiceState.voice_mode !== "local_whisper" || voiceState.local_stt_available !== false,
       targetTab: "voice",
     },
     {

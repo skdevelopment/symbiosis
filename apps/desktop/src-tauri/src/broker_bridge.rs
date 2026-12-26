@@ -14,7 +14,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use symbiosis_approval::SignedApprovalEnvelope;
+use symbiosis_approval::{IpcSecretKey, SignedApprovalEnvelope};
+use symbiosis_protocol::ToctouSnapshot;
 
 use crate::hotkeys::HotkeyRegistrationStatus;
 
@@ -26,6 +27,10 @@ pub struct RawBridgeDiscovery {
     pub pid: u32,
     pub protocol_version: String,
     pub started_at_ms: u64,
+    /// Ephemeral per-session 256-bit HMAC key hex from `0600` `bridge.json`.
+    /// NEVER forwarded into `BrokerConnectionInfo` or exposed to webview JS.
+    #[serde(default)]
+    pub approval_key_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +162,28 @@ pub fn discover_broker_info() -> Option<BrokerConnectionInfo> {
         };
         if let Some(info) = parse_bridge_json(&raw, &path) {
             return Some(info);
+        }
+    }
+    None
+}
+
+/// Reads the broker's per-session ephemeral 256-bit HMAC-SHA256 approval authority key
+/// strictly from the local `0600` `bridge.json` inside native Rust (NEVER exposed to JS).
+pub fn discover_approval_ipc_secret() -> Option<IpcSecretKey> {
+    for path in candidate_bridge_paths() {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<RawBridgeDiscovery>(&raw) else {
+            continue;
+        };
+        if parsed.host != "127.0.0.1" && parsed.host != "localhost" {
+            continue;
+        }
+        if let Some(ref key_hex) = parsed.approval_key_hex
+            && let Ok(key) = IpcSecretKey::from_hex(key_hex)
+        {
+            return Some(key);
         }
     }
     None
@@ -538,6 +565,16 @@ pub struct VoiceBridgeState {
     pub trigger_mode: String,
     pub status: String,
     pub last_transcript: Option<String>,
+    #[serde(default)]
+    pub mic_detected: bool,
+    #[serde(default)]
+    pub mic_device: Option<String>,
+    #[serde(default)]
+    pub mic_status: Option<String>,
+    #[serde(default)]
+    pub local_stt_available: bool,
+    #[serde(default)]
+    pub stt_hint: Option<String>,
 }
 
 impl Default for VoiceBridgeState {
@@ -548,6 +585,11 @@ impl Default for VoiceBridgeState {
             trigger_mode: "push_to_talk".to_owned(),
             status: "Click mic or press Alt+Space to talk".to_owned(),
             last_transcript: None,
+            mic_detected: false,
+            mic_device: None,
+            mic_status: None,
+            local_stt_available: false,
+            stt_hint: None,
         }
     }
 }
@@ -697,21 +739,187 @@ pub fn detect_local_provider_accounts(
     }
 }
 
+fn map_broker_brain_to_ui_account(selected_brain: &str) -> Option<String> {
+    let trimmed = selected_brain.trim().to_ascii_lowercase();
+    let slug = trimmed.strip_prefix("account:").unwrap_or(&trimmed);
+    match slug {
+        "agy" | "antigravity" => Some("antigravity".to_owned()),
+        "codex" | "chatgpt" => Some("codex".to_owned()),
+        "opencode" | "gemini" | "acp" => Some("acp".to_owned()),
+        "claude" => Some("claude".to_owned()),
+        _ => None,
+    }
+}
+
+fn map_ui_account_to_broker_brain(account_id: &str) -> String {
+    match account_id.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => "account:agy".to_owned(),
+        "codex" | "chatgpt" => "account:codex".to_owned(),
+        "acp" => "account:acp".to_owned(),
+        "opencode" => "account:opencode".to_owned(),
+        "gemini" => "account:gemini".to_owned(),
+        "claude" => "account:claude".to_owned(),
+        other if other.contains(':') => other.to_owned(),
+        other => format!("account:{other}"),
+    }
+}
+
+/// Adapts broker `GET /v1/accounts` (`AccountsResponse`) into the Studio's `ProviderAccountsReport`.
+pub fn parse_broker_accounts_response(
+    raw: &serde_json::Value,
+    claude_tos_accepted: bool,
+) -> Option<ProviderAccountsReport> {
+    if let Ok(direct) = serde_json::from_value::<ProviderAccountsReport>(raw.clone()) {
+        return Some(direct);
+    }
+    let arr = raw.get("accounts")?.as_array()?;
+    let selected_brain = raw
+        .get("selected_brain")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let active_account_id = map_broker_brain_to_ui_account(selected_brain);
+
+    let find = |id: &str| {
+        arr.iter()
+            .find(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(id))
+    };
+
+    let agy = find("agy");
+    let codex = find("codex");
+    let opencode = find("opencode");
+    let gemini = find("gemini");
+    let acp_entry = opencode
+        .filter(|v| {
+            v.get("available")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            gemini.filter(|v| {
+                v.get("available")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            })
+        })
+        .or(opencode)
+        .or(gemini);
+    let claude = find("claude");
+
+    let build_card = |id: &str,
+                      default_name: &str,
+                      default_bin: &str,
+                      entry: Option<&serde_json::Value>,
+                      requires_tos: bool,
+                      default_tos_note: Option<&str>,
+                      desc: &str,
+                      badge: &str| {
+        let detected = entry
+            .and_then(|v| v.get("available").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        let binary_path = entry
+            .and_then(|v| v.get("binary_path").and_then(serde_json::Value::as_str))
+            .map(str::to_owned);
+        let tos_note = entry
+            .and_then(|v| v.get("opt_in_warning").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .or_else(|| default_tos_note.map(str::to_owned));
+        let binary = entry
+            .and_then(|v| v.get("id").and_then(serde_json::Value::as_str))
+            .unwrap_or(default_bin)
+            .to_owned();
+        let active = active_account_id.as_deref() == Some(id);
+        DetectedProviderAccount {
+            id: id.to_owned(),
+            name: default_name.to_owned(),
+            binary,
+            detected,
+            binary_path,
+            active,
+            requires_tos_opt_in: requires_tos,
+            tos_accepted: if requires_tos {
+                claude_tos_accepted || active
+            } else {
+                true
+            },
+            tos_note,
+            description: desc.to_owned(),
+            badge: badge.to_owned(),
+        }
+    };
+
+    let accounts = vec![
+        build_card(
+            "antigravity",
+            "Antigravity",
+            "agy",
+            agy,
+            false,
+            None,
+            "Use your signed-in Antigravity account directly — zero API key setup.",
+            "Recommended",
+        ),
+        build_card(
+            "codex",
+            "ChatGPT / Codex",
+            "codex",
+            codex,
+            false,
+            None,
+            "Use your ChatGPT subscription via the local sandboxed Codex app-server.",
+            "Subscription",
+        ),
+        build_card(
+            "acp",
+            "ACP Agent Bridge",
+            "opencode",
+            acp_entry,
+            false,
+            None,
+            "Connect any Agent Client Protocol compatible account installed on your machine.",
+            "Open Protocol",
+        ),
+        build_card(
+            "claude",
+            "Claude Code CLI",
+            "claude",
+            claude,
+            true,
+            Some(
+                "Opt-in only: confirm compliance with Anthropic Terms of Service. Built-in CLI tools & MCP remain strictly disabled.",
+            ),
+            "Optional sandboxed subscription bridge (explicit ToS opt-in required).",
+            "Opt-In",
+        ),
+    ];
+
+    Some(ProviderAccountsReport {
+        accounts,
+        active_account_id,
+        source: "broker".to_owned(),
+    })
+}
+
 /// Fetches provider accounts from `GET /v1/accounts` when broker is live, falling back to
 /// direct Rust host binary detection for `agy`, `codex`, `acp`, and `claude`.
 pub fn list_provider_accounts(fallback: &LocalBridgeFallbackState) -> ProviderAccountsReport {
+    let claude_tos = fallback
+        .0
+        .lock()
+        .map(|g| g.claude_tos_accepted)
+        .unwrap_or(false);
+
     if let Some(info) = discover_broker_info()
         && let Ok(raw) = send_loopback_http(&info, "GET", "/v1/accounts", None)
-        && let Ok(parsed) = serde_json::from_value::<ProviderAccountsReport>(raw)
+        && let Some(parsed) = parse_broker_accounts_response(&raw, claude_tos)
     {
         return parsed;
     }
 
-    let (active_id, claude_tos) = fallback
+    let active_id = fallback
         .0
         .lock()
-        .map(|g| (g.active_account_id.clone(), g.claude_tos_accepted))
-        .unwrap_or((None, false));
+        .ok()
+        .and_then(|g| g.active_account_id.clone());
     detect_local_provider_accounts(active_id.as_deref(), claude_tos)
 }
 
@@ -744,15 +952,17 @@ pub fn select_provider_account(
     }
 
     if let Some(info) = discover_broker_info() {
+        let brain = map_ui_account_to_broker_brain(&trimmed);
         let body = serde_json::json!({
-            "account_id": trimmed,
-            "tos_opt_in": tos_opt_in.unwrap_or(false),
+            "brain": brain,
+            "tos_opt_in": tos_opt_in,
         });
-        if let Ok(encoded) = serde_json::to_string(&body)
-            && let Ok(raw) = send_loopback_http(&info, "PUT", "/v1/accounts/select", Some(&encoded))
-            && let Ok(parsed) = serde_json::from_value::<ProviderAccountsReport>(raw)
-        {
-            return Ok(parsed);
+        if let Ok(encoded) = serde_json::to_string(&body) {
+            match send_loopback_http(&info, "PUT", "/v1/accounts/select", Some(&encoded)) {
+                Ok(_) => {}
+                Err(err) if err.starts_with("broker HTTP 4") => return Err(err),
+                Err(_) => {}
+            }
         }
     }
 
@@ -775,17 +985,28 @@ pub fn save_provider_secret(
         return Err("API key secret must not be empty".to_owned());
     }
 
-    let masked = mask_secret_preview(clean_secret);
+    let mut masked = mask_secret_preview(clean_secret);
     let mut storage = "session_memory_fallback".to_owned();
 
     if let Some(info) = discover_broker_info() {
         let body = serde_json::json!({
             "provider": clean_provider,
-            "secret": clean_secret,
+            "api_key": clean_secret,
         });
         let encoded = serde_json::to_string(&body).map_err(|err| err.to_string())?;
-        if send_loopback_http(&info, "POST", "/v1/secrets", Some(&encoded)).is_ok() {
-            storage = "os_keychain".to_owned();
+        if let Ok(resp) = send_loopback_http(&info, "POST", "/v1/secrets", Some(&encoded)) {
+            if let Some(hint) = resp
+                .get("masked_hint")
+                .or_else(|| resp.get("masked"))
+                .and_then(serde_json::Value::as_str)
+            {
+                masked = hint.to_owned();
+            }
+            storage = resp
+                .get("storage")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("os_keychain")
+                .to_owned();
         }
     }
 
@@ -803,13 +1024,70 @@ pub fn save_provider_secret(
     })
 }
 
+fn map_broker_safety_mode_to_ui(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hands_free_auto" => "hands_free_auto".to_owned(),
+        "confirm_risky" => "confirm_risky".to_owned(),
+        "guide" | "assist" => "assist".to_owned(),
+        "dry_run" | "observe" => "observe".to_owned(),
+        "preempted" => "preempted".to_owned(),
+        _ => "hands_free_auto".to_owned(),
+    }
+}
+
+fn map_ui_safety_mode_to_broker(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hands_free_auto" => "hands_free_auto",
+        "confirm_risky" => "confirm_risky",
+        "assist" | "guide" => "guide",
+        "observe" | "dry_run" => "dry_run",
+        _ => "hands_free_auto",
+    }
+}
+
+/// Parses broker `GET/PUT /v1/safety` (`SafetyResponse`) into Studio `SafetySettings`.
+pub fn parse_broker_safety_response(raw: &serde_json::Value) -> Option<SafetySettings> {
+    if let Some(safety) = raw.get("safety") {
+        let mode = safety
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .map(map_broker_safety_mode_to_ui)
+            .unwrap_or_else(|| "hands_free_auto".to_owned());
+        let confirm_outbound_messages = safety
+            .get("confirm_send")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let confirm_new_recipients = safety
+            .get("confirm_new_recipient")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let confirm_system_settings = safety
+            .get("confirm_system_settings")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        return Some(
+            SafetySettings {
+                mode,
+                confirm_outbound_messages,
+                confirm_new_recipients,
+                confirm_system_settings,
+                locked_protections: LockedSafetyProtections::default(),
+            }
+            .sanitized(),
+        );
+    }
+    serde_json::from_value::<SafetySettings>(raw.clone())
+        .ok()
+        .map(SafetySettings::sanitized)
+}
+
 /// Loads safety settings from `GET /v1/safety` with locked non-negotiable invariants enforced.
 pub fn get_safety_settings(fallback: &LocalBridgeFallbackState) -> SafetySettings {
     if let Some(info) = discover_broker_info()
         && let Ok(raw) = send_loopback_http(&info, "GET", "/v1/safety", None)
-        && let Ok(parsed) = serde_json::from_value::<SafetySettings>(raw)
+        && let Some(parsed) = parse_broker_safety_response(&raw)
     {
-        return parsed.sanitized();
+        return parsed;
     }
 
     fallback
@@ -846,11 +1124,17 @@ pub fn update_safety_settings(
     };
 
     if let Some(info) = discover_broker_info() {
-        let encoded = serde_json::to_string(&next).map_err(|err| err.to_string())?;
+        let broker_payload = serde_json::json!({
+            "mode": map_ui_safety_mode_to_broker(&next.mode),
+            "confirm_send": next.confirm_outbound_messages,
+            "confirm_new_recipient": next.confirm_new_recipients,
+            "confirm_system_settings": next.confirm_system_settings,
+        });
+        let encoded = serde_json::to_string(&broker_payload).map_err(|err| err.to_string())?;
         if let Ok(raw) = send_loopback_http(&info, "PUT", "/v1/safety", Some(&encoded))
-            && let Ok(parsed) = serde_json::from_value::<SafetySettings>(raw)
+            && let Some(parsed) = parse_broker_safety_response(&raw)
         {
-            return Ok(parsed.sanitized());
+            return Ok(parsed);
         }
     }
 
@@ -860,6 +1144,7 @@ pub fn update_safety_settings(
 fn normalize_voice_mode(raw: &str) -> String {
     match raw.trim() {
         "local_whisper" | "gemini_live" | "openai_realtime" => raw.trim().to_owned(),
+        "hybrid_local" | "local_only" => "local_whisper".to_owned(),
         _ => "local_whisper".to_owned(),
     }
 }
@@ -869,6 +1154,90 @@ fn normalize_trigger_mode(raw: &str) -> String {
         "push_to_talk" | "hands_free_vad" => raw.trim().to_owned(),
         _ => "push_to_talk".to_owned(),
     }
+}
+
+/// Adapts broker `VoiceStatusResponse` into Studio `VoiceBridgeState`.
+pub fn parse_broker_voice_status(raw: &serde_json::Value) -> Option<VoiceBridgeState> {
+    let listening = raw.get("listening")?.as_bool()?;
+    let voice_mode = raw
+        .get("voice_mode")
+        .or_else(|| raw.get("mode"))
+        .and_then(serde_json::Value::as_str)
+        .map(normalize_voice_mode)
+        .unwrap_or_else(|| "local_whisper".to_owned());
+    let trigger_mode = raw
+        .get("input_mode")
+        .or_else(|| raw.get("trigger_mode"))
+        .and_then(serde_json::Value::as_str)
+        .map(normalize_trigger_mode)
+        .unwrap_or_else(|| "hands_free_vad".to_owned());
+    let last_transcript = raw
+        .get("last_final_transcript")
+        .or_else(|| raw.get("last_partial_transcript"))
+        .or_else(|| raw.get("last_transcript"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let mic_detected = raw
+        .get("mic_detected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let mic_device = raw
+        .get("mic_device")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let mic_status = raw
+        .get("mic_status")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let local_stt_available = raw
+        .get("local_stt_available")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let stt_hint = raw
+        .get("stt_hint")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let status = if listening {
+        mic_status
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Listening...".to_owned())
+    } else {
+        mic_status
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Click mic or press Alt+Space to talk".to_owned())
+    };
+    Some(VoiceBridgeState {
+        listening,
+        voice_mode,
+        trigger_mode,
+        status,
+        last_transcript,
+        mic_detected,
+        mic_device,
+        mic_status,
+        local_stt_available,
+        stt_hint,
+    })
+}
+
+/// Fetches live voice & microphone readiness from `GET /v1/voice/status`.
+pub fn get_voice_status(fallback: &LocalBridgeFallbackState) -> VoiceBridgeState {
+    if let Some(info) = discover_broker_info()
+        && let Ok(raw) = send_loopback_http(&info, "GET", "/v1/voice/status", None)
+        && let Some(parsed) = parse_broker_voice_status(&raw)
+    {
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.voice = parsed.clone();
+        }
+        return parsed;
+    }
+    fallback
+        .0
+        .lock()
+        .map(|g| g.voice.clone())
+        .unwrap_or_default()
 }
 
 /// Starts voice capture (`POST /v1/voice/start`).
@@ -895,11 +1264,17 @@ pub fn voice_start(
 
     if let Some(info) = discover_broker_info() {
         let payload = serde_json::json!({
-            "mode": next.voice_mode,
-            "trigger_mode": next.trigger_mode,
+            "voice_mode": next.voice_mode,
+            "input_mode": next.trigger_mode,
         });
-        if let Ok(encoded) = serde_json::to_string(&payload) {
-            let _ = send_loopback_http(&info, "POST", "/v1/voice/start", Some(&encoded));
+        if let Ok(encoded) = serde_json::to_string(&payload)
+            && let Ok(raw) = send_loopback_http(&info, "POST", "/v1/voice/start", Some(&encoded))
+            && let Some(parsed) = parse_broker_voice_status(&raw)
+        {
+            if let Ok(mut guard) = fallback.0.lock() {
+                guard.voice = parsed.clone();
+            }
+            return Ok(parsed);
         }
     }
 
@@ -918,8 +1293,14 @@ pub fn voice_stop(fallback: &LocalBridgeFallbackState) -> Result<VoiceBridgeStat
         guard.voice.clone()
     };
 
-    if let Some(info) = discover_broker_info() {
-        let _ = send_loopback_http(&info, "POST", "/v1/voice/stop", None);
+    if let Some(info) = discover_broker_info()
+        && let Ok(raw) = send_loopback_http(&info, "POST", "/v1/voice/stop", None)
+        && let Some(parsed) = parse_broker_voice_status(&raw)
+    {
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.voice = parsed.clone();
+        }
+        return Ok(parsed);
     }
 
     Ok(next)
@@ -945,18 +1326,24 @@ pub fn set_voice_mode(
 
     if let Some(info) = discover_broker_info() {
         let payload = serde_json::json!({
-            "mode": next.voice_mode,
-            "trigger_mode": next.trigger_mode,
+            "voice_mode": next.voice_mode,
+            "input_mode": next.trigger_mode,
         });
-        if let Ok(encoded) = serde_json::to_string(&payload) {
-            let _ = send_loopback_http(&info, "PUT", "/v1/voice/mode", Some(&encoded));
+        if let Ok(encoded) = serde_json::to_string(&payload)
+            && let Ok(raw) = send_loopback_http(&info, "PUT", "/v1/voice/mode", Some(&encoded))
+            && let Some(parsed) = parse_broker_voice_status(&raw)
+        {
+            if let Ok(mut guard) = fallback.0.lock() {
+                guard.voice = parsed.clone();
+            }
+            return Ok(parsed);
         }
     }
 
     Ok(next)
 }
 
-/// Submits a voice transcript (`POST /v1/voice/transcript`, falling back to `POST /v1/session/command`).
+/// Submits a finalized voice transcript (`POST /v1/voice/transcript`, falling back to `POST /v1/session/command`).
 pub fn submit_voice_transcript(
     fallback: &LocalBridgeFallbackState,
     transcript: &str,
@@ -974,8 +1361,8 @@ pub fn submit_voice_transcript(
 
     if let Some(info) = discover_broker_info() {
         let payload = serde_json::json!({
-            "transcript": trimmed,
             "text": trimmed,
+            "is_final": true,
             "target_app": target_app,
         });
         let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
@@ -990,24 +1377,34 @@ pub fn submit_voice_transcript(
 
     Ok(serde_json::json!({
         "accepted": true,
-        "transcript": trimmed,
+        "is_final": true,
+        "text": trimmed,
         "verdict": format!("Heard: {trimmed}"),
     }))
 }
 
-/// Forwards a signed `ApprovalAttestation` envelope from the isolated `#approval` window
-/// to the loopback broker (`POST /v1/approvals/attest`).
+/// Requests a real broker-backed self-test approval challenge via `POST /v1/approvals/test`.
+pub fn request_broker_test_approval(category: Option<&str>) -> Option<serde_json::Value> {
+    let info = discover_broker_info()?;
+    let payload = serde_json::json!({ "category": category });
+    let encoded = serde_json::to_string(&payload).ok()?;
+    send_loopback_http(&info, "POST", "/v1/approvals/test", Some(&encoded)).ok()
+}
+
+/// Forwards a signed `ApprovalAttestation` envelope + `ToctouSnapshot` from the isolated
+/// `#approval` window to the loopback broker (`POST /v1/approvals/attest`).
 pub fn forward_signed_approval_attestation(
-    challenge_id: &str,
     envelope: &SignedApprovalEnvelope,
+    toctou: &ToctouSnapshot,
+    now_ms: u64,
 ) -> Result<serde_json::Value, String> {
     let info = discover_broker_info()
         .ok_or_else(|| "no local symbiosis-broker running on 127.0.0.1".to_owned())?;
     let payload = serde_json::json!({
-        "challenge_id": challenge_id,
         "attestation": envelope.attestation,
         "signature_hex": envelope.signature_hex,
-        "capture_exclusion": envelope.capture_exclusion,
+        "toctou": toctou,
+        "now_ms": now_ms,
     });
     let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
     send_loopback_http(&info, "POST", "/v1/approvals/attest", Some(&encoded))
@@ -1161,5 +1558,69 @@ mod tests {
 
         let stopped = voice_stop(&fallback).expect("voice stop");
         assert!(!stopped.listening);
+    }
+
+    #[test]
+    fn broker_response_adapters_align_accounts_safety_and_voice_status() {
+        let accounts_json = serde_json::json!({
+            "accounts": [
+                { "id": "agy", "display_name": "Antigravity (Google Account)", "binary_path": "/usr/bin/agy", "available": true, "transport": "agy acp", "requires_api_key": false, "opt_in_tos_warning": false, "opt_in_warning": null, "is_primary_default": true },
+                { "id": "codex", "display_name": "Codex", "binary_path": "/usr/bin/codex", "available": true, "transport": "codex app-server", "requires_api_key": false, "opt_in_tos_warning": false, "opt_in_warning": null, "is_primary_default": true },
+                { "id": "opencode", "display_name": "OpenCode", "binary_path": null, "available": false, "transport": "opencode acp", "requires_api_key": false, "opt_in_tos_warning": false, "opt_in_warning": null, "is_primary_default": false },
+                { "id": "claude", "display_name": "Claude CLI", "binary_path": null, "available": false, "transport": "claude", "requires_api_key": false, "opt_in_tos_warning": true, "opt_in_warning": "Opt-in only", "is_primary_default": false }
+            ],
+            "selected_brain": "account:codex"
+        });
+        let report = parse_broker_accounts_response(&accounts_json, false).expect("parse accounts");
+        assert_eq!(report.source, "broker");
+        assert_eq!(report.active_account_id.as_deref(), Some("codex"));
+        assert!(report.accounts.iter().any(|a| a.id == "codex" && a.active));
+        assert!(
+            report
+                .accounts
+                .iter()
+                .any(|a| a.id == "antigravity" && a.detected && !a.active)
+        );
+
+        let safety_json = serde_json::json!({
+            "safety": {
+                "mode": "guide",
+                "confirm_send": true,
+                "confirm_new_recipient": false,
+                "confirm_system_settings": true,
+                "lock_delete": true,
+                "lock_pay": true,
+                "lock_shell": true,
+                "lock_credentials": true
+            },
+            "runtime_mode": "observe",
+            "locked_categories": ["delete", "pay", "shell", "credentials"]
+        });
+        let safety = parse_broker_safety_response(&safety_json).expect("parse safety");
+        assert_eq!(safety.mode, "assist");
+        assert!(safety.confirm_outbound_messages);
+        assert!(!safety.confirm_new_recipients);
+        assert!(safety.confirm_system_settings);
+        assert!(safety.locked_protections.delete);
+
+        let voice_json = serde_json::json!({
+            "listening": true,
+            "voice_mode": "local_whisper",
+            "input_mode": "hands_free_vad",
+            "mic_detected": true,
+            "mic_device": "USB Webcam Mic",
+            "mic_status": "Live capture active",
+            "local_stt_available": false,
+            "stt_hint": "Install whisper-server or switch to Gemini Live",
+            "last_final_transcript": "scroll down"
+        });
+        let voice = parse_broker_voice_status(&voice_json).expect("parse voice");
+        assert!(voice.listening);
+        assert_eq!(voice.voice_mode, "local_whisper");
+        assert_eq!(voice.trigger_mode, "hands_free_vad");
+        assert!(voice.mic_detected);
+        assert_eq!(voice.mic_device.as_deref(), Some("USB Webcam Mic"));
+        assert!(!voice.local_stt_available);
+        assert_eq!(voice.last_transcript.as_deref(), Some("scroll down"));
     }
 }

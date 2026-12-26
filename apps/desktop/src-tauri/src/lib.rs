@@ -192,6 +192,12 @@ fn update_safety_settings(
     Ok(updated)
 }
 
+/// Returns live voice & microphone readiness (`GET /v1/voice/status`).
+#[tauri::command]
+fn get_voice_status(fallback: State<'_, LocalBridgeFallbackState>) -> VoiceBridgeState {
+    broker_bridge::get_voice_status(&fallback)
+}
+
 /// Starts voice capture (`POST /v1/voice/start`).
 #[tauri::command]
 fn voice_start(
@@ -262,14 +268,15 @@ fn open_approval_popup(
     approval_window::open_approval_popup_window(&app, &state, payload)
 }
 
-/// Opens a realistic simulated Approval Popup so the user can live-test the 350 ms dwell & F8 flow.
+/// Opens a realistic Approval Popup (backed by live `POST /v1/approvals/test` when connected)
+/// so the user can live-test the 350 ms dwell, HMAC signing, & F8 flow end-to-end.
 #[tauri::command]
 fn trigger_test_approval(
     app: tauri::AppHandle,
     state: State<'_, ApprovalWindowState>,
     category: Option<String>,
 ) -> Result<ActiveApprovalPayload, String> {
-    let req = approval_window::build_test_approval_request(category);
+    let req = approval_window::build_live_or_fallback_test_approval_request(category);
     approval_window::open_approval_popup_window(&app, &state, req)
 }
 
@@ -351,6 +358,7 @@ pub fn run() {
             save_provider_secret,
             get_safety_settings,
             update_safety_settings,
+            get_voice_status,
             voice_start,
             voice_stop,
             set_voice_mode,
