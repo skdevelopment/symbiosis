@@ -301,12 +301,15 @@ async fn openai_compat_vla_runs_2_pass_coarse_to_fine_2x_crop_zoom_for_small_con
             .expect("qwen3-vl preset");
 
     let req = GroundRequest::new(vec![0u8; 64], 1000, 1000, "Click tiny mute icon")
-        .with_encoding(FrameEncoding::Jpeg);
+        .with_encoding(FrameEncoding::Jpeg)
+        .with_crop_callback(std::sync::Arc::new(|bytes: &[u8], _crop| {
+            Some(bytes.to_vec())
+        }));
     let res = grounder.ground(&req).await.expect("2-pass zoom ground");
 
     assert!(
         res.zoom_pass_used,
-        "small <3% control must trigger 2-pass 2x zoom"
+        "small <3% control must trigger 2-pass 2x zoom when crop_callback is provided"
     );
     assert_eq!(
         res.zoom_crop_rect,
@@ -326,8 +329,10 @@ async fn openai_compat_vla_runs_2_pass_coarse_to_fine_2x_crop_zoom_for_small_con
         "must execute coarse pass + fine zoomed pass"
     );
     let pass2_body: Value = serde_json::from_str(&captured[1].body).expect("pass2 json");
-    assert_eq!(pass2_body["symbiosis_crop_rect"]["width"], 500);
-    assert_eq!(pass2_body["symbiosis_crop_rect"]["height"], 500);
+    assert!(
+        pass2_body.get("symbiosis_crop_rect").is_none(),
+        "non-standard symbiosis_crop_rect must not be sent to OpenAI-compat servers"
+    );
 }
 
 #[tokio::test]

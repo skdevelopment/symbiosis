@@ -158,11 +158,16 @@ impl TripleClapDetector {
             return None;
         }
 
-        // Compute raw peak, raw RMS, and 1st-order high-pass transient RMS.
+        // Compute raw peak, raw RMS, and 1st-order high-pass transient RMS (sanitizing NaN/Inf).
         let mut peak = 0.0_f32;
         let mut sum_sq = 0.0_f64;
         let mut hp_sum_sq = 0.0_f64;
-        for &sample in subframe {
+        for &raw_sample in subframe {
+            let sample = if raw_sample.is_finite() {
+                raw_sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             let abs = sample.abs();
             if abs > peak {
                 peak = abs;

@@ -132,8 +132,12 @@ impl LoopbackWhisperStt {
             )));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms.max(500)))
+        let mut client_builder =
+            reqwest::Client::builder().timeout(Duration::from_millis(config.timeout_ms.max(500)));
+        if is_loopback_host(parsed.host_str()) {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .build()
             .map_err(|e| AudioError::Stt(format!("failed to build reqwest client: {e}")))?;
 
@@ -256,25 +260,56 @@ impl LoopbackWhisperStt {
     where
         F: FnMut(&str) + Send,
     {
+        const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
         let mut stream = response.bytes_stream();
-        let mut line_buf = String::new();
+        // Buffer raw bytes until '\n' so multi-byte UTF-8 characters split across TCP chunks
+        // never corrupt into U+FFFD.
+        let mut raw_buf: Vec<u8> = Vec::new();
         let mut assembled = String::new();
         let mut final_override: Option<String> = None;
 
         while let Some(chunk_res) = stream.next().await {
             let bytes =
                 chunk_res.map_err(|e| AudioError::Stt(format!("whisper SSE stream error: {e}")))?;
-            let text = String::from_utf8_lossy(&bytes);
-            line_buf.push_str(&text);
+            if raw_buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
+                return Err(AudioError::Stt(
+                    "whisper SSE line exceeded 4 MiB limit".to_owned(),
+                ));
+            }
+            raw_buf.extend_from_slice(&bytes);
 
-            while let Some(newline_idx) = line_buf.find('\n') {
-                let line = line_buf[..newline_idx].trim().to_owned();
-                line_buf.drain(..=newline_idx);
+            while let Some(newline_idx) = raw_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = raw_buf.drain(..=newline_idx).collect();
+                let line = String::from_utf8_lossy(&line_bytes).trim().to_owned();
                 if let Some(payload) = line.strip_prefix("data:") {
                     let payload = payload.trim();
                     if payload.is_empty() || payload == "[DONE]" {
                         continue;
                     }
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
+                        if let Some(delta) = json.get("delta").and_then(serde_json::Value::as_str) {
+                            assembled.push_str(delta);
+                            self.last_streamed_deltas.push(delta.to_owned());
+                            on_delta(delta);
+                        } else if let Some(text_val) =
+                            json.get("text").and_then(serde_json::Value::as_str)
+                        {
+                            final_override = Some(text_val.to_owned());
+                        }
+                    } else {
+                        assembled.push_str(payload);
+                        self.last_streamed_deltas.push(payload.to_owned());
+                        on_delta(payload);
+                    }
+                }
+            }
+        }
+
+        if !raw_buf.is_empty() {
+            let line = String::from_utf8_lossy(&raw_buf).trim().to_owned();
+            if let Some(payload) = line.strip_prefix("data:") {
+                let payload = payload.trim();
+                if !payload.is_empty() && payload != "[DONE]" {
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
                         if let Some(delta) = json.get("delta").and_then(serde_json::Value::as_str) {
                             assembled.push_str(delta);

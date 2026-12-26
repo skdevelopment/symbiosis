@@ -400,7 +400,7 @@ pub fn builtin_provider_catalog() -> Vec<ProviderProfile> {
             "https://generativelanguage.googleapis.com/v1beta",
             GeminiGenerateContent,
             false,
-            "gemini-2.5-pro",
+            "gemini-2.5-flash",
         ),
         ProviderProfile::cloud(
             OpenRouterZdr,
@@ -521,6 +521,7 @@ impl CliBridgeSandboxSpec {
     }
 
     /// Preset for `codex app-server --listen stdio://` with stripped env and tools disabled.
+    /// Read-only sandbox & approval policies are enforced inside the `thread/start` JSON-RPC handshake.
     pub fn codex_app_server() -> Self {
         Self {
             binary: "codex".to_owned(),
@@ -528,9 +529,6 @@ impl CliBridgeSandboxSpec {
                 "app-server".to_owned(),
                 "--listen".to_owned(),
                 "stdio://".to_owned(),
-                "--sandbox".to_owned(),
-                "read-only".to_owned(),
-                "--disable-mcp".to_owned(),
             ],
             env_allowlist: default_safe_cli_env_allowlist(),
             disable_builtin_tools: true,
@@ -539,7 +537,7 @@ impl CliBridgeSandboxSpec {
         }
     }
 
-    /// Preset for single-turn `codex exec --ephemeral --sandbox read-only` fallback.
+    /// Preset for single-turn `codex exec --ephemeral --sandbox read-only -` fallback.
     pub fn codex_exec() -> Self {
         Self {
             binary: "codex".to_owned(),
@@ -548,6 +546,7 @@ impl CliBridgeSandboxSpec {
                 "--ephemeral".to_owned(),
                 "--sandbox".to_owned(),
                 "read-only".to_owned(),
+                "-".to_owned(),
             ],
             env_allowlist: default_safe_cli_env_allowlist(),
             disable_builtin_tools: true,

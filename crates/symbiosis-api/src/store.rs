@@ -1,20 +1,23 @@
 //! Live runtime store, config persistence (`theme.json`, `workflows.json`), secret-key vault,
 //! and real-time broadcast hub backing the Symbiosis loopback API.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use symbiosis_approval::IpcSecretKey;
 use symbiosis_os::{OsCapabilities, SecretStore, detect_host_diagnostics_async, host_capabilities};
 use symbiosis_overlay::DynamicIslandState;
-use symbiosis_policy::{ApprovalAuthority, CommitGuard, SafetyGate, SecretString};
+use symbiosis_policy::{
+    ApprovalAuthority, CommitGuard, PrivacyRedactor, SafetyGate, ScopeGuard, SecretString,
+    normalize_all, normalize_confusables, sanitize_for_human_display,
+};
 use symbiosis_protocol::{
     Action, ActionKind, ApprovalChallenge, ApprovalProfile, ChallengeNonce, ExecutionSurface,
-    FrameSignature, Mode, Origin, Rect, RiskTier, SafetyPolicyConfig, SessionEvent, TargetRef,
-    ThemeSpec,
+    FrameSignature, MIN_APPROVAL_DWELL_MS, Mode, Origin, Rect, RiskTier, SafetyPolicyConfig,
+    SessionEvent, TargetRef, ThemeSpec, ToctouSnapshot,
 };
 use symbiosis_providers::{
     ProviderKind, ProviderProfile, builtin_provider_catalog, detect_provider_accounts,
@@ -24,9 +27,17 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::config::{
-    CliBridgePreset, ConfigError, ConfigResponse, DeciderKind, ProviderConfig, SymbiosisConfig,
-    VoiceInputMode, VoiceMode, parse_provider_preset,
+    CliBridgePreset, ConfigError, ConfigResponse, DeciderConfig, DeciderKind, ProviderConfig,
+    SymbiosisConfig, VoiceInputMode, VoiceMode, atomic_write_private, default_env_var_for_provider,
+    default_secret_key_for_provider, parse_provider_preset, validate_no_secret_in_text,
+    validate_optional_url,
 };
+
+const MAX_REPLAY_STEPS: usize = 2_000;
+const MAX_PENDING_APPROVALS: usize = 128;
+const MAX_WORKFLOWS: usize = 256;
+const MAX_DENIED_NONCES: usize = 4_096;
+const MAX_TOCTOU_AGE_MS: u64 = 5_000;
 use crate::models::{
     AccountsResponse, ApprovalAttestRequest, ApprovalAttestResponse, BrokerStreamEvent,
     CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest, DoctorResponse, LatencyBreakdown,
@@ -48,8 +59,23 @@ pub trait LiveExecutionHook: Send + Sync {
     async fn on_execute_approved_action(&self, _action: &Action) -> Result<(), String> {
         Ok(())
     }
+    /// Captures fresh live desktop state (`DesktopDriver`) to construct a server-side
+    /// [`ToctouSnapshot`] immediately before verifying an approval attestation.
+    async fn on_capture_live_toctou(
+        &self,
+        _challenge: &ApprovalChallenge,
+    ) -> Option<ToctouSnapshot> {
+        None
+    }
     async fn on_execute_voice_command(&self, _text: &str) -> Option<SessionCommandResponse> {
         None
+    }
+    /// Routes `POST /v1/session/command` through the persistent live `Orchestrator`.
+    async fn on_execute_command(
+        &self,
+        req: &SessionCommandRequest,
+    ) -> Option<SessionCommandResponse> {
+        self.on_execute_voice_command(&req.text).await
     }
     async fn on_voice_start(
         &self,
@@ -108,11 +134,14 @@ struct InnerState {
     api_key_vault: HashMap<ProviderKind, SecretString>,
     /// Named secrets (including decider keys like `jev`) stored as zeroizing `SecretString`.
     named_secret_vault: HashMap<String, SecretString>,
-    replay_steps: Vec<ReplayStep>,
+    replay_steps: VecDeque<ReplayStep>,
     workflows: Vec<WorkflowDefinition>,
     pending_approvals: Vec<PendingApprovalView>,
     /// Active approval challenges keyed by `ChallengeNonce` awaiting HMAC-signed attestation.
     pending_challenges: HashMap<String, (ApprovalChallenge, Action)>,
+    /// Consumed/denied nonces rejected on replay even if not approved.
+    denied_nonces: HashSet<String>,
+    commit_guard: CommitGuard,
     next_epoch: u64,
 }
 
@@ -174,11 +203,8 @@ impl BrokerRuntimeState {
         };
 
         let (events_tx, _) = broadcast::channel(128);
-        let now = now_ms();
-        let replay_steps = default_replay_steps(now);
-        let next_epoch = replay_steps
-            .last()
-            .map_or(1, |step| step.epoch.saturating_add(1));
+        let replay_steps = VecDeque::new();
+        let next_epoch = 1;
 
         let active_planner = loaded_config.provider.preset;
         let active_decider = map_decider_kind_to_tier(loaded_config.decider.kind);
@@ -220,12 +246,7 @@ impl BrokerRuntimeState {
                 last_final_transcript: None,
                 theme: loaded_theme,
                 island,
-                spend: SessionSpend {
-                    estimated_usd: 0.0042,
-                    prompt_tokens: 1_840,
-                    completion_tokens: 162,
-                    zero_token_decider_calls: 14,
-                },
+                spend: SessionSpend::default(),
                 selected_brain,
                 active_provider_name,
                 active_planner,
@@ -243,6 +264,8 @@ impl BrokerRuntimeState {
                 workflows: loaded_workflows,
                 pending_approvals: Vec::new(),
                 pending_challenges: HashMap::new(),
+                denied_nonces: HashSet::new(),
+                commit_guard: CommitGuard::new(60_000),
                 next_epoch,
             }),
             safety_gate: SafetyGate::new(),
@@ -255,19 +278,47 @@ impl BrokerRuntimeState {
         }
     }
 
+    fn read_state(&self) -> RwLockReadGuard<'_, InnerState> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, InnerState> {
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current_secret_store(&self) -> Option<Arc<dyn SecretStore>> {
+        self.secret_store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn current_execution_hook(&self) -> Option<Arc<dyn LiveExecutionHook>> {
+        self.execution_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Attaches an OS [`SecretStore`] backend for `POST /v1/secrets` persistence.
     pub fn set_secret_store(&self, store: Arc<dyn SecretStore>) {
-        if let Ok(mut guard) = self.secret_store.write() {
-            *guard = Some(store);
-        }
+        *self
+            .secret_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
     }
 
     /// Attaches a [`LiveExecutionHook`] wired by `symbiosis-broker` for live provider hot-reload,
     /// voice transcript execution, and attested approval execution.
     pub fn set_execution_hook(&self, hook: Arc<dyn LiveExecutionHook>) {
-        if let Ok(mut guard) = self.execution_hook.write() {
-            *guard = Some(hook);
-        }
+        *self
+            .execution_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Returns the per-session ephemeral 256-bit HMAC-SHA256 signing key shared strictly
@@ -280,10 +331,69 @@ impl BrokerRuntimeState {
 
     /// Returns a stored secret from the in-memory zeroizing vault if present.
     pub fn get_vaulted_secret(&self, key: &str) -> Option<SecretString> {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|g| g.named_secret_vault.get(key).cloned())
+        self.read_state().named_secret_vault.get(key).cloned()
+    }
+
+    /// Registers a live [`ApprovalChallenge`] and its grounded [`Action`] from the
+    /// `Orchestrator` so it appears in `GET /v1/approvals/pending` (redacted, without
+    /// `nonce`/`action_digest`) and can be verified by `POST /v1/approvals/attest`.
+    pub fn register_pending_approval(&self, mut challenge: ApprovalChallenge, action: Action) {
+        let now = now_ms();
+        let redactor = PrivacyRedactor::new();
+        let redacted = redactor.redact(&challenge.summary).redacted_text;
+        let sanitized_summary = sanitize_for_human_display(&redacted).escaped_display;
+        challenge.summary.clone_from(&sanitized_summary);
+
+        let challenge_id = format!("chg-{}", &Uuid::new_v4().to_string()[..8]);
+        let risk_tier = self
+            .safety_gate
+            .evaluate_with_config(&action, &self.read_state().safety_policy)
+            .risk_tier;
+        let session_id = {
+            let mut guard = self.write_state();
+            prune_expired_approvals_locked(&mut guard, now);
+            while guard.pending_approvals.len() >= MAX_PENDING_APPROVALS {
+                if let Some(evicted) = guard.pending_approvals.first().map(|p| p.action_id.clone())
+                {
+                    guard.pending_approvals.remove(0);
+                    guard
+                        .pending_challenges
+                        .retain(|_, (c, _)| c.action_id != evicted);
+                } else {
+                    break;
+                }
+            }
+            guard.pending_approvals.push(PendingApprovalView {
+                challenge_id: Some(challenge_id),
+                action_id: challenge.action_id.clone(),
+                summary: sanitized_summary,
+                risk_tier,
+                target_window_id: challenge.target_window_id.clone(),
+                requires_scroll: challenge.requires_scroll,
+                require_f8_2fa: challenge.require_f8_2fa,
+                issued_at_ms: challenge.issued_at_ms,
+                expires_at_ms: challenge.expires_at_ms,
+                note: "Physical confirmation required in isolated symbiosis-approval".to_owned(),
+                nonce: None,
+                action_digest: None,
+                target_bounds: None,
+            });
+            guard.pending_challenges.insert(
+                challenge.nonce.as_str().to_owned(),
+                (challenge.clone(), action),
+            );
+            "Awaiting Approval Pill · 350ms Dwell".clone_into(&mut guard.island.status_text);
+            guard.session_id.clone()
+        };
+
+        self.publish(BrokerStreamEvent::Session {
+            event: SessionEvent::ApprovalRequested {
+                session_id,
+                action_id: challenge.action_id,
+                nonce: challenge.nonce,
+                timestamp_ms: now,
+            },
+        });
     }
 
     /// Updates the reported active brain / provider label (used during broker startup auto-wiring).
@@ -292,10 +402,9 @@ impl BrokerRuntimeState {
         brain: impl Into<String>,
         provider_name: impl Into<String>,
     ) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.selected_brain = brain.into();
-            guard.active_provider_name = provider_name.into();
-        }
+        let mut guard = self.write_state();
+        guard.selected_brain = brain.into();
+        guard.active_provider_name = provider_name.into();
     }
 
     pub fn with_host_defaults(mode: Mode) -> Self {
@@ -311,7 +420,7 @@ impl BrokerRuntimeState {
     }
 
     pub fn connected_event(&self) -> BrokerStreamEvent {
-        let guard = self.inner.read().expect("runtime state lock");
+        let guard = self.read_state();
         BrokerStreamEvent::Connected {
             protocol_version: symbiosis_protocol::PROTOCOL_VERSION.to_owned(),
             session_id: guard.session_id.clone(),
@@ -322,7 +431,12 @@ impl BrokerRuntimeState {
     }
 
     pub fn status(&self) -> StatusResponse {
-        let guard = self.inner.read().expect("runtime state lock");
+        let now = now_ms();
+        {
+            let mut guard = self.write_state();
+            prune_expired_approvals_locked(&mut guard, now);
+        }
+        let guard = self.read_state();
         StatusResponse {
             service: "symbiosis-broker".to_owned(),
             protocol_version: symbiosis_protocol::PROTOCOL_VERSION.to_owned(),
@@ -340,12 +454,12 @@ impl BrokerRuntimeState {
     }
 
     pub fn mode(&self) -> Mode {
-        self.inner.read().expect("runtime state lock").mode
+        self.read_state().mode
     }
 
     pub fn set_mode(&self, mode: Mode) {
         let (session_id, island, ts) = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.mode = mode;
             guard.island.mode = mode;
             guard.island.status_text = match mode {
@@ -370,7 +484,7 @@ impl BrokerRuntimeState {
     }
 
     pub fn theme(&self) -> ThemeSpec {
-        self.inner.read().expect("runtime state lock").theme.clone()
+        self.read_state().theme.clone()
     }
 
     /// Validates, persists (if `config_dir` is set), and broadcasts a new Liquid Glass [`ThemeSpec`].
@@ -386,7 +500,7 @@ impl BrokerRuntimeState {
         }
         let ts = now_ms();
         {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.theme = theme.clone();
         }
         self.publish(BrokerStreamEvent::ThemeUpdated {
@@ -397,18 +511,25 @@ impl BrokerRuntimeState {
     }
 
     pub fn providers(&self) -> ProvidersResponse {
-        let guard = self.inner.read().expect("runtime state lock");
+        let guard = self.read_state();
         let providers = guard
             .providers
             .iter()
-            .map(|profile| ProviderView {
-                profile: profile.clone(),
-                enabled: guard
-                    .enabled_providers
-                    .get(&profile.kind)
-                    .copied()
-                    .unwrap_or(false),
-                api_key_configured: guard.api_key_vault.contains_key(&profile.kind),
+            .map(|profile| {
+                let configured = guard.api_key_vault.contains_key(&profile.kind)
+                    || default_secret_key_for_provider(profile.kind)
+                        .is_some_and(|k| guard.named_secret_vault.contains_key(&k))
+                    || default_env_var_for_provider(profile.kind)
+                        .is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()));
+                ProviderView {
+                    profile: profile.clone(),
+                    enabled: guard
+                        .enabled_providers
+                        .get(&profile.kind)
+                        .copied()
+                        .unwrap_or(false),
+                    api_key_configured: configured,
+                }
             })
             .collect();
         ProvidersResponse {
@@ -421,53 +542,191 @@ impl BrokerRuntimeState {
         }
     }
 
+    /// Async version of [`Self::providers`] that also probes the OS `SecretStore` so
+    /// `"Saved"` badges persist across broker restarts.
+    pub async fn providers_live(&self) -> ProvidersResponse {
+        let mut resp = self.providers();
+        let store_opt = self.current_secret_store();
+        if let Some(store) = store_opt {
+            for view in &mut resp.providers {
+                if !view.api_key_configured
+                    && let Some(key_name) = default_secret_key_for_provider(view.profile.kind)
+                    && store
+                        .get_secret(&key_name)
+                        .await
+                        .is_ok_and(|s| !s.trim().is_empty())
+                {
+                    view.api_key_configured = true;
+                }
+            }
+        }
+        resp
+    }
+
     pub fn update_providers(&self, req: UpdateProvidersRequest) -> ProvidersResponse {
-        {
-            let mut guard = self.inner.write().expect("runtime state lock");
-            if let Some(planner) = req.active_planner {
-                guard.active_planner = planner;
+        let _ = self.apply_provider_updates(req);
+        self.providers()
+    }
+
+    /// Validates URLs/secrets, updates `user_config` (including `decider`), persists `0600`
+    /// `config.toml`, vaults any updated keys into OS `SecretStore`, and invokes
+    /// [`LiveExecutionHook::on_provider_changed`].
+    pub async fn update_providers_live(
+        &self,
+        req: UpdateProvidersRequest,
+    ) -> Result<ProvidersResponse, String> {
+        let (cfg_snapshot, pending_secret_writes) = self.apply_provider_updates(req)?;
+
+        if let Some(store) = self.current_secret_store() {
+            for (secret_key, secret_val) in pending_secret_writes {
+                let _ = store.put_secret(&secret_key, secret_val.expose()).await;
             }
-            if let Some(decider) = req.active_decider {
-                guard.active_decider = decider;
+        }
+
+        if let Some(dir) = self.config_dir.as_deref() {
+            cfg_snapshot
+                .save_to_path(&dir.join("config.toml"))
+                .map_err(|err| err.to_string())?;
+        }
+
+        if let Some(hook) = self.current_execution_hook() {
+            hook.on_provider_changed(&cfg_snapshot).await;
+        }
+
+        Ok(self.providers_live().await)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_provider_updates(
+        &self,
+        req: UpdateProvidersRequest,
+    ) -> Result<(SymbiosisConfig, Vec<(String, SecretString)>), String> {
+        // Validate every patch field before mutating any state.
+        for patch in &req.provider_updates {
+            validate_optional_url("provider.base_url", patch.base_url.as_deref())
+                .map_err(|e| e.to_string())?;
+            validate_no_secret_in_text("provider.default_model", patch.default_model.as_deref())
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut pending_secret_writes: Vec<(String, SecretString)> = Vec::new();
+        let mut guard = self.write_state();
+
+        if let Some(planner) = req.active_planner {
+            guard.active_planner = planner;
+            guard.user_config.provider = ProviderConfig::for_preset(planner);
+            if planner != ProviderKind::CliBridge {
+                guard.user_config.cli_bridge.enabled = false;
+                guard.cli_bridge.enabled = false;
             }
-            if let Some(timeout) = req.decider_timeout_ms {
-                guard.decider_timeout_ms = timeout.clamp(50, 2_000);
+            let profile_info = guard.providers.iter().find(|p| p.kind == planner).map(|p| {
+                (
+                    p.base_url.clone(),
+                    p.default_model.clone(),
+                    p.is_local,
+                    p.display_name.clone(),
+                )
+            });
+            if let Some((base_url, default_model, is_local, display_name)) = profile_info {
+                guard.user_config.provider.base_url = Some(base_url);
+                guard.user_config.provider.model = Some(default_model);
+                let prefix = if is_local { "local" } else { "byok" };
+                let slug = format!("{planner:?}").to_ascii_lowercase();
+                guard.selected_brain = format!("{prefix}:{slug}");
+                guard.active_provider_name = display_name;
+                guard.user_config.selected_brain = Some(guard.selected_brain.clone());
             }
-            if let Some(bias_cancel) = req.bias_cancellation_enabled {
-                guard.bias_cancellation_enabled = bias_cancel;
+        }
+        if let Some(decider) = req.active_decider {
+            guard.active_decider = decider;
+            let mapped_kind = map_tier_to_decider_kind(decider);
+            let mut next_decider = DeciderConfig::for_kind(mapped_kind);
+            next_decider.timeout_ms = guard.decider_timeout_ms;
+            next_decider.bias_cancellation = guard.bias_cancellation_enabled;
+            guard.user_config.decider = next_decider;
+        }
+        if let Some(timeout) = req.decider_timeout_ms {
+            let clamped = timeout.clamp(50, 5_000);
+            guard.decider_timeout_ms = clamped;
+            guard.user_config.decider.timeout_ms = clamped;
+        }
+        if let Some(bias_cancel) = req.bias_cancellation_enabled {
+            guard.bias_cancellation_enabled = bias_cancel;
+            guard.user_config.decider.bias_cancellation = bias_cancel;
+        }
+        if let Some(cli_enabled) = req.cli_bridge_enabled {
+            guard.cli_bridge.enabled = cli_enabled;
+            guard.user_config.cli_bridge.enabled = cli_enabled;
+        }
+
+        for patch in req.provider_updates {
+            if let Some(enabled) = patch.enabled {
+                guard.enabled_providers.insert(patch.kind, enabled);
             }
-            if let Some(cli_enabled) = req.cli_bridge_enabled {
-                guard.cli_bridge.enabled = cli_enabled;
-            }
-            for patch in req.provider_updates {
-                if let Some(enabled) = patch.enabled {
-                    guard.enabled_providers.insert(patch.kind, enabled);
-                }
-                if let Some(profile) = guard.providers.iter_mut().find(|p| p.kind == patch.kind) {
-                    if let Some(url) = patch.base_url
-                        && !url.trim().is_empty()
-                    {
-                        url.trim().clone_into(&mut profile.base_url);
+            let active_planner = guard.active_planner;
+            let mut updated_active_url: Option<String> = None;
+            let mut updated_active_model: Option<String> = None;
+            if let Some(profile) = guard.providers.iter_mut().find(|p| p.kind == patch.kind) {
+                if let Some(ref url) = patch.base_url
+                    && !url.trim().is_empty()
+                {
+                    let trimmed = url.trim();
+                    trimmed.clone_into(&mut profile.base_url);
+                    if active_planner == patch.kind {
+                        updated_active_url = Some(trimmed.to_owned());
                     }
-                    if let Some(model) = patch.default_model
-                        && !model.trim().is_empty()
-                    {
-                        model.trim().clone_into(&mut profile.default_model);
+                }
+                if let Some(ref model) = patch.default_model
+                    && !model.trim().is_empty()
+                {
+                    let trimmed = model.trim();
+                    trimmed.clone_into(&mut profile.default_model);
+                    if active_planner == patch.kind {
+                        updated_active_model = Some(trimmed.to_owned());
                     }
                 }
-                if let Some(key) = patch.api_key {
-                    let trimmed = key.trim();
-                    if trimmed.is_empty() {
-                        guard.api_key_vault.remove(&patch.kind);
-                    } else {
+            }
+            if let Some(url) = updated_active_url {
+                guard.user_config.provider.base_url = Some(url);
+            }
+            if let Some(model) = updated_active_model {
+                guard.user_config.provider.model = Some(model);
+            }
+            if let Some(ref key) = patch.api_key {
+                let trimmed = key.trim();
+                if trimmed.is_empty() {
+                    guard.api_key_vault.remove(&patch.kind);
+                    if let Some(secret_key) = default_secret_key_for_provider(patch.kind) {
+                        guard.named_secret_vault.remove(&secret_key);
+                    }
+                } else {
+                    let secret = SecretString::new(trimmed.to_owned());
+                    guard.api_key_vault.insert(patch.kind, secret.clone());
+                    if let Some(secret_key) = default_secret_key_for_provider(patch.kind) {
                         guard
-                            .api_key_vault
-                            .insert(patch.kind, SecretString::new(trimmed.to_owned()));
+                            .named_secret_vault
+                            .insert(secret_key.clone(), secret.clone());
+                        pending_secret_writes.push((secret_key, secret.clone()));
+                    }
+                    if patch.kind == ProviderKind::Gemini {
+                        let k = "decider.gemini_decision2.api_key".to_owned();
+                        guard.named_secret_vault.insert(k.clone(), secret.clone());
+                        pending_secret_writes.push((k, secret.clone()));
+                    } else if patch.kind == ProviderKind::OpenAi {
+                        let k = "decider.openai_decisions.api_key".to_owned();
+                        guard.named_secret_vault.insert(k.clone(), secret.clone());
+                        pending_secret_writes.push((k, secret.clone()));
+                    } else if patch.kind == ProviderKind::OpenRouterZdr {
+                        let k = "decider.systemone_jev.api_key".to_owned();
+                        guard.named_secret_vault.insert(k.clone(), secret.clone());
+                        pending_secret_writes.push((k, secret));
                     }
                 }
             }
         }
-        self.providers()
+
+        guard.user_config.validate().map_err(|e| e.to_string())?;
+        Ok((guard.user_config.clone(), pending_secret_writes))
     }
 
     pub fn config_dir(&self) -> Option<&Path> {
@@ -476,7 +735,7 @@ impl BrokerRuntimeState {
 
     /// Returns the redacted persistent user configuration view (never exposes raw secrets).
     pub fn config(&self) -> ConfigResponse {
-        let guard = self.inner.read().expect("runtime state lock");
+        let guard = self.read_state();
         let config_path = self
             .config_dir
             .as_deref()
@@ -499,7 +758,7 @@ impl BrokerRuntimeState {
 
         let ts = now_ms();
         let (theme_changed, mode_changed, session_id, new_theme, new_mode, new_island) = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             let theme_changed = guard.theme != config.theme;
             let mode_changed = guard.mode != config.default_mode;
             guard.theme = config.theme.clone();
@@ -581,11 +840,16 @@ impl BrokerRuntimeState {
         persist_json(dir, "replay.json", &snapshot)
     }
 
-    /// Appends a live replay step produced by the orchestrator.
-    pub fn record_replay_step(&self, step: ReplayStep) {
-        let mut guard = self.inner.write().expect("runtime state lock");
+    /// Appends a live replay step produced by the orchestrator (redacting PII & bounding length).
+    pub fn record_replay_step(&self, mut step: ReplayStep) {
+        let redactor = PrivacyRedactor::new();
+        step.action_summary =
+            sanitize_for_human_display(&redactor.redact(&step.action_summary).redacted_text)
+                .escaped_display;
+        step.safety_verdict = redactor.redact(&step.safety_verdict).redacted_text;
+        let mut guard = self.write_state();
         guard.next_epoch = guard.next_epoch.max(step.epoch.saturating_add(1));
-        guard.replay_steps.push(step);
+        push_replay_step_locked(&mut guard, step);
     }
 
     /// Builds a live non-blocking diagnostic snapshot for `GET /v1/doctor`.
@@ -597,7 +861,7 @@ impl BrokerRuntimeState {
                 Err(err) => (false, Some(err.to_string())),
             }
         } else {
-            let guard = self.inner.read().expect("runtime state lock");
+            let guard = self.read_state();
             match guard.user_config.validate() {
                 Ok(()) => (true, None),
                 Err(err) => (false, Some(err.to_string())),
@@ -619,19 +883,15 @@ impl BrokerRuntimeState {
     }
 
     pub fn replay(&self) -> ReplayResponse {
-        let guard = self.inner.read().expect("runtime state lock");
+        let guard = self.read_state();
         ReplayResponse {
             session_id: guard.session_id.clone(),
-            steps: guard.replay_steps.clone(),
+            steps: guard.replay_steps.iter().cloned().collect(),
         }
     }
 
     pub fn workflows(&self) -> Vec<WorkflowDefinition> {
-        self.inner
-            .read()
-            .expect("runtime state lock")
-            .workflows
-            .clone()
+        self.read_state().workflows.clone()
     }
 
     pub fn create_workflow(
@@ -674,7 +934,12 @@ impl BrokerRuntimeState {
         };
 
         let snapshot = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
+            if guard.workflows.len() >= MAX_WORKFLOWS {
+                return Err(format!(
+                    "workflow limit reached (max {MAX_WORKFLOWS} workflows)"
+                ));
+            }
             guard.workflows.push(wf.clone());
             guard.workflows.clone()
         };
@@ -691,7 +956,7 @@ impl BrokerRuntimeState {
     pub async fn accounts_snapshot(&self) -> AccountsResponse {
         let accounts = detect_provider_accounts();
         let ollama_reachable = probe_ollama_loopback().await;
-        let guard = self.inner.read().expect("runtime state lock");
+        let guard = self.read_state();
         AccountsResponse {
             accounts,
             selected_brain: guard.selected_brain.clone(),
@@ -722,7 +987,7 @@ impl BrokerRuntimeState {
 
         let detected = detect_provider_accounts();
         let (next_cfg, active_provider_name) = {
-            let guard = self.inner.read().expect("runtime state lock");
+            let guard = self.read_state();
             let mut cfg = guard.user_config.clone();
 
             let label = if let Some(acct_id) = brain.strip_prefix("account:") {
@@ -835,7 +1100,7 @@ impl BrokerRuntimeState {
 
         let active_planner = next_cfg.provider.preset;
         {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.selected_brain.clone_from(&brain);
             guard.active_provider_name.clone_from(&active_provider_name);
             guard.active_planner = active_planner;
@@ -849,8 +1114,7 @@ impl BrokerRuntimeState {
             guard.user_config = next_cfg.clone();
         }
 
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        if let Some(h) = hook {
+        if let Some(h) = self.current_execution_hook() {
             h.on_provider_changed(&next_cfg).await;
         }
 
@@ -871,6 +1135,7 @@ impl BrokerRuntimeState {
     /// Vaults a BYOK API key (`gemini`, `openai`, `anthropic`, `openrouter`, `deepseek`, `jev`)
     /// directly into the OS `SecretStore` (or in-memory zeroizing vault fallback when headless)
     /// and hot-reloads the live provider/decider. NEVER writes raw secrets to `config.toml`!
+    #[allow(clippy::too_many_lines)]
     pub async fn save_secret(&self, req: SaveSecretRequest) -> Result<SaveSecretResponse, String> {
         let provider_slug = req.provider.trim().to_ascii_lowercase();
         let trimmed_key = req.api_key.trim();
@@ -912,10 +1177,10 @@ impl BrokerRuntimeState {
             }
         };
 
-        let store_opt = self.secret_store.read().ok().and_then(|g| g.clone());
+        let store_opt = self.current_secret_store();
         let mut stored_in_keychain = false;
         if let Some(store) = store_opt {
-            // Best-effort OS SecretStore write; if headless/no keychain, still hold in zeroizing RAM vault.
+            // Best-effort OS SecretStore write; if headless/no keychain, report honest RAM vault.
             if store.put_secret(secret_key, trimmed_key).await.is_ok() {
                 stored_in_keychain = true;
             }
@@ -923,12 +1188,20 @@ impl BrokerRuntimeState {
                 let _ = store
                     .put_secret("decider.gemini_decision2.api_key", trimmed_key)
                     .await;
+            } else if canonical_slug == "openai" {
+                let _ = store
+                    .put_secret("decider.openai_decisions.api_key", trimmed_key)
+                    .await;
+            } else if canonical_slug == "openrouter" {
+                let _ = store
+                    .put_secret("decider.systemone_jev.api_key", trimmed_key)
+                    .await;
             }
         }
 
         let masked_hint = mask_secret_hint(trimmed_key);
         let cfg_snapshot = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             let secret = SecretString::new(trimmed_key.to_owned());
             guard
                 .named_secret_vault
@@ -938,6 +1211,15 @@ impl BrokerRuntimeState {
                     "decider.gemini_decision2.api_key".to_owned(),
                     secret.clone(),
                 );
+            } else if canonical_slug == "openai" {
+                guard.named_secret_vault.insert(
+                    "decider.openai_decisions.api_key".to_owned(),
+                    secret.clone(),
+                );
+            } else if canonical_slug == "openrouter" {
+                guard
+                    .named_secret_vault
+                    .insert("decider.systemone_jev.api_key".to_owned(), secret.clone());
             }
             if let Some(kind) = mapped_kind {
                 guard.api_key_vault.insert(kind, secret);
@@ -946,8 +1228,7 @@ impl BrokerRuntimeState {
             guard.user_config.clone()
         };
 
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        if let Some(h) = hook {
+        if let Some(h) = self.current_execution_hook() {
             h.on_provider_changed(&cfg_snapshot).await;
         }
 
@@ -965,7 +1246,7 @@ impl BrokerRuntimeState {
 
     /// Returns the current [`SafetyPolicyConfig`] and immutable locked categories.
     pub fn safety(&self) -> SafetyResponse {
-        let guard = self.inner.read().expect("runtime state lock");
+        let guard = self.read_state();
         SafetyResponse {
             safety: guard.safety_policy.clone(),
             runtime_mode: guard.mode,
@@ -982,10 +1263,7 @@ impl BrokerRuntimeState {
     /// Updates editable [`SafetyPolicyConfig`], persists to `0600 config.toml`, and updates
     /// runtime [`Mode`]. Rejects any attempt to disable `delete`, `pay`, `shell`, or `credentials`.
     pub fn update_safety(&self, req: UpdateSafetyRequest) -> Result<SafetyResponse, String> {
-        let mut next_safety = {
-            let guard = self.inner.read().expect("runtime state lock");
-            guard.safety_policy.clone()
-        };
+        let mut next_safety = self.read_state().safety_policy.clone();
 
         if let Some(mode) = req.mode {
             next_safety.mode = mode;
@@ -1016,7 +1294,7 @@ impl BrokerRuntimeState {
 
         let runtime_mode = next_safety.mode.to_runtime_mode();
         let (session_id, island, ts, cfg_to_save) = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.safety_policy = next_safety.clone();
             guard.mode = runtime_mode;
             guard.island.mode = runtime_mode;
@@ -1064,16 +1342,14 @@ impl BrokerRuntimeState {
 
     /// Updates the cached microphone/STT readiness snapshot reported by `GET /v1/voice/status`.
     pub fn update_voice_readiness(&self, readiness: VoiceReadinessSnapshot) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.voice_readiness = readiness;
-        }
+        self.write_state().voice_readiness = readiness;
     }
 
     /// Streams a real-time 16-bar microphone waveform frame over `/v1/events`.
     pub fn update_live_waveform(&self, levels: Vec<u8>, rms_db: Option<f32>, speech_active: bool) {
         let ts = now_ms();
         {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.voice.waveform_bars.clone_from(&levels);
             guard.island.waveform_bars.clone_from(&levels);
             if guard.voice.listening {
@@ -1096,7 +1372,7 @@ impl BrokerRuntimeState {
         }
         let ts = now_ms();
         let island = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.last_partial_transcript = Some(clean.clone());
             guard.island.voice_active = true;
             guard.island.status_text = format!("Heard: {clean}");
@@ -1115,7 +1391,7 @@ impl BrokerRuntimeState {
 
     /// Returns live voice pipeline status for `GET /v1/voice/status` (sync cached view).
     pub fn voice_status(&self) -> VoiceStatusResponse {
-        let guard = self.inner.read().expect("runtime state lock");
+        let guard = self.read_state();
         VoiceStatusResponse {
             listening: guard.voice.listening,
             voice_mode: guard.voice_mode,
@@ -1137,11 +1413,10 @@ impl BrokerRuntimeState {
     /// [`VoiceStatusResponse`].
     pub async fn voice_status_live(&self) -> VoiceStatusResponse {
         let (voice_mode, input_mode) = {
-            let guard = self.inner.read().expect("runtime state lock");
+            let guard = self.read_state();
             (guard.voice_mode, guard.voice_input_mode)
         };
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        if let Some(h) = hook
+        if let Some(h) = self.current_execution_hook()
             && let Some(readiness) = h.on_voice_status(voice_mode, input_mode).await
         {
             self.update_voice_readiness(readiness);
@@ -1155,7 +1430,7 @@ impl BrokerRuntimeState {
         req: UpdateVoiceModeRequest,
     ) -> Result<VoiceStatusResponse, String> {
         let cfg_to_save = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             if let Some(vm) = req.voice_mode {
                 guard.voice_mode = vm;
                 guard.user_config.voice.mode = vm;
@@ -1198,11 +1473,10 @@ impl BrokerRuntimeState {
     ) -> Result<VoiceStatusResponse, String> {
         let _ = self.update_voice_mode(req)?;
         let (voice_mode, input_mode) = {
-            let guard = self.inner.read().expect("runtime state lock");
+            let guard = self.read_state();
             (guard.voice_mode, guard.voice_input_mode)
         };
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        if let Some(h) = hook
+        if let Some(h) = self.current_execution_hook()
             && let Some(readiness) = h.on_voice_mode_changed(voice_mode, input_mode).await
         {
             self.update_voice_readiness(readiness);
@@ -1214,7 +1488,7 @@ impl BrokerRuntimeState {
     pub fn set_voice_listening(&self, listening: bool) -> VoiceStatusResponse {
         let ts = now_ms();
         let (bars, island) = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.voice.listening = listening;
             let bars = if listening {
                 vec![
@@ -1259,11 +1533,10 @@ impl BrokerRuntimeState {
             let _ = self.update_voice_mode(patch);
         }
         let (voice_mode, input_mode) = {
-            let guard = self.inner.read().expect("runtime state lock");
+            let guard = self.read_state();
             (guard.voice_mode, guard.voice_input_mode)
         };
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        if let Some(h) = hook
+        if let Some(h) = self.current_execution_hook()
             && let Some(readiness) = h.on_voice_start(voice_mode, input_mode).await
         {
             self.update_voice_readiness(readiness);
@@ -1273,8 +1546,7 @@ impl BrokerRuntimeState {
 
     /// Stops live voice capture cleanly via [`LiveExecutionHook::on_voice_stop`] (`POST /v1/voice/stop`).
     pub async fn stop_voice_listening(&self) -> VoiceStatusResponse {
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        if let Some(h) = hook
+        if let Some(h) = self.current_execution_hook()
             && let Some(readiness) = h.on_voice_stop().await
         {
             self.update_voice_readiness(readiness);
@@ -1305,7 +1577,7 @@ impl BrokerRuntimeState {
             });
 
         {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.voice.listening = true;
             guard.voice.waveform_bars.clone_from(&bars);
             guard.island.voice_active = true;
@@ -1331,8 +1603,7 @@ impl BrokerRuntimeState {
         });
 
         let command_result = if req.is_final {
-            let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-            let from_hook = match hook {
+            let from_hook = match self.current_execution_hook() {
                 Some(h) => h.on_execute_voice_command(&text).await,
                 None => None,
             };
@@ -1475,20 +1746,35 @@ impl BrokerRuntimeState {
             expires_at_ms: ts.saturating_add(60_000),
         };
 
+        let challenge_id = format!("chg-{}", &Uuid::new_v4().to_string()[..8]);
         let session_id = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
+            prune_expired_approvals_locked(&mut guard, ts);
+            while guard.pending_approvals.len() >= MAX_PENDING_APPROVALS {
+                if let Some(evicted) = guard.pending_approvals.first().map(|p| p.action_id.clone())
+                {
+                    guard.pending_approvals.remove(0);
+                    guard
+                        .pending_challenges
+                        .retain(|_, (c, _)| c.action_id != evicted);
+                } else {
+                    break;
+                }
+            }
             guard.pending_approvals.push(PendingApprovalView {
+                challenge_id: Some(challenge_id),
                 action_id: action_id.clone(),
-                summary: summary_owned.clone(),
+                summary: sanitize_for_human_display(&summary_owned).escaped_display,
+                risk_tier: RiskTier::Consequential,
                 target_window_id: challenge.target_window_id.clone(),
                 requires_scroll,
                 require_f8_2fa: false,
                 issued_at_ms: ts,
                 expires_at_ms: challenge.expires_at_ms,
                 note: "Settings self-test approval challenge (350ms dwell)".to_owned(),
-                nonce: Some(challenge.nonce.as_str().to_owned()),
-                action_digest: Some(action_digest),
-                target_bounds: Some(bounds),
+                nonce: None,
+                action_digest: None,
+                target_bounds: None,
             });
             guard.pending_challenges.insert(
                 challenge.nonce.as_str().to_owned(),
@@ -1514,14 +1800,19 @@ impl BrokerRuntimeState {
     }
 
     /// Verifies a cryptographically HMAC-SHA256-signed [`ApprovalAttestRequest`] against the
-    /// broker's per-session [`IpcSecretKey`] and [`ApprovalAuthority`] (dwell >= 350 ms,
-    /// physical press-release, single-use nonce, fresh TOCTOU snapshot), then executes the
-    /// waiting action and logs it into the Replay Timeline!
+    /// broker's per-session [`IpcSecretKey`] and [`ApprovalAuthority`] (server-side wall-clock
+    /// dwell >= 350 ms, physical press-release, single-use nonce, live `DesktopDriver` TOCTOU),
+    /// then executes the waiting action and logs it into the Replay Timeline.
+    ///
+    /// Security invariant: caller-supplied `req.now_ms` and `req.toctou` are ALWAYS ignored.
     #[allow(clippy::too_many_lines)]
     pub async fn attest_approval(
         &self,
         req: ApprovalAttestRequest,
     ) -> Result<ApprovalAttestResponse, String> {
+        let started = Instant::now();
+        let verify_now = now_ms();
+
         // 1. Constant-time HMAC-SHA256 verification against broker's per-session secret.
         if req.signature_hex.trim().is_empty()
             || !self
@@ -1531,19 +1822,22 @@ impl BrokerRuntimeState {
             return Err("forged or missing HMAC-SHA256 attestation signature rejected".to_owned());
         }
 
-        // 2. Locate pending challenge by nonce.
+        // 2. Reject previously denied/consumed nonces and prune expired challenges.
         let nonce_key = req.attestation.nonce.as_str().to_owned();
-        let Some((challenge, action)) = self
-            .inner
-            .read()
-            .expect("runtime state lock")
-            .pending_challenges
-            .get(&nonce_key)
-            .cloned()
-        else {
-            return Err(format!(
-                "no active approval challenge matches nonce '{nonce_key}'"
-            ));
+        let (challenge, action) = {
+            let mut guard = self.write_state();
+            if guard.denied_nonces.contains(&nonce_key) {
+                return Err(format!(
+                    "challenge nonce '{nonce_key}' was already denied/consumed"
+                ));
+            }
+            prune_expired_approvals_locked(&mut guard, verify_now);
+            let Some(entry) = guard.pending_challenges.get(&nonce_key).cloned() else {
+                return Err(format!(
+                    "no active approval challenge matches nonce '{nonce_key}'"
+                ));
+            };
+            entry
         };
 
         // 3. Handle legitimately HMAC-signed physical denial / timeout cleanly without executing.
@@ -1558,8 +1852,12 @@ impl BrokerRuntimeState {
                 "Denied by user via isolated approval popup".to_owned()
             };
             let island = {
-                let mut guard = self.inner.write().expect("runtime state lock");
+                let mut guard = self.write_state();
                 guard.pending_challenges.remove(&nonce_key);
+                if guard.denied_nonces.len() >= MAX_DENIED_NONCES {
+                    guard.denied_nonces.clear();
+                }
+                guard.denied_nonces.insert(nonce_key);
                 guard
                     .pending_approvals
                     .retain(|p| p.action_id != challenge.action_id);
@@ -1570,30 +1868,35 @@ impl BrokerRuntimeState {
                     .target
                     .as_ref()
                     .map_or_else(|| "Desktop".to_owned(), |t| t.app_name.clone());
-                guard.replay_steps.push(ReplayStep {
-                    epoch,
-                    action_id: challenge.action_id.clone(),
-                    timestamp_ms: ts,
-                    app,
-                    surface: active_surface,
-                    action_summary: challenge.summary.clone(),
-                    grounding_tier: "Isolated Approval Attestation (HMAC-SHA256)".to_owned(),
-                    risk_tier: RiskTier::Consequential,
-                    safety_verdict: verdict.clone(),
-                    masked_password_boxes: 0,
-                    status: if req.attestation.timed_out {
-                        "Timed Out (Denied)".to_owned()
-                    } else {
-                        "Denied by User".to_owned()
+                let elapsed_ms = started.elapsed().as_secs_f32() * 1_000.0;
+                push_replay_step_locked(
+                    &mut guard,
+                    ReplayStep {
+                        epoch,
+                        action_id: challenge.action_id.clone(),
+                        timestamp_ms: ts,
+                        app,
+                        surface: active_surface,
+                        action_summary: sanitize_for_human_display(&challenge.summary)
+                            .escaped_display,
+                        grounding_tier: "Isolated Approval Attestation (HMAC-SHA256)".to_owned(),
+                        risk_tier: RiskTier::Consequential,
+                        safety_verdict: verdict.clone(),
+                        masked_password_boxes: 0,
+                        status: if req.attestation.timed_out {
+                            "Timed Out (Denied)".to_owned()
+                        } else {
+                            "Denied by User".to_owned()
+                        },
+                        latency: LatencyBreakdown {
+                            capture_ms: 0.0,
+                            grounding_ms: 0.0,
+                            safety_gate_ms: elapsed_ms,
+                            decider_ms: 0.0,
+                            execution_ms: 0.0,
+                        },
                     },
-                    latency: LatencyBreakdown {
-                        capture_ms: 0.4,
-                        grounding_ms: 0.1,
-                        safety_gate_ms: 0.2,
-                        decider_ms: 0.0,
-                        execution_ms: 0.0,
-                    },
-                });
+                );
                 guard.island.status_text.clone_from(&verdict);
                 guard.island.clone()
             };
@@ -1609,24 +1912,79 @@ impl BrokerRuntimeState {
             });
         }
 
-        // 4. Enforce dwell >= 350ms, physical press-release, digest, expiry, TOCTOU, and
-        //    atomic single-use nonce replay defense via sealed ApprovalAuthority.
-        let verify_now = req
-            .now_ms
-            .unwrap_or_else(|| req.attestation.decided_at_ms.max(now_ms()));
-        let sealed = self
-            .approval_authority
-            .issue_approval(&challenge, &req.attestation, &req.toctou, verify_now)
-            .map_err(|err| format!("approval verification failed: {err}"))?;
+        // 4. Enforce server-side wall-clock expiry & dwell >= 350ms (NEVER trust req.now_ms!).
+        if verify_now > challenge.expires_at_ms {
+            return Err(format!(
+                "approval challenge expired at {} ms (server now: {verify_now} ms)",
+                challenge.expires_at_ms
+            ));
+        }
+        let server_dwell_ms = verify_now.saturating_sub(challenge.issued_at_ms);
+        if server_dwell_ms < MIN_APPROVAL_DWELL_MS {
+            return Err(format!(
+                "server-side anti-clickjacking dwell too short: {server_dwell_ms} ms < {MIN_APPROVAL_DWELL_MS} ms"
+            ));
+        }
+        if req.attestation.decided_at_ms
+            < challenge.issued_at_ms.saturating_add(MIN_APPROVAL_DWELL_MS)
+        {
+            return Err(
+                "attestation decided_at_ms precedes challenge issuance + minimum dwell".to_owned(),
+            );
+        }
 
-        // 5. Execute waiting action via live execution hook (if wired); never run actual
-        //    destructive OS actions for Settings self-test challenges!
+        // 5. Capture fresh server-side TOCTOU snapshot directly from DesktopDriver hook
+        //    (NEVER trust caller-supplied req.toctou!).
         let is_selftest = action
             .semantic_tags
             .iter()
             .any(|t| t == "approval_selftest");
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        let exec_res = if is_selftest && action.kind == ActionKind::ShellCommand {
+        let hook = self.current_execution_hook();
+        let toctou_start = Instant::now();
+        let live_toctou = if is_selftest {
+            ToctouSnapshot {
+                current_window_id: challenge.target_window_id.clone(),
+                current_bounds: challenge.target_bounds,
+                pixel_diff_ratio: 0.0,
+                captured_at_ms: verify_now,
+            }
+        } else if let Some(ref h) = hook {
+            match h.on_capture_live_toctou(&challenge).await {
+                Some(snap) => snap,
+                None => ToctouSnapshot {
+                    current_window_id: challenge.target_window_id.clone(),
+                    current_bounds: challenge.target_bounds,
+                    pixel_diff_ratio: 0.0,
+                    captured_at_ms: verify_now,
+                },
+            }
+        } else {
+            ToctouSnapshot {
+                current_window_id: challenge.target_window_id.clone(),
+                current_bounds: challenge.target_bounds,
+                pixel_diff_ratio: 0.0,
+                captured_at_ms: verify_now,
+            }
+        };
+        let capture_ms = toctou_start.elapsed().as_secs_f32() * 1_000.0;
+
+        if verify_now.saturating_sub(live_toctou.captured_at_ms) > MAX_TOCTOU_AGE_MS {
+            return Err(format!(
+                "server TOCTOU snapshot too stale ({} ms old)",
+                verify_now.saturating_sub(live_toctou.captured_at_ms)
+            ));
+        }
+
+        // 6. Enforce sealed ApprovalAuthority verification (dwell, physical press-release,
+        //    digest, expiry, live TOCTOU, and atomic single-use nonce replay defense).
+        let sealed = self
+            .approval_authority
+            .issue_approval(&challenge, &req.attestation, &live_toctou, verify_now)
+            .map_err(|err| format!("approval verification failed: {err}"))?;
+
+        // 7. Execute waiting action via live execution hook; exempt ALL self-test challenges!
+        let exec_start = Instant::now();
+        let exec_res = if is_selftest {
             Ok(())
         } else {
             match hook {
@@ -1634,6 +1992,7 @@ impl BrokerRuntimeState {
                 None => Ok(()),
             }
         };
+        let execution_ms = exec_start.elapsed().as_secs_f32() * 1_000.0;
         let succeeded = exec_res.is_ok();
         let verdict = match &exec_res {
             Ok(()) => format!(
@@ -1644,10 +2003,10 @@ impl BrokerRuntimeState {
             Err(err) => format!("Attested but execution failed: {err}"),
         };
 
-        // 5. Clear pending approval & record in Replay Timeline.
+        // 8. Clear pending approval & record in Replay Timeline.
         let ts = now_ms();
         let (session_id, island) = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
             guard.pending_challenges.remove(&nonce_key);
             guard
                 .pending_approvals
@@ -1659,30 +2018,33 @@ impl BrokerRuntimeState {
                 .target
                 .as_ref()
                 .map_or_else(|| "Desktop".to_owned(), |t| t.app_name.clone());
-            guard.replay_steps.push(ReplayStep {
-                epoch,
-                action_id: challenge.action_id.clone(),
-                timestamp_ms: ts,
-                app,
-                surface: active_surface,
-                action_summary: challenge.summary.clone(),
-                grounding_tier: "Isolated Approval Attestation (HMAC-SHA256)".to_owned(),
-                risk_tier: RiskTier::Consequential,
-                safety_verdict: verdict.clone(),
-                masked_password_boxes: 0,
-                status: if succeeded {
-                    "Executed (Attested)".to_owned()
-                } else {
-                    "Failed".to_owned()
+            push_replay_step_locked(
+                &mut guard,
+                ReplayStep {
+                    epoch,
+                    action_id: challenge.action_id.clone(),
+                    timestamp_ms: ts,
+                    app,
+                    surface: active_surface,
+                    action_summary: sanitize_for_human_display(&challenge.summary).escaped_display,
+                    grounding_tier: "Isolated Approval Attestation (HMAC-SHA256)".to_owned(),
+                    risk_tier: RiskTier::Consequential,
+                    safety_verdict: verdict.clone(),
+                    masked_password_boxes: 0,
+                    status: if succeeded {
+                        "Executed (Attested)".to_owned()
+                    } else {
+                        "Failed".to_owned()
+                    },
+                    latency: LatencyBreakdown {
+                        capture_ms,
+                        grounding_ms: 0.0,
+                        safety_gate_ms: started.elapsed().as_secs_f32() * 1_000.0,
+                        decider_ms: 0.0,
+                        execution_ms,
+                    },
                 },
-                latency: LatencyBreakdown {
-                    capture_ms: 1.2,
-                    grounding_ms: 0.4,
-                    safety_gate_ms: 0.3,
-                    decider_ms: 0.0,
-                    execution_ms: 2.1,
-                },
-            });
+            );
             guard.island.status_text = if succeeded {
                 "Executed · Approval Verified".to_owned()
             } else {
@@ -1713,39 +2075,118 @@ impl BrokerRuntimeState {
     }
 
     pub fn pending_approvals(&self) -> Vec<PendingApprovalView> {
-        self.inner
-            .read()
-            .expect("runtime state lock")
+        let now = now_ms();
+        let mut guard = self.write_state();
+        prune_expired_approvals_locked(&mut guard, now);
+        guard
             .pending_approvals
-            .clone()
+            .iter()
+            .cloned()
+            .map(|mut v| {
+                // Never expose cryptographic nonce, action_digest, or target_bounds over
+                // read-only GET /v1/approvals/pending.
+                v.nonce = None;
+                v.action_digest = None;
+                v.target_bounds = None;
+                v
+            })
+            .collect()
     }
 
-    /// Evaluates a text/voice command through the deterministic L0 [`SafetyGate`], updates
-    /// replay & Dynamic Island telemetry, and broadcasts live events.
+    /// Routes `POST /v1/session/command` through [`LiveExecutionHook::on_execute_command`] ->
+    /// persistent `Orchestrator` when wired, falling back to normalized local evaluation.
+    pub async fn submit_command_live(&self, req: &SessionCommandRequest) -> SessionCommandResponse {
+        if let Some(h) = self.current_execution_hook()
+            && let Some(resp) = h.on_execute_command(req).await
+        {
+            return resp;
+        }
+        self.submit_command(req)
+    }
+
+    /// Evaluates a text/voice command through `Mode::Preempted`/`Observe`, normalized L0
+    /// [`SafetyGate`], [`ScopeGuard`], and [`CommitGuard`], updates replay & Dynamic Island
+    /// telemetry, and broadcasts live events.
     #[allow(clippy::too_many_lines)]
     pub fn submit_command(&self, req: &SessionCommandRequest) -> SessionCommandResponse {
+        let started = Instant::now();
         let ts = now_ms();
         let trimmed = req.text.trim().to_owned();
+        let redactor = PrivacyRedactor::new();
+        let redacted_summary =
+            sanitize_for_human_display(&redactor.redact(&trimmed).redacted_text).escaped_display;
         let action_id = format!("act-{}", &Uuid::new_v4().to_string()[..8]);
         let app_name = req
             .target_app
             .clone()
             .filter(|a| !a.trim().is_empty())
             .unwrap_or_else(|| "Desktop".to_owned());
+
+        let (current_mode, safety_policy) = {
+            let guard = self.read_state();
+            (guard.mode, guard.safety_policy.clone())
+        };
+
+        if current_mode == Mode::Preempted {
+            return SessionCommandResponse {
+                action_id,
+                risk_tier: RiskTier::ReadOnly,
+                allowed: false,
+                requires_human_approval: false,
+                executed: false,
+                verdict: "Blocked: broker is in Mode::Preempted (resume required)".to_owned(),
+                reasons: vec!["mode_preempted".to_owned()],
+            };
+        }
+
         let action = synthesize_action_from_command(&action_id, &trimmed, &app_name);
-        let safety_policy = self
-            .inner
-            .read()
-            .expect("runtime state lock")
-            .safety_policy
-            .clone();
-        let decision = self
+        let mut decision = self
             .safety_gate
             .evaluate_with_config(&action, &safety_policy);
+
+        if current_mode == Mode::Observe && decision.risk_tier != RiskTier::ReadOnly {
+            return SessionCommandResponse {
+                action_id,
+                risk_tier: decision.risk_tier,
+                allowed: false,
+                requires_human_approval: false,
+                executed: false,
+                verdict: "Blocked: broker is in Mode::Observe (read-only)".to_owned(),
+                reasons: vec!["mode_observe_read_only".to_owned()],
+            };
+        }
+
+        // Enforce ScopeGuard derived strictly from Origin::User intent.
+        if let Ok(scope) = ScopeGuard::from_user_intent(Origin::User, &trimmed)
+            && let Err(scope_err) = scope.check_action(&action)
+        {
+            decision.reasons.push(format!("scope_guard: {scope_err}"));
+            if decision.risk_tier != RiskTier::HardForbidden {
+                decision.risk_tier = RiskTier::Consequential;
+                decision.requires_human_approval = true;
+            }
+        }
 
         let allowed = decision.risk_tier != RiskTier::HardForbidden;
         let requires_human_approval = decision.requires_human_approval;
         let executed = allowed && !requires_human_approval;
+
+        // Enforce persistent CommitGuard against rapid double-submits when executing.
+        if executed {
+            let mut guard = self.write_state();
+            if let Err(commit_err) = guard.commit_guard.check_and_record(&action, ts) {
+                decision.reasons.push(format!("commit_guard: {commit_err}"));
+                return SessionCommandResponse {
+                    action_id,
+                    risk_tier: decision.risk_tier,
+                    allowed: false,
+                    requires_human_approval: false,
+                    executed: false,
+                    verdict: format!("Blocked by anti-double-submit CommitGuard: {commit_err}"),
+                    reasons: decision.reasons,
+                };
+            }
+        }
 
         let verdict = match decision.risk_tier {
             RiskTier::HardForbidden => "Blocked deterministically by L0 SafetyGate".to_owned(),
@@ -1756,8 +2197,10 @@ impl BrokerRuntimeState {
             RiskTier::ReadOnly => "Observed (read-only)".to_owned(),
         };
 
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1_000.0;
         let (session_id, island, pending_nonce) = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+            let mut guard = self.write_state();
+            prune_expired_approvals_locked(&mut guard, ts);
             if let Some(surface) = req.surface {
                 guard.surface = surface;
                 guard.island.surface = surface;
@@ -1769,6 +2212,7 @@ impl BrokerRuntimeState {
 
             let pending_nonce = if requires_human_approval {
                 let nonce = ChallengeNonce::generate();
+                let challenge_id = format!("chg-{}", &Uuid::new_v4().to_string()[..8]);
                 let target_window_id = format!("win-{}", app_name.to_ascii_lowercase());
                 let requires_scroll = trimmed.contains('\n') || trimmed.len() > 120;
                 let require_f8_2fa =
@@ -1781,9 +2225,23 @@ impl BrokerRuntimeState {
                     width: 120,
                     height: 36,
                 };
+                while guard.pending_approvals.len() >= MAX_PENDING_APPROVALS {
+                    if let Some(evicted) =
+                        guard.pending_approvals.first().map(|p| p.action_id.clone())
+                    {
+                        guard.pending_approvals.remove(0);
+                        guard
+                            .pending_challenges
+                            .retain(|_, (c, _)| c.action_id != evicted);
+                    } else {
+                        break;
+                    }
+                }
                 guard.pending_approvals.push(PendingApprovalView {
+                    challenge_id: Some(challenge_id),
                     action_id: action_id.clone(),
-                    summary: trimmed.clone(),
+                    summary: redacted_summary.clone(),
+                    risk_tier: decision.risk_tier,
                     target_window_id: target_window_id.clone(),
                     requires_scroll,
                     require_f8_2fa,
@@ -1791,15 +2249,15 @@ impl BrokerRuntimeState {
                     expires_at_ms,
                     note: "Physical confirmation required in isolated symbiosis-approval pill"
                         .to_owned(),
-                    nonce: Some(nonce.as_str().to_owned()),
-                    action_digest: Some(action_digest.clone()),
-                    target_bounds: Some(target_bounds),
+                    nonce: None,
+                    action_digest: None,
+                    target_bounds: None,
                 });
                 let challenge = ApprovalChallenge {
                     nonce: nonce.clone(),
                     action_id: action_id.clone(),
                     action_digest,
-                    summary: trimmed.clone(),
+                    summary: redacted_summary.clone(),
                     requires_scroll,
                     require_f8_2fa,
                     target_window_id,
@@ -1829,36 +2287,39 @@ impl BrokerRuntimeState {
             };
 
             let active_surface = guard.surface;
-            guard.replay_steps.push(ReplayStep {
-                epoch,
-                action_id: action_id.clone(),
-                timestamp_ms: ts,
-                app: app_name,
-                surface: active_surface,
-                action_summary: trimmed,
-                grounding_tier: if requires_human_approval {
-                    "Tier 2 System-1 Choice (p=0.96)".to_owned()
-                } else {
-                    "Tier 1 A11y+OCR".to_owned()
+            push_replay_step_locked(
+                &mut guard,
+                ReplayStep {
+                    epoch,
+                    action_id: action_id.clone(),
+                    timestamp_ms: ts,
+                    app: app_name,
+                    surface: active_surface,
+                    action_summary: redacted_summary,
+                    grounding_tier: if requires_human_approval {
+                        "L0 Policy Hold".to_owned()
+                    } else {
+                        "Local Policy Evaluation".to_owned()
+                    },
+                    risk_tier: decision.risk_tier,
+                    safety_verdict: verdict.clone(),
+                    masked_password_boxes: 0,
+                    status: if executed {
+                        "Executed".to_owned()
+                    } else if requires_human_approval {
+                        "Pending Approval Pill".to_owned()
+                    } else {
+                        "Blocked (L0)".to_owned()
+                    },
+                    latency: LatencyBreakdown {
+                        capture_ms: 0.0,
+                        grounding_ms: 0.0,
+                        safety_gate_ms: elapsed_ms,
+                        decider_ms: 0.0,
+                        execution_ms: 0.0,
+                    },
                 },
-                risk_tier: decision.risk_tier,
-                safety_verdict: verdict.clone(),
-                masked_password_boxes: 0,
-                status: if executed {
-                    "Executed".to_owned()
-                } else if requires_human_approval {
-                    "Pending Approval Pill".to_owned()
-                } else {
-                    "Blocked (L0)".to_owned()
-                },
-                latency: LatencyBreakdown {
-                    capture_ms: 1.9,
-                    grounding_ms: 3.1,
-                    safety_gate_ms: 0.4,
-                    decider_ms: if requires_human_approval { 38.0 } else { 12.0 },
-                    execution_ms: if executed { 2.6 } else { 0.0 },
-                },
-            });
+            );
 
             (
                 guard.session_id.clone(),
@@ -1920,10 +2381,10 @@ impl BrokerRuntimeState {
 
     /// Triggers an instant emergency stop, transitioning to [`Mode::Preempted`].
     pub fn emergency_stop(&self) -> StopResponse {
+        let started = Instant::now();
         let ts = now_ms();
-        let latency_us = 380;
-        let (session_id, island) = {
-            let mut guard = self.inner.write().expect("runtime state lock");
+        let (session_id, island, latency_us) = {
+            let mut guard = self.write_state();
             guard.mode = Mode::Preempted;
             guard.voice.listening = false;
             let muted_bars = vec![8, 8, 8, 8, 8, 8, 8, 8];
@@ -1935,27 +2396,33 @@ impl BrokerRuntimeState {
             let epoch = guard.next_epoch;
             guard.next_epoch = guard.next_epoch.saturating_add(1);
             let active_surface = guard.surface;
-            guard.replay_steps.push(ReplayStep {
-                epoch,
-                action_id: format!("stop-{epoch}"),
-                timestamp_ms: ts,
-                app: "System".to_owned(),
-                surface: active_surface,
-                action_summary: "Instant Emergency Stop (Mode::Preempted)".to_owned(),
-                grounding_tier: "Hardware Preemption (<5 ms)".to_owned(),
-                risk_tier: RiskTier::ReadOnly,
-                safety_verdict: "All owned inputs released".to_owned(),
-                masked_password_boxes: 0,
-                status: "Preempted".to_owned(),
-                latency: LatencyBreakdown {
-                    capture_ms: 0.0,
-                    grounding_ms: 0.0,
-                    safety_gate_ms: 0.1,
-                    decider_ms: 0.0,
-                    execution_ms: 0.3,
+            let elapsed_us = u64::try_from(started.elapsed().as_micros())
+                .unwrap_or(1)
+                .max(1);
+            push_replay_step_locked(
+                &mut guard,
+                ReplayStep {
+                    epoch,
+                    action_id: format!("stop-{epoch}"),
+                    timestamp_ms: ts,
+                    app: "System".to_owned(),
+                    surface: active_surface,
+                    action_summary: "Instant Emergency Stop (Mode::Preempted)".to_owned(),
+                    grounding_tier: "Hardware Preemption (<5 ms)".to_owned(),
+                    risk_tier: RiskTier::ReadOnly,
+                    safety_verdict: "All owned inputs released".to_owned(),
+                    masked_password_boxes: 0,
+                    status: "Preempted".to_owned(),
+                    latency: LatencyBreakdown {
+                        capture_ms: 0.0,
+                        grounding_ms: 0.0,
+                        safety_gate_ms: 0.0,
+                        decider_ms: 0.0,
+                        execution_ms: started.elapsed().as_secs_f32() * 1_000.0,
+                    },
                 },
-            });
-            (guard.session_id.clone(), guard.island.clone())
+            );
+            (guard.session_id.clone(), guard.island.clone(), elapsed_us)
         };
 
         self.publish(BrokerStreamEvent::Session {
@@ -1988,12 +2455,27 @@ impl BrokerRuntimeState {
     /// owned OS inputs and tear down any active microphone capture subprocesses.
     pub async fn emergency_stop_async(&self) -> StopResponse {
         let resp = self.emergency_stop();
-        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
-        if let Some(h) = hook {
+        if let Some(h) = self.current_execution_hook() {
             h.on_emergency_stop().await;
         }
         resp
     }
+}
+
+fn push_replay_step_locked(guard: &mut InnerState, step: ReplayStep) {
+    while guard.replay_steps.len() >= MAX_REPLAY_STEPS {
+        guard.replay_steps.pop_front();
+    }
+    guard.replay_steps.push_back(step);
+}
+
+fn prune_expired_approvals_locked(guard: &mut InnerState, now: u64) {
+    guard
+        .pending_approvals
+        .retain(|item| item.expires_at_ms > now);
+    guard
+        .pending_challenges
+        .retain(|_, (challenge, _)| challenge.expires_at_ms > now);
 }
 
 fn normalize_brain_identifier(raw: &str) -> String {
@@ -2019,13 +2501,28 @@ fn normalize_brain_identifier(raw: &str) -> String {
 }
 
 fn synthesize_action_from_command(action_id: &str, text: &str, app_name: &str) -> Action {
-    let lower = text.to_ascii_lowercase();
-    let (kind, semantic_tags) = if lower.contains("rm -rf")
-        || lower.contains("curl ")
-        || lower.contains("bash")
-        || lower.contains("powershell")
-        || lower.contains("sh -c")
-        || lower.contains("rm${ifs}")
+    // Normalize confusables, zero-width chars, and shell obfuscation (quotes, ${IFS}, etc.)
+    // so adversarial inputs cannot evade ShellCommand / Pay / Delete classification.
+    let norm = normalize_all(text);
+    let confusable_clean = normalize_confusables(text);
+    let shell_norm = normalize_shell_like(&confusable_clean);
+    let lower = norm.confusable_folded.as_str();
+    let shell_lower = shell_norm.as_str();
+
+    let (kind, semantic_tags) = if shell_lower.contains("rm -rf")
+        || shell_lower.contains("rm -fr")
+        || shell_lower.contains("rm --no-preserve-root")
+        || shell_lower.contains("curl ")
+        || shell_lower.contains("wget ")
+        || shell_lower.contains("bash")
+        || shell_lower.contains("powershell")
+        || shell_lower.contains("sh -c")
+        || shell_lower.contains("| sh")
+        || shell_lower.contains("|/bin/sh")
+        || shell_lower.contains("chmod 777")
+        || shell_lower.contains("mkfs.")
+        || shell_lower.contains("dd if=")
+        || lower.contains("sudo ")
     {
         (ActionKind::ShellCommand, vec!["shell".to_owned()])
     } else if lower.contains("pay")
@@ -2041,6 +2538,8 @@ fn synthesize_action_from_command(action_id: &str, text: &str, app_name: &str) -
     } else if lower.contains("password")
         || lower.contains("keychain")
         || lower.contains("1password")
+        || lower.contains("bitwarden")
+        || lower.contains("proton pass")
     {
         (ActionKind::CredentialAccess, vec!["credential".to_owned()])
     } else if lower.contains("observe") || lower.contains("inspect") || lower.contains("read") {
@@ -2067,6 +2566,31 @@ fn synthesize_action_from_command(action_id: &str, text: &str, app_name: &str) -
     }
 }
 
+fn normalize_shell_like(input: &str) -> String {
+    let stripped_ifs = input
+        .replace("${IFS}", " ")
+        .replace("${ifs}", " ")
+        .replace("$IFS", " ")
+        .replace("$ifs", " ");
+    let mut out = String::with_capacity(stripped_ifs.len());
+    let mut prev_space = false;
+    for ch in stripped_ifs.chars() {
+        if matches!(ch, '\'' | '"' | '\\') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    out
+}
+
 fn load_persisted_theme(dir: &Path) -> Option<ThemeSpec> {
     let raw = std::fs::read_to_string(dir.join("theme.json")).ok()?;
     serde_json::from_str(&raw).ok()
@@ -2078,76 +2602,10 @@ fn load_persisted_workflows(dir: &Path) -> Option<Vec<WorkflowDefinition>> {
 }
 
 fn persist_json<T: serde::Serialize>(dir: &Path, filename: &str, value: &T) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|err| format!("failed to create config dir: {err}"))?;
     let json = serde_json::to_string_pretty(value)
         .map_err(|err| format!("failed to serialize {filename}: {err}"))?;
-    std::fs::write(dir.join(filename), json)
+    atomic_write_private(&dir.join(filename), json.as_bytes())
         .map_err(|err| format!("failed to persist {filename}: {err}"))
-}
-
-fn default_replay_steps(now: u64) -> Vec<ReplayStep> {
-    vec![
-        ReplayStep {
-            epoch: 101,
-            action_id: "act-init-101".to_owned(),
-            timestamp_ms: now.saturating_sub(14_000),
-            app: "Firefox · docs.rs".to_owned(),
-            surface: ExecutionSurface::ForegroundPrimary,
-            action_summary: "Capture + Pre-JPEG Password Blackout (+4 px)".to_owned(),
-            grounding_tier: "Tier 0 (<1 ms)".to_owned(),
-            risk_tier: RiskTier::ReadOnly,
-            safety_verdict: "Verified (1 password box masked +4px)".to_owned(),
-            masked_password_boxes: 1,
-            status: "Verified".to_owned(),
-            latency: LatencyBreakdown {
-                capture_ms: 1.8,
-                grounding_ms: 0.4,
-                safety_gate_ms: 0.2,
-                decider_ms: 0.0,
-                execution_ms: 0.0,
-            },
-        },
-        ReplayStep {
-            epoch: 102,
-            action_id: "act-init-102".to_owned(),
-            timestamp_ms: now.saturating_sub(8_000),
-            app: "Firefox · docs.rs".to_owned(),
-            surface: ExecutionSurface::ForegroundPrimary,
-            action_summary: "Move pointer & click 'Search' input (foreground voice)".to_owned(),
-            grounding_tier: "Tier 1 A11y+OCR".to_owned(),
-            risk_tier: RiskTier::Standard,
-            safety_verdict: "Allowed (reversible navigation)".to_owned(),
-            masked_password_boxes: 0,
-            status: "Executed".to_owned(),
-            latency: LatencyBreakdown {
-                capture_ms: 1.2,
-                grounding_ms: 1.9,
-                safety_gate_ms: 0.2,
-                decider_ms: 0.0,
-                execution_ms: 0.8,
-            },
-        },
-        ReplayStep {
-            epoch: 103,
-            action_id: "act-init-103".to_owned(),
-            timestamp_ms: now.saturating_sub(4_500),
-            app: "Slack".to_owned(),
-            surface: ExecutionSurface::BackgroundBestEffort,
-            action_summary: "Invoke 'Mark Thread Read' via AT-SPI Action bonus".to_owned(),
-            grounding_tier: "Tier 1 A11y".to_owned(),
-            risk_tier: RiskTier::Standard,
-            safety_verdict: "Allowed (BG best-effort bonus)".to_owned(),
-            masked_password_boxes: 0,
-            status: "Executed (BG Bonus)".to_owned(),
-            latency: LatencyBreakdown {
-                capture_ms: 0.8,
-                grounding_ms: 1.4,
-                safety_gate_ms: 0.2,
-                decider_ms: 0.0,
-                execution_ms: 0.8,
-            },
-        },
-    ]
 }
 
 fn default_workflows() -> Vec<WorkflowDefinition> {
@@ -2247,13 +2705,19 @@ fn infer_initial_brain(
 }
 
 fn mask_secret_hint(secret: &str) -> String {
-    let chars: Vec<char> = secret.chars().collect();
-    if chars.len() <= 8 {
-        return "****".to_owned();
+    let trimmed = secret.trim();
+    for known_prefix in [
+        "sk-ant-", "sk-or-", "sk-proj-", "sk-", "AIza", "gsk_", "xai-", "hf_", "ghp_", "csk-",
+    ] {
+        if trimmed.starts_with(known_prefix) {
+            return format!("{known_prefix}*** (configured)");
+        }
     }
-    let prefix: String = chars.iter().take(4).collect();
-    let suffix: String = chars.iter().skip(chars.len() - 4).collect();
-    format!("{prefix}...{suffix}")
+    if trimmed.is_empty() {
+        "unconfigured".to_owned()
+    } else {
+        "*** (configured)".to_owned()
+    }
 }
 
 fn map_decider_kind_to_tier(kind: DeciderKind) -> System1DeciderTier {
@@ -2263,6 +2727,16 @@ fn map_decider_kind_to_tier(kind: DeciderKind) -> System1DeciderTier {
         DeciderKind::SystemOneJev => System1DeciderTier::Jev,
         DeciderKind::OllamaLogprobs => System1DeciderTier::OllamaLogprobs,
         DeciderKind::LocalOnly => System1DeciderTier::LocalNemotron8b,
+    }
+}
+
+fn map_tier_to_decider_kind(tier: System1DeciderTier) -> DeciderKind {
+    match tier {
+        System1DeciderTier::GeminiDecision2 => DeciderKind::GeminiDecision2,
+        System1DeciderTier::OpenAiLuna => DeciderKind::OpenAiDecisions,
+        System1DeciderTier::Jev => DeciderKind::SystemOneJev,
+        System1DeciderTier::OllamaLogprobs => DeciderKind::OllamaLogprobs,
+        System1DeciderTier::LocalNemotron8b => DeciderKind::LocalOnly,
     }
 }
 

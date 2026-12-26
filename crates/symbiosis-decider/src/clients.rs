@@ -7,11 +7,15 @@
 //! - [`OllamaLogprobsDecider`] (`POST /v1/chat/completions` or `/api/chat`, `max_tokens: 1`, `top_logprobs: 20`, `think: false`, temperature calibration + automatic order-shuffled JSON voting fallback)
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::codecs::{
-    GeminiDecision2Codec, OllamaLogprobsCodec, OpenAiDecisionsCodec, SystemOneJevCodec,
+    GeminiDecision2Codec, GeminiLogprobsCodec, MAX_SINGLE_LETTER_OPTIONS, OllamaLogprobsCodec,
+    OpenAiDecisionsCodec, SystemOneJevCodec,
 };
 use crate::http::{ApiSecret, DeciderHttpConfig, DeciderHttpPool};
 use crate::{
@@ -19,6 +23,266 @@ use crate::{
     validate_choice_probabilities, validate_noul_probabilities, validate_outcome,
     validate_unit_probability,
 };
+
+/// Default Gemini 2.5 Flash-Lite model used for 1-token logprobs System-1 decisions.
+pub const DEFAULT_GEMINI_LOGPROBS_MODEL: &str = "gemini-2.5-flash-lite";
+
+/// Default `OpenAI` model used for 1-token logprobs System-1 decisions.
+pub const DEFAULT_OPENAI_LOGPROBS_MODEL: &str = "gpt-4.1-nano";
+
+/// Default request timeout (ms) for local Ollama / `llama.cpp` System-1 logprobs deciders.
+pub const DEFAULT_OLLAMA_DECIDER_TIMEOUT_MS: u64 = 1_500;
+
+/// Production Google Gemini 2.5 Flash-Lite 1-token logprobs System-1 decider
+/// (`POST /v1beta/models/{model}:generateContent` with `responseLogprobs: true`,
+/// `logprobs: 20`, `maxOutputTokens: 1`, `temperature: 0.0`).
+#[derive(Clone)]
+pub struct GeminiLogprobsDecider {
+    pool: DeciderHttpPool,
+    api_key: ApiSecret,
+    model: String,
+    temperature: f32,
+}
+
+impl fmt::Debug for GeminiLogprobsDecider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiLogprobsDecider")
+            .field("base_url", &self.pool.base_url())
+            .field("model", &self.model)
+            .field("temperature", &self.temperature)
+            .field("api_key", &self.api_key)
+            .finish()
+    }
+}
+
+impl GeminiLogprobsDecider {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: ApiSecret,
+        model: impl Into<String>,
+    ) -> Result<Self, DeciderError> {
+        Self::with_http_config(base_url, api_key, model, &DeciderHttpConfig::default())
+    }
+
+    pub fn with_http_config(
+        base_url: impl Into<String>,
+        api_key: ApiSecret,
+        model: impl Into<String>,
+        config: &DeciderHttpConfig,
+    ) -> Result<Self, DeciderError> {
+        let model_str = model.into();
+        let model = if model_str.trim().is_empty() {
+            DEFAULT_GEMINI_LOGPROBS_MODEL.to_owned()
+        } else {
+            model_str
+        };
+        Ok(Self {
+            pool: DeciderHttpPool::with_config(base_url, config)?,
+            api_key,
+            model,
+            temperature: 1.0,
+        })
+    }
+
+    #[must_use]
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    pub async fn warm_connection(&self) -> Result<(), DeciderError> {
+        self.pool.warm_connection().await
+    }
+
+    async fn decide_choice_single_pass(
+        &self,
+        context: &str,
+        options: &[String],
+        media: Option<&MultimodalPayload>,
+    ) -> Result<DecisionOutcome, DeciderError> {
+        let body = GeminiLogprobsCodec::build_choice_request(context, options, media);
+        let endpoint = GeminiLogprobsCodec::endpoint_path(&self.model);
+        let headers = [("x-goog-api-key", self.api_key.expose())];
+        let raw = self.pool.post_json(&endpoint, &headers, &body).await?;
+
+        if let Some(outcome) = GeminiLogprobsCodec::try_parse_choice_logprobs_with_temperature(
+            &raw,
+            options.len(),
+            self.temperature,
+        )? {
+            return Ok(outcome);
+        }
+
+        // Single-letter text fallback if the Gemini-compatible server omitted logprobsResult.
+        let voted = GeminiLogprobsCodec::parse_text_fallback_choice(&raw, options.len())?;
+        let mut probs = vec![0.0_f32; options.len()];
+        probs[voted] = 1.0;
+        validate_choice_probabilities(&probs)?;
+        Ok(DecisionOutcome::Choice {
+            probabilities: probs,
+            selected_index: voted,
+            positional_disagreement: 0.0,
+        })
+    }
+
+    async fn decide_choice_internal(
+        &self,
+        context: &str,
+        options: &[String],
+        media: Option<&MultimodalPayload>,
+    ) -> Result<DecisionOutcome, DeciderError> {
+        if options.is_empty() {
+            return Err(DeciderError::EmptyOptions);
+        }
+        if options.len() <= MAX_SINGLE_LETTER_OPTIONS {
+            return self
+                .decide_choice_single_pass(context, options, media)
+                .await;
+        }
+        // Deterministic two-stage tournament for > 26 options so A..Z letters never collide.
+        let mut finalists: Vec<(usize, String)> = Vec::new();
+        for (chunk_idx, chunk) in options.chunks(MAX_SINGLE_LETTER_OPTIONS).enumerate() {
+            let out = self
+                .decide_choice_single_pass(context, chunk, media)
+                .await?;
+            let DecisionOutcome::Choice {
+                selected_index: winner,
+                ..
+            } = out
+            else {
+                return Err(DeciderError::MalformedDecision(
+                    "unexpected tournament chunk outcome".to_owned(),
+                ));
+            };
+            let orig_idx = chunk_idx * MAX_SINGLE_LETTER_OPTIONS + winner;
+            finalists.push((orig_idx, options[orig_idx].clone()));
+        }
+        let finalist_labels: Vec<String> = finalists.iter().map(|(_, s)| s.clone()).collect();
+        let final_out = self
+            .decide_choice_single_pass(context, &finalist_labels, media)
+            .await?;
+        expand_tournament_outcome(options.len(), &finalists, final_out)
+    }
+
+    pub async fn decide_batch_with_media(
+        &self,
+        queries: &[DecisionQuery],
+        media: Option<&MultimodalPayload>,
+    ) -> Result<Vec<DecisionOutcome>, DeciderError> {
+        let mut outcomes = Vec::with_capacity(queries.len());
+        for query in queries {
+            match query {
+                DecisionQuery::Choice { context, options } => {
+                    outcomes.push(self.decide_choice_internal(context, options, media).await?);
+                }
+                DecisionQuery::Noul {
+                    context,
+                    proposition,
+                } => {
+                    let combined = format!("{context}\nProposition: {proposition}");
+                    let options = vec!["Yes".to_owned(), "No".to_owned(), "Uncertain".to_owned()];
+                    let choice = self
+                        .decide_choice_internal(&combined, &options, media)
+                        .await?;
+                    outcomes.push(choice_to_noul(choice)?);
+                }
+                DecisionQuery::Score { context, rubric } => {
+                    let combined = format!("{context}\nRubric: {rubric}");
+                    let buckets = score_buckets();
+                    let choice = self
+                        .decide_choice_internal(&combined, &buckets, media)
+                        .await?;
+                    outcomes.push(choice_to_score(choice)?);
+                }
+            }
+        }
+        Ok(outcomes)
+    }
+}
+
+#[async_trait]
+impl Decider for GeminiLogprobsDecider {
+    fn name(&self) -> &'static str {
+        "gemini-2.5-flash-lite-logprobs"
+    }
+
+    async fn decide_batch(
+        &self,
+        queries: &[DecisionQuery],
+    ) -> Result<Vec<DecisionOutcome>, DeciderError> {
+        self.decide_batch_with_media(queries, None).await
+    }
+}
+
+/// Production `OpenAI` / `OpenRouter` 1-token logprobs System-1 decider
+/// (`POST /v1/chat/completions` with `max_tokens: 1`, `logprobs: true`, `top_logprobs: 20`,
+/// omitting non-standard `"think": false`).
+#[derive(Clone, Debug)]
+pub struct OpenAiLogprobsDecider {
+    inner: OllamaLogprobsDecider,
+    provider_label: &'static str,
+}
+
+impl OpenAiLogprobsDecider {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: ApiSecret,
+        model: impl Into<String>,
+    ) -> Result<Self, DeciderError> {
+        Self::with_http_config(base_url, api_key, model, &DeciderHttpConfig::default())
+    }
+
+    pub fn with_http_config(
+        base_url: impl Into<String>,
+        api_key: ApiSecret,
+        model: impl Into<String>,
+        config: &DeciderHttpConfig,
+    ) -> Result<Self, DeciderError> {
+        let model_str = model.into();
+        let model = if model_str.trim().is_empty() {
+            DEFAULT_OPENAI_LOGPROBS_MODEL.to_owned()
+        } else {
+            model_str
+        };
+        let base_str = base_url.into();
+        let provider_label = if base_str.to_ascii_lowercase().contains("openrouter") {
+            "openrouter-logprobs"
+        } else {
+            "openai-logprobs"
+        };
+        let inner = OllamaLogprobsDecider::with_http_config(base_str, model, config)?
+            .with_api_key(api_key)
+            .with_send_think_field(false);
+        Ok(Self {
+            inner,
+            provider_label,
+        })
+    }
+
+    #[must_use]
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.inner = self.inner.with_temperature(temperature);
+        self
+    }
+
+    pub async fn warm_connection(&self) -> Result<(), DeciderError> {
+        self.inner.warm_connection().await
+    }
+}
+
+#[async_trait]
+impl Decider for OpenAiLogprobsDecider {
+    fn name(&self) -> &'static str {
+        self.provider_label
+    }
+
+    async fn decide_batch(
+        &self,
+        queries: &[DecisionQuery],
+    ) -> Result<Vec<DecisionOutcome>, DeciderError> {
+        self.inner.decide_batch(queries).await
+    }
+}
 
 /// Live client for Google `Gemini Decision 2` (`POST /v1beta/decisions`).
 #[derive(Clone)]
@@ -390,6 +654,7 @@ pub struct OllamaLogprobsDecider {
     endpoint_style: OllamaEndpointStyle,
     temperature: f32,
     fallback_vote_rounds: usize,
+    send_think_field: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for OllamaLogprobsDecider {
@@ -400,6 +665,10 @@ impl fmt::Debug for OllamaLogprobsDecider {
             .field("endpoint_style", &self.endpoint_style)
             .field("temperature", &self.temperature)
             .field("fallback_vote_rounds", &self.fallback_vote_rounds)
+            .field(
+                "send_think_field",
+                &self.send_think_field.load(Ordering::Relaxed),
+            )
             .field("api_key", &self.api_key)
             .finish()
     }
@@ -410,7 +679,11 @@ impl OllamaLogprobsDecider {
         base_url: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self, DeciderError> {
-        Self::with_http_config(base_url, model, &DeciderHttpConfig::default())
+        let cfg = DeciderHttpConfig {
+            request_timeout: Duration::from_millis(DEFAULT_OLLAMA_DECIDER_TIMEOUT_MS),
+            ..DeciderHttpConfig::default()
+        };
+        Self::with_http_config(base_url, model, &cfg)
     }
 
     pub fn with_http_config(
@@ -425,6 +698,7 @@ impl OllamaLogprobsDecider {
             endpoint_style: OllamaEndpointStyle::OpenAiChatCompletions,
             temperature: 1.0,
             fallback_vote_rounds: 3,
+            send_think_field: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -437,6 +711,13 @@ impl OllamaLogprobsDecider {
     #[must_use]
     pub fn with_endpoint_style(mut self, style: OllamaEndpointStyle) -> Self {
         self.endpoint_style = style;
+        self
+    }
+
+    /// Controls whether the non-standard `"think": false` field is sent on requests.
+    #[must_use]
+    pub fn with_send_think_field(self, send_think: bool) -> Self {
+        self.send_think_field.store(send_think, Ordering::Relaxed);
         self
     }
 
@@ -479,24 +760,53 @@ impl OllamaLogprobsDecider {
         if let Some(auth_val) = auth.as_deref() {
             headers.push(("authorization", auth_val));
         }
-        self.pool
+        match self
+            .pool
             .post_json(self.endpoint_path(), &headers, body)
             .await
+        {
+            Ok(raw) => Ok(raw),
+            Err(DeciderError::Transport(msg))
+                if msg.contains("HTTP 400") && body.get("think").is_some() =>
+            {
+                // Auto-strip non-standard `"think": false` for strict OpenAI-compatible servers
+                // (`llama.cpp`, `vLLM`, `LM Studio`) and cache the fallback for future turns.
+                self.send_think_field.store(false, Ordering::Relaxed);
+                let mut stripped = body.clone();
+                if let Some(obj) = stripped.as_object_mut() {
+                    obj.remove("think");
+                }
+                self.pool
+                    .post_json(self.endpoint_path(), &headers, &stripped)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
-    async fn decide_choice_internal(
+    async fn decide_choice_single_pass(
         &self,
         context: &str,
         options: &[String],
     ) -> Result<DecisionOutcome, DeciderError> {
-        if options.is_empty() {
-            return Err(DeciderError::EmptyOptions);
-        }
-
+        let include_think = self.send_think_field.load(Ordering::Relaxed);
         let body = if self.is_native() {
-            OllamaLogprobsCodec::build_native_ollama_choice_request(&self.model, context, options)
+            let mut b = OllamaLogprobsCodec::build_native_ollama_choice_request(
+                &self.model,
+                context,
+                options,
+            );
+            if !include_think && let Some(obj) = b.as_object_mut() {
+                obj.remove("think");
+            }
+            b
         } else {
-            OllamaLogprobsCodec::build_choice_request(&self.model, context, options)
+            OllamaLogprobsCodec::build_choice_request_with_think(
+                &self.model,
+                context,
+                options,
+                include_think,
+            )
         };
 
         let raw = self.post(&body).await?;
@@ -508,8 +818,43 @@ impl OllamaLogprobsDecider {
             return Ok(outcome);
         }
 
-        // Automatic order-shuffled JSON voting fallback when backend omits logprobs.
+        // Automatic order-shuffled JSON voting fallback when backend omits logprobs or returns
+        // no matching option letter tokens.
         self.run_shuffled_json_voting(context, options).await
+    }
+
+    async fn decide_choice_internal(
+        &self,
+        context: &str,
+        options: &[String],
+    ) -> Result<DecisionOutcome, DeciderError> {
+        if options.is_empty() {
+            return Err(DeciderError::EmptyOptions);
+        }
+        if options.len() <= MAX_SINGLE_LETTER_OPTIONS {
+            return self.decide_choice_single_pass(context, options).await;
+        }
+        // Deterministic two-stage tournament for > 26 options so A..Z letters never collide.
+        let mut finalists: Vec<(usize, String)> = Vec::new();
+        for (chunk_idx, chunk) in options.chunks(MAX_SINGLE_LETTER_OPTIONS).enumerate() {
+            let out = self.decide_choice_single_pass(context, chunk).await?;
+            let DecisionOutcome::Choice {
+                selected_index: winner,
+                ..
+            } = out
+            else {
+                return Err(DeciderError::MalformedDecision(
+                    "unexpected tournament chunk outcome".to_owned(),
+                ));
+            };
+            let orig_idx = chunk_idx * MAX_SINGLE_LETTER_OPTIONS + winner;
+            finalists.push((orig_idx, options[orig_idx].clone()));
+        }
+        let finalist_labels: Vec<String> = finalists.iter().map(|(_, s)| s.clone()).collect();
+        let final_out = self
+            .decide_choice_single_pass(context, &finalist_labels)
+            .await?;
+        expand_tournament_outcome(options.len(), &finalists, final_out)
     }
 
     async fn run_shuffled_json_voting(
@@ -524,11 +869,12 @@ impl OllamaLogprobsDecider {
         for round in 0..rounds {
             let perm = deterministic_permutation(n, round);
             let shuffled: Vec<String> = perm.iter().map(|&idx| options[idx].clone()).collect();
-            let body = OllamaLogprobsCodec::build_json_vote_request(
+            let body = OllamaLogprobsCodec::build_json_vote_request_with_think(
                 &self.model,
                 context,
                 &shuffled,
                 self.is_native(),
+                self.send_think_field.load(Ordering::Relaxed),
             );
             let raw = self.post(&body).await?;
             let voted_pos = OllamaLogprobsCodec::parse_json_vote_choice(&raw, n)?;
@@ -631,6 +977,81 @@ impl Decider for OllamaLogprobsDecider {
         }
         Ok(outcomes)
     }
+}
+
+fn score_buckets() -> Vec<String> {
+    vec![
+        "0.00 (None)".to_owned(),
+        "0.25 (Low)".to_owned(),
+        "0.50 (Medium)".to_owned(),
+        "0.75 (High)".to_owned(),
+        "1.00 (Complete)".to_owned(),
+    ]
+}
+
+fn choice_to_noul(choice: DecisionOutcome) -> Result<DecisionOutcome, DeciderError> {
+    match choice {
+        DecisionOutcome::Choice { probabilities, .. } if probabilities.len() == 3 => {
+            validate_noul_probabilities(probabilities[0], probabilities[1], probabilities[2])?;
+            Ok(DecisionOutcome::Noul {
+                p_yes: probabilities[0],
+                p_no: probabilities[1],
+                p_uncertain: probabilities[2],
+            })
+        }
+        _ => Err(DeciderError::MalformedDecision(
+            "unexpected noul conversion outcome".to_owned(),
+        )),
+    }
+}
+
+fn choice_to_score(choice: DecisionOutcome) -> Result<DecisionOutcome, DeciderError> {
+    match choice {
+        DecisionOutcome::Choice { probabilities, .. } if probabilities.len() == 5 => {
+            let weights = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
+            let value: f32 = probabilities
+                .iter()
+                .zip(weights.iter())
+                .map(|(p, w)| p * w)
+                .sum();
+            let clamped = value.clamp(0.0, 1.0);
+            validate_unit_probability(clamped, "score")?;
+            Ok(DecisionOutcome::Score { value: clamped })
+        }
+        _ => Err(DeciderError::MalformedDecision(
+            "unexpected score conversion outcome".to_owned(),
+        )),
+    }
+}
+
+fn expand_tournament_outcome(
+    total_options: usize,
+    finalists: &[(usize, String)],
+    final_out: DecisionOutcome,
+) -> Result<DecisionOutcome, DeciderError> {
+    let DecisionOutcome::Choice {
+        probabilities: final_probs,
+        positional_disagreement,
+        ..
+    } = final_out
+    else {
+        return Err(DeciderError::MalformedDecision(
+            "unexpected tournament finals outcome".to_owned(),
+        ));
+    };
+    let mut expanded = vec![0.0_f32; total_options];
+    for ((orig_idx, _), prob) in finalists.iter().zip(final_probs.iter()) {
+        if *orig_idx < total_options {
+            expanded[*orig_idx] = *prob;
+        }
+    }
+    validate_choice_probabilities(&expanded)?;
+    let selected_index = argmax(&expanded);
+    Ok(DecisionOutcome::Choice {
+        probabilities: expanded,
+        selected_index,
+        positional_disagreement,
+    })
 }
 
 /// Deterministic order-shuffled permutation for JSON voting fallback:

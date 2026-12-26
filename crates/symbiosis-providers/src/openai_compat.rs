@@ -262,12 +262,12 @@ fn strip_unsupported_fields_from_400(
         caps.allow_reasoning_effort = false;
         changed = true;
     }
-    if caps.allow_thinking_obj && lower.contains("thinking") {
-        caps.allow_thinking_obj = false;
+    if caps.allow_think_bool && mentions_think_field(&lower) {
+        caps.allow_think_bool = false;
         changed = true;
     }
-    if caps.allow_think_bool && lower.contains("think") && !lower.contains("thinking") {
-        caps.allow_think_bool = false;
+    if caps.allow_thinking_obj && lower.contains("thinking") {
+        caps.allow_thinking_obj = false;
         changed = true;
     }
     if caps.allow_stream_options && lower.contains("stream_options") {
@@ -294,6 +294,15 @@ fn strip_unsupported_fields_from_400(
     }
 
     changed.then_some(caps)
+}
+
+fn mentions_think_field(lower: &str) -> bool {
+    if lower.contains("\"think\"") || lower.contains("'think'") || lower.contains("`think`") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == "think")
 }
 
 #[async_trait]
@@ -343,6 +352,19 @@ impl PlannerProvider for OpenAiCompatProvider {
                                 continue;
                             }
                             if let Ok(val) = serde_json::from_str::<Value>(&frame.data) {
+                                if let Some(err_obj) = val.get("error").filter(|e| !e.is_null()) {
+                                    let msg = err_obj
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .map_or_else(|| err_obj.to_string(), str::to_owned);
+                                    done = true;
+                                    return Some((
+                                        Err(ProviderError::Transport(format!(
+                                            "openai-compat SSE error: {msg}"
+                                        ))),
+                                        (sse, parser, queue, text, first_action, done),
+                                    ));
+                                }
                                 handle_compat_chunk(
                                     &val,
                                     &mut parser,

@@ -5,9 +5,9 @@
 use std::path::PathBuf;
 
 pub use symbiosis_api::{
-    CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
-    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceInputMode,
-    VoiceMode, default_env_var_for_provider, default_excluded_apps,
+    BrokerRuntimeState, CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse,
+    ConfigSecretStatus, DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig,
+    VoiceInputMode, VoiceMode, default_env_var_for_provider, default_excluded_apps,
     default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
 };
 use symbiosis_os::SecretStore;
@@ -24,20 +24,29 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// Resolves a secret from the OS encrypted [`SecretStore`] first (using `secret_store_key`),
-/// falling back to the named environment variable (`api_key_env`).
+/// then the broker's zeroizing session memory vault (if `runtime` is provided), and finally
+/// the named environment variable (`api_key_env`).
 ///
 /// Never reads raw secret values from `config.toml`.
-pub async fn resolve_secret_reference(
+pub async fn resolve_secret_reference_with_runtime(
+    runtime: Option<&BrokerRuntimeState>,
     secret_store: Option<&dyn SecretStore>,
     secret_store_key: Option<&str>,
     api_key_env: Option<&str>,
 ) -> Option<SecretString> {
-    if let (Some(store), Some(key)) = (secret_store, secret_store_key)
-        && !key.trim().is_empty()
-        && let Ok(secret) = store.get_secret(key.trim()).await
-        && !secret.trim().is_empty()
-    {
-        return Some(SecretString::new(secret.trim().to_owned()));
+    if let Some(key) = secret_store_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(store) = secret_store
+            && let Ok(secret) = store.get_secret(key).await
+            && !secret.trim().is_empty()
+        {
+            return Some(SecretString::new(secret.trim().to_owned()));
+        }
+        if let Some(rt) = runtime
+            && let Some(vaulted) = rt.get_vaulted_secret(key)
+            && !vaulted.expose().trim().is_empty()
+        {
+            return Some(SecretString::new(vaulted.expose().trim().to_owned()));
+        }
     }
 
     if let Some(env_name) = api_key_env
@@ -51,15 +60,52 @@ pub async fn resolve_secret_reference(
     None
 }
 
+/// Resolves a secret from the OS encrypted [`SecretStore`] first (using `secret_store_key`),
+/// falling back to the named environment variable (`api_key_env`).
+///
+/// Never reads raw secret values from `config.toml`.
+pub async fn resolve_secret_reference(
+    secret_store: Option<&dyn SecretStore>,
+    secret_store_key: Option<&str>,
+    api_key_env: Option<&str>,
+) -> Option<SecretString> {
+    resolve_secret_reference_with_runtime(None, secret_store, secret_store_key, api_key_env).await
+}
+
+/// Resolves the configured Planner provider secret using OS `SecretStore`, session vault, or env var reference.
+pub async fn resolve_provider_secret_with_runtime(
+    config: &SymbiosisConfig,
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+) -> Option<SecretString> {
+    resolve_secret_reference_with_runtime(
+        runtime,
+        secret_store,
+        config.provider.secret_store_key.as_deref(),
+        config.provider.api_key_env.as_deref(),
+    )
+    .await
+}
+
 /// Resolves the configured Planner provider secret using OS `SecretStore` or env var reference.
 pub async fn resolve_provider_secret(
     config: &SymbiosisConfig,
     secret_store: Option<&dyn SecretStore>,
 ) -> Option<SecretString> {
-    resolve_secret_reference(
+    resolve_provider_secret_with_runtime(config, None, secret_store).await
+}
+
+/// Resolves the configured System-1 decider secret using OS `SecretStore`, session vault, or env var reference.
+pub async fn resolve_decider_secret_with_runtime(
+    config: &SymbiosisConfig,
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+) -> Option<SecretString> {
+    resolve_secret_reference_with_runtime(
+        runtime,
         secret_store,
-        config.provider.secret_store_key.as_deref(),
-        config.provider.api_key_env.as_deref(),
+        config.decider.secret_store_key.as_deref(),
+        config.decider.api_key_env.as_deref(),
     )
     .await
 }
@@ -69,12 +115,7 @@ pub async fn resolve_decider_secret(
     config: &SymbiosisConfig,
     secret_store: Option<&dyn SecretStore>,
 ) -> Option<SecretString> {
-    resolve_secret_reference(
-        secret_store,
-        config.decider.secret_store_key.as_deref(),
-        config.decider.api_key_env.as_deref(),
-    )
-    .await
+    resolve_decider_secret_with_runtime(config, None, secret_store).await
 }
 
 #[cfg(test)]

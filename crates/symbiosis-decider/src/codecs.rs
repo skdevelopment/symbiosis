@@ -532,6 +532,132 @@ impl JevItem {
     }
 }
 
+/// Maximum number of single-letter options (`A`..=`Z`) supported in a single 1-token logprobs pass.
+pub const MAX_SINGLE_LETTER_OPTIONS: usize = 26;
+
+/// Production Google Gemini 2.5 Flash-Lite 1-token logprobs System-1 codec
+/// (`POST /v1beta/models/{model}:generateContent` with `responseLogprobs: true`,
+/// `logprobs: 20`, `maxOutputTokens: 1`, `temperature: 0.0`).
+pub struct GeminiLogprobsCodec;
+
+impl GeminiLogprobsCodec {
+    /// Returns the `:generateContent` path for `model` under `/v1beta`.
+    pub fn endpoint_path(model: &str) -> String {
+        let clean = model.trim().trim_start_matches("models/");
+        format!("/v1beta/models/{clean}:generateContent")
+    }
+
+    /// Builds a 1-token logprobs choice request for Gemini `generateContent`,
+    /// optionally attaching shared multimodal context (text, JPEG image, WAV audio).
+    pub fn build_choice_request(
+        context: &str,
+        options: &[String],
+        media: Option<&MultimodalPayload>,
+    ) -> Value {
+        let prompt = format_letter_choice_prompt(context, options);
+        let mut parts = Vec::new();
+        if let Some(m) = media {
+            if let Some(text) = &m.text {
+                parts.push(json!({ "text": text }));
+            }
+            if let Some(jpeg) = &m.image_jpeg {
+                parts.push(json!({
+                    "inlineData": {
+                        "mimeType": "image/jpeg",
+                        "data": BASE64.encode(jpeg),
+                    }
+                }));
+            }
+            if let Some(wav) = &m.audio_wav {
+                parts.push(json!({
+                    "inlineData": {
+                        "mimeType": "audio/wav",
+                        "data": BASE64.encode(wav),
+                    }
+                }));
+            }
+        }
+        parts.push(json!({ "text": prompt }));
+
+        json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": parts,
+                }
+            ],
+            "generationConfig": {
+                "responseLogprobs": true,
+                "logprobs": 20,
+                "maxOutputTokens": 1,
+                "temperature": 0.0,
+            }
+        })
+    }
+
+    /// Parses calibrated choice probabilities from Gemini's `logprobsResult.topCandidates[0].candidates`
+    /// via temperature-scaled log-sum-exp softmax.
+    ///
+    /// Returns `Ok(None)` if `logprobsResult` is absent or no candidate matched a valid option letter.
+    pub fn try_parse_choice_logprobs_with_temperature(
+        payload: &str,
+        option_count: usize,
+        temperature: f32,
+    ) -> Result<Option<DecisionOutcome>, DeciderError> {
+        if option_count == 0 {
+            return Err(DeciderError::EmptyOptions);
+        }
+        if option_count > MAX_SINGLE_LETTER_OPTIONS {
+            return Err(DeciderError::MalformedDecision(format!(
+                "single-pass letter logprobs support at most {MAX_SINGLE_LETTER_OPTIONS} options, got {option_count}"
+            )));
+        }
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(DeciderError::MalformedDecision(format!(
+                "temperature must be finite and > 0.0, got {temperature}"
+            )));
+        }
+
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+
+        let Some(entries) = extract_gemini_top_logprobs(&value)? else {
+            return Ok(None);
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        softmax_option_logprobs(&entries, option_count, temperature)
+    }
+
+    /// Parses a single-letter text fallback from `candidates[0].content.parts[0].text` when
+    /// `logprobsResult` was omitted by a custom Gemini-compatible server.
+    pub fn parse_text_fallback_choice(
+        payload: &str,
+        option_count: usize,
+    ) -> Result<usize, DeciderError> {
+        if option_count == 0 {
+            return Err(DeciderError::EmptyOptions);
+        }
+        if option_count > MAX_SINGLE_LETTER_OPTIONS {
+            return Err(DeciderError::MalformedDecision(format!(
+                "single-pass letter choice supports at most {MAX_SINGLE_LETTER_OPTIONS} options, got {option_count}"
+            )));
+        }
+        let root: Value = serde_json::from_str(payload)
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+        let text = root
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                DeciderError::MalformedDecision(
+                    "missing Gemini candidate text in fallback response".to_owned(),
+                )
+            })?;
+        extract_letter_index_from_content(text, option_count)
+    }
+}
+
 /// Universal local `Ollama` / `llama.cpp` / `vLLM` first-token logprobs adapter
 /// (`max_tokens: 1`, `top_logprobs: 20`, `think: false`) with JSON-voting fallback.
 pub struct OllamaLogprobsCodec;
@@ -547,18 +673,33 @@ impl OllamaLogprobsCodec {
     pub const NATIVE_CHAT_PATH: &'static str = "/api/chat";
 
     pub fn build_choice_request(model: &str, context: &str, options: &[String]) -> Value {
+        Self::build_choice_request_with_think(model, context, options, true)
+    }
+
+    /// Builds an OpenAI-compatible `/v1/chat/completions` 1-token logprobs request,
+    /// omitting the non-standard `"think": false` field when `include_think` is `false`
+    /// (required for `OpenAI`, `OpenRouter`, and strict `OpenAI`-compatible servers).
+    pub fn build_choice_request_with_think(
+        model: &str,
+        context: &str,
+        options: &[String],
+        include_think: bool,
+    ) -> Value {
         let prompt = format_letter_choice_prompt(context, options);
-        json!({
+        let mut req = json!({
             "model": model,
             "max_tokens": 1,
             "temperature": 0.0,
             "logprobs": true,
             "top_logprobs": 20,
-            "think": false,
             "messages": [
                 { "role": "user", "content": prompt }
             ]
-        })
+        });
+        if include_think {
+            req["think"] = json!(false);
+        }
+        req
     }
 
     pub fn build_native_ollama_choice_request(
@@ -590,19 +731,29 @@ impl OllamaLogprobsCodec {
         options: &[String],
         native_ollama: bool,
     ) -> Value {
+        Self::build_json_vote_request_with_think(model, context, options, native_ollama, true)
+    }
+
+    /// Builds a strict JSON voting request with optional `"think": false`.
+    pub fn build_json_vote_request_with_think(
+        model: &str,
+        context: &str,
+        options: &[String],
+        native_ollama: bool,
+        include_think: bool,
+    ) -> Value {
         let mut prompt = format!(
             "Select the single best option letter for the context below. Respond ONLY with JSON {{\"choice\":\"<LETTER>\"}}.\nContext: {context}\n"
         );
-        for (idx, opt) in options.iter().enumerate() {
+        for (idx, opt) in options.iter().take(MAX_SINGLE_LETTER_OPTIONS).enumerate() {
             let letter = index_to_letter(idx);
             let _ = writeln!(&mut prompt, "{letter}: {opt}");
         }
 
         if native_ollama {
-            json!({
+            let mut req = json!({
                 "model": model,
                 "stream": false,
-                "think": false,
                 "format": "json",
                 "options": {
                     "num_predict": 16,
@@ -611,18 +762,25 @@ impl OllamaLogprobsCodec {
                 "messages": [
                     { "role": "user", "content": prompt }
                 ]
-            })
+            });
+            if include_think {
+                req["think"] = json!(false);
+            }
+            req
         } else {
-            json!({
+            let mut req = json!({
                 "model": model,
                 "max_tokens": 16,
                 "temperature": 0.0,
-                "think": false,
                 "response_format": { "type": "json_object" },
                 "messages": [
                     { "role": "user", "content": prompt }
                 ]
-            })
+            });
+            if include_think {
+                req["think"] = json!(false);
+            }
+            req
         }
     }
 
@@ -637,8 +795,8 @@ impl OllamaLogprobsCodec {
     }
 
     /// Extracts calibrated choice probabilities with scalar logit temperature `temperature > 0`.
-    /// Returns `Ok(None)` if the response is valid JSON but omits `logprobs` (triggering
-    /// automatic order-shuffled JSON voting fallback).
+    /// Returns `Ok(None)` if the response is valid JSON but omits `logprobs` or contains no
+    /// matching option letter tokens (triggering automatic order-shuffled JSON voting fallback).
     pub fn try_parse_choice_logprobs_with_temperature(
         payload: &str,
         option_count: usize,
@@ -646,6 +804,11 @@ impl OllamaLogprobsCodec {
     ) -> Result<Option<DecisionOutcome>, DeciderError> {
         if option_count == 0 {
             return Err(DeciderError::EmptyOptions);
+        }
+        if option_count > MAX_SINGLE_LETTER_OPTIONS {
+            return Err(DeciderError::MalformedDecision(format!(
+                "single-pass letter logprobs support at most {MAX_SINGLE_LETTER_OPTIONS} options, got {option_count}"
+            )));
         }
         if !temperature.is_finite() || temperature <= 0.0 {
             return Err(DeciderError::MalformedDecision(format!(
@@ -664,44 +827,7 @@ impl OllamaLogprobsCodec {
             return Ok(None);
         }
 
-        let mut logits = vec![-20.0_f32; option_count];
-        for entry in &top {
-            if !entry.logprob.is_finite() {
-                return Err(DeciderError::MalformedDecision(format!(
-                    "non-finite logprob {} for token '{}'",
-                    entry.logprob, entry.token
-                )));
-            }
-            let trimmed = entry.token.trim();
-            if trimmed.len() == 1 {
-                let b = trimmed.as_bytes()[0].to_ascii_uppercase();
-                if b.is_ascii_uppercase() {
-                    let idx = usize::from(b - b'A');
-                    if idx < option_count && entry.logprob > logits[idx] {
-                        logits[idx] = entry.logprob;
-                    }
-                }
-            }
-        }
-
-        let scaled: Vec<f32> = logits.iter().map(|&l| l / temperature).collect();
-        let max_logit = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = scaled.iter().map(|&l| (l - max_logit).exp()).collect();
-        let denom: f32 = exps.iter().sum();
-        if !denom.is_finite() || denom <= 0.0 {
-            return Err(DeciderError::MalformedDecision(
-                "softmax denominator was non-positive or non-finite".to_owned(),
-            ));
-        }
-        let probabilities: Vec<f32> = exps.into_iter().map(|e| e / denom).collect();
-        validate_choice_probabilities(&probabilities)?;
-        let selected_index = argmax(&probabilities);
-
-        Ok(Some(DecisionOutcome::Choice {
-            probabilities,
-            selected_index,
-            positional_disagreement: 0.0,
-        }))
+        softmax_option_logprobs(&top, option_count, temperature)
     }
 
     pub fn parse_choice_logprobs_with_temperature(
@@ -724,6 +850,11 @@ impl OllamaLogprobsCodec {
         if option_count == 0 {
             return Err(DeciderError::EmptyOptions);
         }
+        if option_count > MAX_SINGLE_LETTER_OPTIONS {
+            return Err(DeciderError::MalformedDecision(format!(
+                "single-pass JSON vote supports at most {MAX_SINGLE_LETTER_OPTIONS} options, got {option_count}"
+            )));
+        }
         let root: Value = serde_json::from_str(payload)
             .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
 
@@ -739,11 +870,94 @@ impl OllamaLogprobsCodec {
     }
 }
 
+fn softmax_option_logprobs(
+    top: &[LogprobEntry],
+    option_count: usize,
+    temperature: f32,
+) -> Result<Option<DecisionOutcome>, DeciderError> {
+    let mut logits = vec![-20.0_f32; option_count];
+    let mut matched_any_option_token = false;
+    for entry in top {
+        if !entry.logprob.is_finite() {
+            return Err(DeciderError::MalformedDecision(format!(
+                "non-finite logprob {} for token '{}'",
+                entry.logprob, entry.token
+            )));
+        }
+        let trimmed = entry.token.trim();
+        if trimmed.len() == 1 {
+            let b = trimmed.as_bytes()[0].to_ascii_uppercase();
+            if b.is_ascii_uppercase() {
+                let idx = usize::from(b - b'A');
+                if idx < option_count {
+                    matched_any_option_token = true;
+                    if entry.logprob > logits[idx] {
+                        logits[idx] = entry.logprob;
+                    }
+                }
+            }
+        }
+    }
+
+    if !matched_any_option_token {
+        return Ok(None);
+    }
+
+    let scaled: Vec<f32> = logits.iter().map(|&l| l / temperature).collect();
+    let max_logit = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = scaled.iter().map(|&l| (l - max_logit).exp()).collect();
+    let denom: f32 = exps.iter().sum();
+    if !denom.is_finite() || denom <= 0.0 {
+        return Err(DeciderError::MalformedDecision(
+            "softmax denominator was non-positive or non-finite".to_owned(),
+        ));
+    }
+    let probabilities: Vec<f32> = exps.into_iter().map(|e| e / denom).collect();
+    validate_choice_probabilities(&probabilities)?;
+    let selected_index = argmax(&probabilities);
+
+    Ok(Some(DecisionOutcome::Choice {
+        probabilities,
+        selected_index,
+        positional_disagreement: 0.0,
+    }))
+}
+
+fn extract_gemini_top_logprobs(root: &Value) -> Result<Option<Vec<LogprobEntry>>, DeciderError> {
+    let Some(arr) = root
+        .pointer("/candidates/0/logprobsResult/topCandidates/0/candidates")
+        .and_then(Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(token) = item.get("token").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(lp) = item
+            .get("logProbability")
+            .or_else(|| item.get("logprob"))
+            .and_then(Value::as_f64)
+        else {
+            return Err(DeciderError::MalformedDecision(
+                "Gemini logprobs candidate missing logProbability".to_owned(),
+            ));
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(LogprobEntry {
+            token: token.to_owned(),
+            logprob: lp as f32,
+        });
+    }
+    Ok(Some(out))
+}
+
 fn format_letter_choice_prompt(context: &str, options: &[String]) -> String {
     let mut prompt = format!(
         "Select the single best option letter for the context below. Reply with ONE letter only.\nContext: {context}\n"
     );
-    for (idx, opt) in options.iter().enumerate() {
+    for (idx, opt) in options.iter().take(MAX_SINGLE_LETTER_OPTIONS).enumerate() {
         let letter = index_to_letter(idx);
         let _ = writeln!(&mut prompt, "{letter}: {opt}");
     }
@@ -751,7 +965,8 @@ fn format_letter_choice_prompt(context: &str, options: &[String]) -> String {
 }
 
 fn index_to_letter(idx: usize) -> char {
-    char::from(b'A' + u8::try_from(idx % 26).unwrap_or(0))
+    debug_assert!(idx < MAX_SINGLE_LETTER_OPTIONS);
+    char::from(b'A' + u8::try_from(idx.min(MAX_SINGLE_LETTER_OPTIONS - 1)).unwrap_or(0))
 }
 
 fn extract_top_logprobs(root: &Value) -> Result<Option<Vec<LogprobEntry>>, DeciderError> {

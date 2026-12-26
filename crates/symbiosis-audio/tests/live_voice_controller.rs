@@ -472,6 +472,12 @@ async fn local_whisper_manager_download_sha256_valid_vs_tampered_and_discovery()
     tokio::fs::write(&fake_server_bin, b"stub")
         .await
         .expect("write fake bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_server_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake server bin");
+    }
 
     let manager = LocalWhisperManager::new()
         .with_models_dir(&models_dir)
@@ -905,9 +911,12 @@ async fn spawn_mock_gemini_ws(closed_flag: Arc<AtomicBool>) -> String {
                             .await;
                     } else if val.get("realtimeInput").is_some() && !sent_reply {
                         sent_reply = true;
+                        // Emit assistant output first (must NOT become FinalTranscript!) and user
+                        // inputTranscription (MUST become FinalTranscript!).
                         let reply = json!({
                             "serverContent": {
-                                "outputTranscription": { "text": "Gemini heard you" },
+                                "outputTranscription": { "text": "Sure, I can do that" },
+                                "inputTranscription": { "text": "Gemini heard you", "finished": true },
                                 "turnComplete": true
                             }
                         });
@@ -959,7 +968,7 @@ async fn spawn_mock_openai_ws(closed_flag: Arc<AtomicBool>) -> String {
                             let _ = ws
                                 .send(Message::Text(
                                     json!({
-                                        "type": "response.audio_transcript.delta",
+                                        "type": "conversation.item.input_audio_transcription.delta",
                                         "delta": "OpenAI "
                                     })
                                     .to_string()
@@ -969,8 +978,18 @@ async fn spawn_mock_openai_ws(closed_flag: Arc<AtomicBool>) -> String {
                             let _ = ws
                                 .send(Message::Text(
                                     json!({
-                                        "type": "response.audio_transcript.done",
+                                        "type": "conversation.item.input_audio_transcription.completed",
                                         "transcript": "OpenAI Realtime ready"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({
+                                        "type": "response.audio_transcript.done",
+                                        "transcript": "Assistant reply must never execute as command"
                                     })
                                     .to_string()
                                     .into(),

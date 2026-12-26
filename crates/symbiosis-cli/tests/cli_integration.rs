@@ -267,4 +267,49 @@ fn cli_accounts_json_and_hands_free_auto_mode_work_end_to_end() {
     let hf_json: Value = serde_json::from_slice(&hf_out.stdout).expect("hf json");
     assert_eq!(hf_json["outcome"]["outcome"], "instant_completed");
     assert_eq!(hf_json["steps_executed"], 1);
+
+    // 3. Persisted `hands-free-auto` in config.toml MUST NOT force Guide mode when running `symbiosis run` without `--mode`!
+    let hf_set = symbiosis_bin()
+        .args(["config", "set-mode", "hands-free-auto", "--config"])
+        .arg(&tmp_cfg)
+        .output()
+        .expect("set-mode hands-free-auto");
+    assert!(hf_set.status.success());
+
+    let hf_persisted_run = symbiosis_bin()
+        .args(["run", "scroll down", "--fake-desktop", "--json", "--config"])
+        .arg(&tmp_cfg)
+        .output()
+        .expect("run with persisted hands-free-auto");
+    assert!(hf_persisted_run.status.success());
+    let hf_persisted_json: Value = serde_json::from_slice(&hf_persisted_run.stdout).expect("json");
+    assert_eq!(
+        hf_persisted_json["outcome"]["outcome"], "instant_completed",
+        "persisted HandsFreeAuto must execute instead of forcing Guide mode"
+    );
+
+    // 4. `config set-provider cli-bridge` enables cli_bridge.enabled and updates selected_brain!
+    let set_cb = symbiosis_bin()
+        .args(["config", "set-provider", "cli-bridge", "--json", "--config"])
+        .arg(&tmp_cfg)
+        .output()
+        .expect("set-provider cli-bridge");
+    assert!(set_cb.status.success());
+    let cb_json: Value = serde_json::from_slice(&set_cb.stdout).expect("cb json");
+    assert_eq!(cb_json["config"]["provider"]["preset"], "cli_bridge");
+    assert_eq!(cb_json["config"]["cli_bridge"]["enabled"], true);
+
+    // 5. `symbiosis serve --help` must NOT expose a hardcoded `dev-loopback-token` default!
+    let serve_help = symbiosis_bin()
+        .args(["serve", "--help"])
+        .output()
+        .expect("serve --help");
+    assert!(serve_help.status.success());
+    let help_text = String::from_utf8_lossy(&serve_help.stdout);
+    assert!(
+        !help_text.contains("dev-loopback-token"),
+        "symbiosis serve must not default to hardcoded dev-loopback-token"
+    );
+
+    let _ = std::fs::remove_file(&tmp_cfg);
 }

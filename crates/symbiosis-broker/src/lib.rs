@@ -274,6 +274,28 @@ impl<D: DesktopDriver> Broker<D> {
         &self.approval_authority
     }
 
+    /// Returns the broker's in-process ephemeral 256-bit HMAC authority key for authenticating
+    /// broker-spawned isolated `symbiosis-approval` child processes.
+    ///
+    /// This key is NEVER written to `bridge.json` or exposed over HTTP.
+    pub fn approval_ipc_secret(&self) -> &IpcSecretKey {
+        self.runtime.approval_ipc_secret()
+    }
+
+    /// Locates a sibling `symbiosis-approval` binary alongside the running broker executable so
+    /// the broker can spawn isolated native approval dialogs without sharing the HMAC key on disk.
+    pub fn locate_native_approval_binary() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        let bin_name = if cfg!(target_os = "windows") {
+            "symbiosis-approval.exe"
+        } else {
+            "symbiosis-approval"
+        };
+        let candidate = dir.join(bin_name);
+        candidate.is_file().then_some(candidate)
+    }
+
     /// Verifies a signed IPC [`SignedApprovalEnvelope`] returned by the isolated
     /// `symbiosis-approval` process against `challenge` and fresh `toctou` desktop state.
     pub fn verify_signed_approval_envelope(
@@ -375,17 +397,17 @@ impl<D: DesktopDriver> Broker<D> {
     }
 
     /// Binds the live `127.0.0.1` TCP listener and writes the `0600` `bridge.json` discovery file.
+    ///
+    /// Security invariant: `bridge.json` NEVER contains `approval_key_hex`. The approval HMAC
+    /// authority key stays strictly inside the broker process and broker-spawned
+    /// `symbiosis-approval` child IPC.
     pub async fn bind_loopback_server(
         &self,
         bridge_path: Option<PathBuf>,
     ) -> io::Result<BoundLoopbackServer> {
         let listener = tokio::net::TcpListener::bind(self.loopback_addr()).await?;
         let addr = listener.local_addr()?;
-        let discovery = build_discovery_with_approval_key(
-            addr.port(),
-            &self.config.bearer_token,
-            Some(self.runtime.approval_ipc_secret().to_hex()),
-        );
+        let discovery = build_discovery(addr.port(), &self.config.bearer_token);
         let bridge_guard = match bridge_path {
             Some(path) => Some(write_bridge_discovery(&path, &discovery)?),
             None => None,

@@ -69,16 +69,25 @@ impl BiquadDf2t {
         }
     }
 
-    /// Processes one sample through the DF2T biquad.
+    /// Processes one sample through the DF2T biquad (sanitizing non-finite inputs).
     #[inline]
     pub fn process_sample(&mut self, input: f32) -> f32 {
-        let x = f64::from(input);
+        let clean = if input.is_finite() { input } else { 0.0 };
+        let x = f64::from(clean);
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            y as f32
+        let next_z1 = self.b1 * x - self.a1 * y + self.z2;
+        let next_z2 = self.b2 * x - self.a2 * y;
+        if y.is_finite() && next_z1.is_finite() && next_z2.is_finite() {
+            self.z1 = next_z1;
+            self.z2 = next_z2;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                y as f32
+            }
+        } else {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            0.0
         }
     }
 
@@ -122,6 +131,9 @@ impl RoomFloor {
 
     /// Feeds a background/non-speech frame energy in dBFS and updates the percentile floor.
     pub fn observe(&mut self, frame_dbfs: f32) -> f32 {
+        if !frame_dbfs.is_finite() {
+            return self.floor_dbfs;
+        }
         let clamped = frame_dbfs.clamp(self.min_floor_dbfs, self.max_floor_dbfs);
         if self.window.len() >= self.max_window {
             let _ = self.window.pop_front();
@@ -129,18 +141,26 @@ impl RoomFloor {
         self.window.push_back(clamped);
 
         let target = self.compute_percentile();
+        if !target.is_finite() {
+            return self.floor_dbfs;
+        }
         let alpha = if target > self.floor_dbfs {
             self.alpha_up
         } else {
             self.alpha_down
         };
-        self.floor_dbfs = (self.floor_dbfs + (target - self.floor_dbfs) * alpha)
-            .clamp(self.min_floor_dbfs, self.max_floor_dbfs);
+        let updated = self.floor_dbfs + (target - self.floor_dbfs) * alpha;
+        if updated.is_finite() {
+            self.floor_dbfs = updated.clamp(self.min_floor_dbfs, self.max_floor_dbfs);
+        }
         self.floor_dbfs
     }
 
     /// Rapidly raises the noise floor to absorb steady stationary noise (e.g., laptop fan).
     pub fn absorb_steady_noise(&mut self, steady_dbfs: f32) -> f32 {
+        if !steady_dbfs.is_finite() {
+            return self.floor_dbfs;
+        }
         let target = steady_dbfs.clamp(self.min_floor_dbfs, self.max_floor_dbfs);
         self.floor_dbfs = self.floor_dbfs.max(target);
         self.window.clear();

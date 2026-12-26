@@ -40,7 +40,7 @@ struct ActiveVoiceSession {
 pub struct LiveVoiceBridge<D: DesktopDriver> {
     driver: Arc<D>,
     runtime: Arc<BrokerRuntimeState>,
-    secret_store: Arc<dyn SecretStore>,
+    secret_store: Option<Arc<dyn SecretStore>>,
     session: Mutex<Option<ActiveVoiceSession>>,
     last_readiness: Mutex<VoiceReadinessSnapshot>,
 }
@@ -50,6 +50,14 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         driver: Arc<D>,
         runtime: Arc<BrokerRuntimeState>,
         secret_store: Arc<dyn SecretStore>,
+    ) -> Self {
+        Self::with_optional_secret_store(driver, runtime, Some(secret_store))
+    }
+
+    pub fn with_optional_secret_store(
+        driver: Arc<D>,
+        runtime: Arc<BrokerRuntimeState>,
+        secret_store: Option<Arc<dyn SecretStore>>,
     ) -> Self {
         Self {
             driver,
@@ -260,25 +268,66 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
             let mut event_shutdown = shutdown_rx.clone();
 
             let event_forwarder = tokio::spawn(async move {
+                // Single-active-turn cancellable worker handle so multi-step Orchestrator turns
+                // NEVER block 25 Hz waveform frames or starve `VoiceEvent::EmergencyStopTriggered`!
+                let mut active_turn: Option<JoinHandle<()>> = None;
                 loop {
                     tokio::select! {
                         biased;
                         _ = event_shutdown.changed() => {
                             if *event_shutdown.borrow() {
+                                if let Some(turn) = active_turn.take() {
+                                    turn.abort();
+                                }
                                 break;
                             }
                         }
                         recv = voice_events.recv() => {
                             match recv {
-                                Ok(ev) => {
-                                    let is_estop = matches!(ev, VoiceEvent::EmergencyStopTriggered { .. });
-                                    dispatch_voice_event_to_runtime(ev, &event_runtime, event_driver.as_ref()).await;
-                                    if is_estop {
-                                        break;
+                                Ok(VoiceEvent::EmergencyStopTriggered { source }) => {
+                                    // Immediately abort any running Orchestrator turn, halt broker,
+                                    // and release every owned OS input!
+                                    if let Some(turn) = active_turn.take() {
+                                        turn.abort();
+                                    }
+                                    tracing::warn!(
+                                        source = %source,
+                                        "acoustic emergency stop triggered; aborting active turn and releasing all owned inputs"
+                                    );
+                                    let _ = event_runtime.emergency_stop();
+                                    let _ = event_driver.release_all_owned_inputs().await;
+                                    break;
+                                }
+                                Ok(VoiceEvent::FinalTranscript { text, .. }) => {
+                                    let clean = text.trim().to_owned();
+                                    if !clean.is_empty() {
+                                        // Replace any completed or superseded previous turn cleanly.
+                                        if let Some(prev) = active_turn.take() {
+                                            prev.abort();
+                                        }
+                                        let turn_runtime = Arc::clone(&event_runtime);
+                                        active_turn = Some(tokio::spawn(async move {
+                                            let _ = turn_runtime
+                                                .submit_voice_transcript(VoiceTranscriptRequest {
+                                                    text: clean,
+                                                    is_final: true,
+                                                    waveform_bars: None,
+                                                    target_app: None,
+                                                })
+                                                .await;
+                                        }));
                                     }
                                 }
+                                Ok(ev) => {
+                                    dispatch_voice_event_to_runtime(ev, &event_runtime, event_driver.as_ref()).await;
+                                }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    if let Some(turn) = active_turn.take() {
+                                        turn.abort();
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
@@ -383,16 +432,18 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
     }
 
     /// Cleanly stops microphone capture, terminates any `pw-record`/`parec`/`ffmpeg` subprocess,
-    /// and shuts down [`LiveVoiceController`].
+    /// and shuts down [`LiveVoiceController`], aborting timed-out tasks so nothing ever leaks.
     pub async fn stop(&self) -> VoiceReadinessSnapshot {
         let active = self.session.lock().await.take();
-        if let Some(sess) = active {
+        if let Some(mut sess) = active {
             let _ = sess.shutdown_tx.send(true);
-            if tokio::time::timeout(Duration::from_millis(800), sess.task)
+            if tokio::time::timeout(Duration::from_millis(800), &mut sess.task)
                 .await
                 .is_err()
             {
-                tracing::warn!("timed out waiting for LiveVoiceController shutdown");
+                tracing::warn!("timed out waiting for LiveVoiceController shutdown; aborting task");
+                sess.task.abort();
+                let _ = sess.task.await;
             }
         }
         let mut snap = self.last_readiness.lock().await.clone();
@@ -407,19 +458,19 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
     }
 
     async fn resolve_gemini_api_key(&self) -> Option<String> {
-        if let Some(s) = self.runtime.get_vaulted_secret("provider.gemini.api_key") {
-            let val = s.expose().trim().to_owned();
-            if !val.is_empty() {
-                return Some(val);
+        for key in ["voice.gemini_live.api_key", "provider.gemini.api_key"] {
+            if let Some(s) = self.runtime.get_vaulted_secret(key) {
+                let val = s.expose().trim().to_owned();
+                if !val.is_empty() {
+                    return Some(val);
+                }
             }
-        }
-        if let Ok(val) = self
-            .secret_store
-            .get_secret("provider.gemini.api_key")
-            .await
-            && !val.trim().is_empty()
-        {
-            return Some(val.trim().to_owned());
+            if let Some(store) = &self.secret_store
+                && let Ok(val) = store.get_secret(key).await
+                && !val.trim().is_empty()
+            {
+                return Some(val.trim().to_owned());
+            }
         }
         std::env::var("GEMINI_API_KEY")
             .ok()
@@ -428,19 +479,19 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
     }
 
     async fn resolve_openai_api_key(&self) -> Option<String> {
-        if let Some(s) = self.runtime.get_vaulted_secret("provider.openai.api_key") {
-            let val = s.expose().trim().to_owned();
-            if !val.is_empty() {
-                return Some(val);
+        for key in ["voice.openai_realtime.api_key", "provider.openai.api_key"] {
+            if let Some(s) = self.runtime.get_vaulted_secret(key) {
+                let val = s.expose().trim().to_owned();
+                if !val.is_empty() {
+                    return Some(val);
+                }
             }
-        }
-        if let Ok(val) = self
-            .secret_store
-            .get_secret("provider.openai.api_key")
-            .await
-            && !val.trim().is_empty()
-        {
-            return Some(val.trim().to_owned());
+            if let Some(store) = &self.secret_store
+                && let Ok(val) = store.get_secret(key).await
+                && !val.trim().is_empty()
+            {
+                return Some(val.trim().to_owned());
+            }
         }
         std::env::var("OPENAI_API_KEY")
             .ok()
@@ -450,13 +501,14 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
 
     async fn build_gemini_live_config(&self) -> Option<GeminiLiveConfig> {
         let key = self.resolve_gemini_api_key().await?;
-        let url = format!(
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}"
-        );
-        Some(GeminiLiveConfig::new(
-            url,
-            "models/gemini-2.5-flash-native-audio-preview",
-        ))
+        let model = std::env::var("SYMBIOSIS_GEMINI_LIVE_MODEL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "models/gemini-2.5-flash-native-audio-preview".to_owned());
+        // Pass API key strictly via `x-goog-api-key` WS upgrade header (never `?key=` URL query).
+        let url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+        Some(GeminiLiveConfig::new(url, model).with_api_key(key))
     }
 
     async fn build_openai_realtime_config(&self) -> Option<OpenAiRealtimeConfig> {
@@ -510,7 +562,8 @@ pub async fn dispatch_voice_event_to_runtime(
             let _ = runtime.emergency_stop();
             let _ = driver.release_all_owned_inputs().await;
         }
-        VoiceEvent::BargeInInterrupt { .. }
+        VoiceEvent::AssistantTranscript { .. }
+        | VoiceEvent::BargeInInterrupt { .. }
         | VoiceEvent::StateChanged(_)
         | VoiceEvent::AssistantAudioDelta { .. }
         | VoiceEvent::ModeChanged { .. } => {}

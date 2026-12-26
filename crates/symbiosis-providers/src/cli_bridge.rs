@@ -17,9 +17,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
 
 use crate::http::{ActionStreamParser, NormalizedCoordScaler};
 use crate::{
@@ -29,6 +32,7 @@ use crate::{
 };
 
 static EPHEMERAL_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_CAPTURED_STDERR_BYTES: usize = 8 * 1024;
 
 /// Wire protocol spoken by the sandboxed CLI bridge child process over stdio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,41 +260,63 @@ impl SandboxedCliBridgeProvider {
 
         let mut child = spawn_sandboxed_child(spec)?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let stdin_text = if protocol == CliBridgeProtocol::CodexExecFallback {
-                let mut prompt = Self::format_multimodal_prompt(request, options, screenshot_path);
-                prompt.push('\n');
-                prompt
-            } else {
-                let payload = build_stdin_message_for_protocol(
-                    protocol,
-                    spec,
-                    request,
-                    options,
-                    screenshot_path,
-                );
-                let mut line = serde_json::to_string(&payload)
-                    .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
-                line.push('\n');
-                line
-            };
-            let _ = stdin.write_all(stdin_text.as_bytes()).await;
-            let _ = stdin.flush().await;
-            drop(stdin);
+        let mut stdin = child.stdin.take();
+        if let Some(ref mut writer) = stdin {
+            match protocol {
+                CliBridgeProtocol::AgyAcp => {
+                    let init_msg = build_acp_initialize_message();
+                    if write_json_line(writer, &init_msg).await.is_err() {
+                        // Child closed stdin early (e.g. non-interactive shim or immediate exit);
+                        // still drain stdout/stderr/exit status and check for unauthorized tool events.
+                        stdin = None;
+                    }
+                }
+                CliBridgeProtocol::CodexAppServerJsonRpc => {
+                    let init_msg = build_codex_initialize_message();
+                    if write_json_line(writer, &init_msg).await.is_err() {
+                        stdin = None;
+                    }
+                }
+                CliBridgeProtocol::CodexExecFallback => {
+                    let mut prompt =
+                        Self::format_multimodal_prompt(request, options, screenshot_path);
+                    prompt.push('\n');
+                    let _ = writer.write_all(prompt.as_bytes()).await;
+                    let _ = writer.flush().await;
+                    stdin = None;
+                }
+                CliBridgeProtocol::AcpStreamJson => {
+                    let payload = build_stdin_message_for_protocol(
+                        protocol,
+                        spec,
+                        request,
+                        options,
+                        screenshot_path,
+                    );
+                    let _ = write_json_line(writer, &payload).await;
+                    stdin = None;
+                }
+            }
         }
 
         let stdout = child.stdout.take().ok_or_else(|| {
             ProviderError::CliBridgeSpawn("child stdout pipe unavailable".to_owned())
         })?;
+        let stderr_handle = child.stderr.take().map(spawn_bounded_stderr_reader);
 
         let spec_owned = spec.clone();
         let screen_size = options.screen_size;
+        let prompt_ctx =
+            HandshakePromptContext::from_request(protocol, spec, request, options, screenshot_path);
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<PlannerStreamEvent, ProviderError>>(32);
 
         tokio::spawn(drive_bridge_stdout(
             child,
+            stdin,
             stdout,
+            stderr_handle,
             spec_owned,
+            prompt_ctx,
             timeout,
             screen_size,
             screenshot_guard,
@@ -346,24 +372,299 @@ impl PlannerProvider for SandboxedCliBridgeProvider {
         request: &PlannerRequest,
         options: &PlanOptions,
     ) -> Result<PlannerStream, ProviderError> {
-        match Self::run_spec_stream(&self.spec, self.protocol, self.timeout, request, options).await
-        {
-            Ok(stream) => Ok(stream),
-            Err(err) => {
-                if let Some((fb_spec, fb_proto)) = &self.fallback {
-                    return Self::run_spec_stream(
-                        fb_spec,
-                        *fb_proto,
-                        self.timeout,
-                        request,
-                        options,
-                    )
-                    .await;
+        let primary =
+            Self::run_spec_stream(&self.spec, self.protocol, self.timeout, request, options).await;
+
+        let Some((fb_spec, fb_proto)) = self.fallback.clone() else {
+            return primary;
+        };
+
+        let Ok(mut primary_stream) = primary else {
+            return Self::run_spec_stream(&fb_spec, fb_proto, self.timeout, request, options).await;
+        };
+
+        let request_owned = request.clone();
+        let options_owned = options.clone();
+        let timeout = self.timeout;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<PlannerStreamEvent, ProviderError>>(32);
+
+        tokio::spawn(async move {
+            let mut emitted_action = false;
+            let mut should_fallback = false;
+            let mut deferred_err: Option<ProviderError> = None;
+
+            while let Some(item) = primary_stream.next().await {
+                match item {
+                    Ok(ev) => {
+                        if matches!(ev, PlannerStreamEvent::ActionEmitted(_)) {
+                            emitted_action = true;
+                        }
+                        if tx.send(Ok(ev)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(err @ ProviderError::CliBridgeToolAttemptKilled { .. }) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                    Err(err) => {
+                        if emitted_action {
+                            let _ = tx.send(Err(err)).await;
+                        } else {
+                            should_fallback = true;
+                            deferred_err = Some(err);
+                        }
+                        break;
+                    }
                 }
-                Err(err)
             }
+
+            if should_fallback {
+                match Self::run_spec_stream(
+                    &fb_spec,
+                    fb_proto,
+                    timeout,
+                    &request_owned,
+                    &options_owned,
+                )
+                .await
+                {
+                    Ok(mut fb_stream) => {
+                        while let Some(item) = fb_stream.next().await {
+                            if tx.send(item).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(fb_err) => {
+                        let err = deferred_err.unwrap_or(fb_err);
+                        let _ = tx.send(Err(err)).await;
+                    }
+                }
+            }
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+
+        Ok(Box::pin(stream))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HandshakePromptContext {
+    protocol: CliBridgeProtocol,
+    system_prompt: String,
+    user_prompt: String,
+    screenshot_path: Option<PathBuf>,
+    image_jpeg_base64: Option<String>,
+    cwd: String,
+    disable_mcp: bool,
+    disable_tools: bool,
+}
+
+impl HandshakePromptContext {
+    fn from_request(
+        protocol: CliBridgeProtocol,
+        spec: &CliBridgeSandboxSpec,
+        request: &PlannerRequest,
+        options: &PlanOptions,
+        screenshot_path: Option<&Path>,
+    ) -> Self {
+        let system_prompt = options
+            .system_prompt
+            .as_deref()
+            .unwrap_or(DEFAULT_SYSTEM_PROMPT)
+            .to_owned();
+        let user_prompt =
+            SandboxedCliBridgeProvider::format_multimodal_prompt(request, options, screenshot_path);
+        let image_jpeg_base64 = options
+            .image_jpeg
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| BASE64.encode(b));
+        let cwd = std::env::current_dir().map_or_else(
+            |_| std::env::temp_dir().display().to_string(),
+            |p| p.display().to_string(),
+        );
+        Self {
+            protocol,
+            system_prompt,
+            user_prompt,
+            screenshot_path: screenshot_path.map(Path::to_path_buf),
+            image_jpeg_base64,
+            cwd,
+            disable_mcp: spec.disable_mcp_servers,
+            disable_tools: spec.disable_builtin_tools,
         }
     }
+
+    fn build_acp_session_new(&self) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": self.cwd,
+                "mcpServers": [],
+            }
+        })
+    }
+
+    fn build_acp_session_prompt(&self, session_id: &str) -> Value {
+        let mut prompt_blocks = vec![json!({
+            "type": "text",
+            "text": format!("{}\n\n{}", self.system_prompt, self.user_prompt),
+        })];
+        if let Some(b64) = &self.image_jpeg_base64 {
+            prompt_blocks.push(json!({
+                "type": "image",
+                "mimeType": "image/jpeg",
+                "data": b64,
+            }));
+        }
+        if let Some(path) = &self.screenshot_path {
+            prompt_blocks.push(json!({
+                "type": "resource_link",
+                "uri": format!("file://{}", path.display()),
+                "mimeType": "image/jpeg",
+                "name": "desktop_frame.jpg",
+            }));
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": prompt_blocks,
+            }
+        })
+    }
+
+    fn build_codex_thread_start(&self) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/start",
+            "params": {
+                "approvalPolicy": "never",
+                "sandbox": "read-only",
+                "cwd": self.cwd,
+            }
+        })
+    }
+
+    fn build_codex_turn_start(&self, thread_id: &str) -> Value {
+        let mut input_items = vec![json!({
+            "type": "text",
+            "text": format!("{}\n\n{}", self.system_prompt, self.user_prompt),
+        })];
+        if let Some(path) = &self.screenshot_path {
+            input_items.push(json!({
+                "type": "localImage",
+                "path": path.display().to_string(),
+            }));
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "turn/start",
+            "params": {
+                "threadId": thread_id,
+                "input": input_items,
+                "sandbox": "read-only",
+                "disable_mcp": self.disable_mcp,
+                "disable_tools": self.disable_tools,
+            }
+        })
+    }
+}
+
+fn build_acp_initialize_message() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "symbiosis",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+}
+
+fn build_codex_initialize_message() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "symbiosis",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+}
+
+fn build_codex_initialized_notification() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })
+}
+
+async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), ProviderError> {
+    let mut line = serde_json::to_string(payload)
+        .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| ProviderError::Transport(format!("CLI bridge stdin write failed: {e}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| ProviderError::Transport(format!("CLI bridge stdin flush failed: {e}")))?;
+    Ok(())
+}
+
+fn spawn_bounded_stderr_reader(
+    mut stderr: tokio::process::ChildStderr,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0_u8; 1024];
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = MAX_CAPTURED_STDERR_BYTES.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).trim().to_owned()
+    })
+}
+
+async fn collect_stderr(handle: Option<tokio::task::JoinHandle<String>>) -> String {
+    let Some(h) = handle else {
+        return String::new();
+    };
+    tokio::time::timeout(Duration::from_millis(250), h)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 fn build_stdin_message_for_protocol(
@@ -445,7 +746,7 @@ fn spawn_sandboxed_child(spec: &CliBridgeSandboxSpec) -> Result<Child, ProviderE
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     for (k, v) in allowed_env {
@@ -464,10 +765,158 @@ fn spawn_sandboxed_child(spec: &CliBridgeSandboxSpec) -> Result<Child, ProviderE
         .map_err(|e| ProviderError::CliBridgeSpawn(format!("{}: {e}", spec.binary)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeStage {
+    AwaitInit,
+    AwaitSessionOrThread,
+    StreamingPrompt,
+    SingleTurn,
+}
+
+enum HandshakeAction {
+    Continue,
+    TurnComplete,
+    ProtocolError(String),
+}
+
+#[allow(clippy::too_many_lines)]
+async fn advance_jsonrpc_handshake(
+    val: &Value,
+    stage: &mut HandshakeStage,
+    stdin: &mut Option<ChildStdin>,
+    ctx: &HandshakePromptContext,
+) -> HandshakeAction {
+    // Surface JSON-RPC 2.0 error responses immediately.
+    if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+        let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown JSON-RPC error");
+        return HandshakeAction::ProtocolError(format!("JSON-RPC error {code}: {msg}"));
+    }
+
+    let id = val.get("id").and_then(Value::as_i64);
+    let method = val.get("method").and_then(Value::as_str);
+
+    match ctx.protocol {
+        CliBridgeProtocol::AgyAcp => match *stage {
+            HandshakeStage::AwaitInit if id == Some(1) && val.get("result").is_some() => {
+                if let Some(writer) = stdin.as_mut() {
+                    if let Err(err) = write_json_line(writer, &ctx.build_acp_session_new()).await {
+                        return HandshakeAction::ProtocolError(err.to_string());
+                    }
+                    *stage = HandshakeStage::AwaitSessionOrThread;
+                }
+                HandshakeAction::Continue
+            }
+            HandshakeStage::AwaitSessionOrThread if id == Some(2) => {
+                let Some(session_id) = val
+                    .pointer("/result/sessionId")
+                    .or_else(|| val.pointer("/result/session_id"))
+                    .or_else(|| val.pointer("/result/id"))
+                    .and_then(Value::as_str)
+                else {
+                    return HandshakeAction::ProtocolError(
+                        "ACP session/new response missing sessionId".to_owned(),
+                    );
+                };
+                if let Some(writer) = stdin.as_mut() {
+                    if let Err(err) =
+                        write_json_line(writer, &ctx.build_acp_session_prompt(session_id)).await
+                    {
+                        return HandshakeAction::ProtocolError(err.to_string());
+                    }
+                    *stage = HandshakeStage::StreamingPrompt;
+                }
+                HandshakeAction::Continue
+            }
+            HandshakeStage::StreamingPrompt if id == Some(3) && val.get("result").is_some() => {
+                // Prompt turn finished; close stdin so the child can exit cleanly.
+                let _ = stdin.take();
+                HandshakeAction::TurnComplete
+            }
+            _ => HandshakeAction::Continue,
+        },
+        CliBridgeProtocol::CodexAppServerJsonRpc => match *stage {
+            HandshakeStage::AwaitInit if id == Some(1) && val.get("result").is_some() => {
+                if let Some(writer) = stdin.as_mut() {
+                    if let Err(err) =
+                        write_json_line(writer, &build_codex_initialized_notification()).await
+                    {
+                        return HandshakeAction::ProtocolError(err.to_string());
+                    }
+                    if let Err(err) = write_json_line(writer, &ctx.build_codex_thread_start()).await
+                    {
+                        return HandshakeAction::ProtocolError(err.to_string());
+                    }
+                    *stage = HandshakeStage::AwaitSessionOrThread;
+                }
+                HandshakeAction::Continue
+            }
+            HandshakeStage::AwaitSessionOrThread if id == Some(2) => {
+                let Some(thread_id) = val
+                    .pointer("/result/thread/id")
+                    .or_else(|| val.pointer("/result/threadId"))
+                    .or_else(|| val.pointer("/result/thread_id"))
+                    .or_else(|| val.pointer("/result/id"))
+                    .and_then(Value::as_str)
+                else {
+                    return HandshakeAction::ProtocolError(
+                        "Codex thread/start response missing threadId".to_owned(),
+                    );
+                };
+                if let Some(writer) = stdin.as_mut() {
+                    if let Err(err) =
+                        write_json_line(writer, &ctx.build_codex_turn_start(thread_id)).await
+                    {
+                        return HandshakeAction::ProtocolError(err.to_string());
+                    }
+                    *stage = HandshakeStage::StreamingPrompt;
+                }
+                HandshakeAction::Continue
+            }
+            HandshakeStage::StreamingPrompt => {
+                if method == Some("turn/completed") || method == Some("turn/failed") {
+                    if method == Some("turn/failed") {
+                        let msg = val
+                            .pointer("/params/error/message")
+                            .or_else(|| val.pointer("/params/message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex turn failed");
+                        return HandshakeAction::ProtocolError(msg.to_owned());
+                    }
+                    let _ = stdin.take();
+                    return HandshakeAction::TurnComplete;
+                }
+                if id == Some(3)
+                    && val.get("result").is_some()
+                    && val
+                        .pointer("/result/status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("completed"))
+                {
+                    let _ = stdin.take();
+                    return HandshakeAction::TurnComplete;
+                }
+                HandshakeAction::Continue
+            }
+            _ => HandshakeAction::Continue,
+        },
+        CliBridgeProtocol::CodexExecFallback | CliBridgeProtocol::AcpStreamJson => {
+            HandshakeAction::Continue
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn drive_bridge_stdout(
     mut child: Child,
+    mut stdin: Option<ChildStdin>,
     stdout: tokio::process::ChildStdout,
+    stderr_handle: Option<tokio::task::JoinHandle<String>>,
     spec: CliBridgeSandboxSpec,
+    prompt_ctx: HandshakePromptContext,
     timeout: Duration,
     screen_size: Option<(u32, u32)>,
     _screenshot_guard: Option<EphemeralScreenshotGuard>,
@@ -480,9 +929,26 @@ async fn drive_bridge_stdout(
     let mut full_text = String::new();
     let mut first_action = None;
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut stage = match prompt_ctx.protocol {
+        CliBridgeProtocol::AgyAcp | CliBridgeProtocol::CodexAppServerJsonRpc => {
+            HandshakeStage::AwaitInit
+        }
+        CliBridgeProtocol::CodexExecFallback | CliBridgeProtocol::AcpStreamJson => {
+            HandshakeStage::SingleTurn
+        }
+    };
+    let mut completed_cleanly = false;
 
     loop {
-        let next_line = tokio::time::timeout_at(deadline, lines.next_line()).await;
+        let next_line = tokio::select! {
+            () = tx.closed() => {
+                // Consumer dropped stream: kill process group immediately.
+                drop(stdin);
+                kill_process_group(&mut child).await;
+                return;
+            }
+            res = tokio::time::timeout_at(deadline, lines.next_line()) => res,
+        };
         match next_line {
             Ok(Ok(Some(raw_line))) => {
                 let trimmed = raw_line.trim();
@@ -490,12 +956,50 @@ async fn drive_bridge_stdout(
                     continue;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    // Always check unauthorized tool/command execution FIRST (even during handshake).
                     if let Some(tool) = detect_unauthorized_tool_event(&val)
                         && let Err(kill_err) = spec.enforce_no_tool_invocation(Some(tool.as_str()))
                     {
+                        drop(stdin);
                         kill_process_group(&mut child).await;
                         let _ = tx.send(Err(kill_err)).await;
                         return;
+                    }
+
+                    match advance_jsonrpc_handshake(&val, &mut stage, &mut stdin, &prompt_ctx).await
+                    {
+                        HandshakeAction::ProtocolError(msg) => {
+                            drop(stdin);
+                            kill_process_group(&mut child).await;
+                            let stderr_text = collect_stderr(stderr_handle).await;
+                            let detail = if stderr_text.is_empty() {
+                                msg
+                            } else {
+                                format!("{msg} (stderr: {stderr_text})")
+                            };
+                            let _ = tx.send(Err(ProviderError::Transport(detail))).await;
+                            return;
+                        }
+                        HandshakeAction::TurnComplete => {
+                            if let Some(delta) = extract_bridge_text_delta(&val) {
+                                full_text.push_str(&delta);
+                                if emit_delta_and_actions(
+                                    &delta,
+                                    &mut parser,
+                                    &mut first_action,
+                                    &tx,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    kill_process_group(&mut child).await;
+                                    return;
+                                }
+                            }
+                            completed_cleanly = true;
+                            break;
+                        }
+                        HandshakeAction::Continue => {}
                     }
 
                     if let Some(delta) = extract_bridge_text_delta(&val) {
@@ -504,6 +1008,7 @@ async fn drive_bridge_stdout(
                             .await
                             .is_err()
                         {
+                            drop(stdin);
                             kill_process_group(&mut child).await;
                             return;
                         }
@@ -518,6 +1023,7 @@ async fn drive_bridge_stdout(
                             .await
                             .is_err()
                         {
+                            drop(stdin);
                             kill_process_group(&mut child).await;
                             return;
                         }
@@ -529,6 +1035,7 @@ async fn drive_bridge_stdout(
                         .await
                         .is_err()
                     {
+                        drop(stdin);
                         kill_process_group(&mut child).await;
                         return;
                     }
@@ -536,6 +1043,7 @@ async fn drive_bridge_stdout(
             }
             Ok(Ok(None)) => break,
             Ok(Err(io_err)) => {
+                drop(stdin);
                 kill_process_group(&mut child).await;
                 let _ = tx
                     .send(Err(ProviderError::Transport(format!(
@@ -545,10 +1053,17 @@ async fn drive_bridge_stdout(
                 return;
             }
             Err(_) => {
+                drop(stdin);
                 kill_process_group(&mut child).await;
+                let stderr_text = collect_stderr(stderr_handle).await;
+                let suffix = if stderr_text.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (stderr: {stderr_text})")
+                };
                 let _ = tx
                     .send(Err(ProviderError::Transport(format!(
-                        "CLI bridge timed out after {} ms",
+                        "CLI bridge timed out after {} ms{suffix}",
                         timeout.as_millis()
                     ))))
                     .await;
@@ -557,6 +1072,7 @@ async fn drive_bridge_stdout(
         }
     }
 
+    drop(stdin);
     for action in parser.finish() {
         if first_action.is_none() {
             first_action = Some(action.clone());
@@ -564,7 +1080,39 @@ async fn drive_bridge_stdout(
         let _ = tx.send(Ok(PlannerStreamEvent::ActionEmitted(action))).await;
     }
 
-    let _ = child.wait().await;
+    let exit_status = if completed_cleanly {
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_millis(500), child.wait()).await
+        {
+            Some(status)
+        } else {
+            kill_process_group(&mut child).await;
+            None
+        }
+    } else {
+        child.wait().await.ok()
+    };
+
+    if let Some(status) = exit_status
+        && !status.success()
+        && !completed_cleanly
+    {
+        let stderr_text = collect_stderr(stderr_handle).await;
+        let code = status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        let detail = if stderr_text.is_empty() {
+            format!("CLI bridge '{}' exited with status {code}", spec.binary)
+        } else {
+            format!(
+                "CLI bridge '{}' exited with status {code}: {stderr_text}",
+                spec.binary
+            )
+        };
+        let _ = tx.send(Err(ProviderError::Transport(detail))).await;
+        return;
+    }
+
+    let _ = collect_stderr(stderr_handle).await;
     let mut resp = finalize_response_from_text(first_action, &full_text);
     if parser.saw_done() {
         resp.needs_more_context = false;
@@ -592,35 +1140,38 @@ async fn emit_delta_and_actions(
     Ok(())
 }
 
-/// Immediately terminates the bridged child AND its entire process group/tree without `unsafe`.
+/// Immediately terminates the bridged child AND its entire process group/tree asynchronously without `unsafe`.
 async fn kill_process_group(child: &mut Child) {
     if let Some(pid) = child.id() {
         #[cfg(unix)]
         {
             let pgid_arg = format!("-{pid}");
-            let status = std::process::Command::new("/bin/kill")
+            let status = Command::new("/bin/kill")
                 .args(["-9", &pgid_arg])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .await;
             if status.is_err() {
-                let _ = std::process::Command::new("kill")
+                let _ = Command::new("kill")
                     .args(["-9", &pgid_arg])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status();
+                    .status()
+                    .await;
             }
         }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("taskkill")
+            let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .await;
         }
     }
     let _ = child.kill().await;

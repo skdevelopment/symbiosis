@@ -8,6 +8,7 @@ use symbiosis_protocol::{
     RiskTier, SafetyPolicyConfig, SessionEvent, ThemeSpec, ToctouSnapshot,
 };
 use symbiosis_providers::{DetectedAccount, ProviderKind, ProviderProfile};
+use zeroize::ZeroizeOnDrop;
 
 use crate::config::{VoiceInputMode, VoiceMode};
 
@@ -44,16 +45,24 @@ impl From<&OsCapabilities> for CapabilitiesView {
 }
 
 /// Live discovery file (`0600` `bridge.json`) written by `symbiosis-broker` on startup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Secrets (`token` and any legacy `approval_key_hex`) are zeroized on drop.
+/// Production brokers NEVER populate `approval_key_hex` in `bridge.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct BridgeDiscovery {
+    #[zeroize(skip)]
     pub host: String,
+    #[zeroize(skip)]
     pub port: u16,
     pub token: String,
+    #[zeroize(skip)]
     pub pid: u32,
+    #[zeroize(skip)]
     pub protocol_version: String,
+    #[zeroize(skip)]
     pub started_at_ms: u64,
-    /// Ephemeral per-session 256-bit HMAC-SHA256 key hex shared strictly via `0600` `bridge.json`
-    /// with the native isolated approval popup process. NEVER returned by any HTTP endpoint.
+    /// Legacy field retained strictly for backwards deserialization; NEVER written by production
+    /// brokers (`always None`). Approval isolation uses in-process / inherited-FD broker keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_key_hex: Option<String>,
 }
@@ -198,13 +207,17 @@ pub struct UpdateProvidersRequest {
 }
 
 /// Per-provider configuration patch for `PUT /v1/providers`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct ProviderPatch {
+    #[zeroize(skip)]
     pub kind: ProviderKind,
+    #[zeroize(skip)]
     pub base_url: Option<String>,
+    #[zeroize(skip)]
     pub default_model: Option<String>,
+    #[zeroize(skip)]
     pub enabled: Option<bool>,
-    /// Write-only secret key update; never serialized in responses.
+    /// Write-only secret key update; zeroized on drop and never serialized in responses.
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -284,12 +297,16 @@ pub struct CreateWorkflowRequest {
 
 /// Read-only view of a pending human confirmation returned by `GET /v1/approvals/pending`.
 ///
-/// Crucially omits any approval endpoint or minting capability: only the isolated
-/// `symbiosis-approval` process can satisfy a pending challenge.
+/// Crucially omits `nonce`, `action_digest`, and any approval minting capability: only the
+/// isolated `symbiosis-approval` process can satisfy a pending challenge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApprovalView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_id: Option<String>,
     pub action_id: String,
     pub summary: String,
+    #[serde(default = "default_pending_risk_tier")]
+    pub risk_tier: RiskTier,
     pub target_window_id: String,
     pub requires_scroll: bool,
     pub require_f8_2fa: bool,
@@ -302,6 +319,10 @@ pub struct PendingApprovalView {
     pub action_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_bounds: Option<Rect>,
+}
+
+fn default_pending_risk_tier() -> RiskTier {
+    RiskTier::Consequential
 }
 
 /// Response returned by `GET /v1/approvals/pending`.
@@ -438,11 +459,13 @@ pub struct SelectAccountResponse {
 
 /// Request payload for `POST /v1/secrets`.
 ///
-/// Write-only: the raw `api_key` is vaulted in OS `SecretStore` (or zeroizing memory vault
-/// fallback when headless) and NEVER written to `config.toml` or echoed in any response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Write-only: the raw `api_key` is zeroized on drop, vaulted in OS `SecretStore` (or
+/// zeroizing memory vault fallback when headless), and NEVER written to `config.toml` or
+/// echoed in any response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct SaveSecretRequest {
     /// Target provider slug (`gemini`, `openai`/`open_ai`, `anthropic`, `openrouter`/`open_router_zdr`, `deepseek`, `jev`).
+    #[zeroize(skip)]
     pub provider: String,
     #[serde(alias = "secret")]
     pub api_key: String,
@@ -575,13 +598,17 @@ pub struct VoiceTranscriptResponse {
 }
 
 /// Cryptographically attested approval submission for `POST /v1/approvals/attest`.
+///
+/// Any caller-supplied `toctou` or `now_ms` is ignored by the broker; the broker enforces
+/// server-side wall-clock dwell/expiry and captures live TOCTOU state directly from `DesktopDriver`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalAttestRequest {
     pub attestation: ApprovalAttestation,
     /// RFC 2104 HMAC-SHA256 hex signature produced by the isolated approval authority key.
     pub signature_hex: String,
-    pub toctou: ToctouSnapshot,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toctou: Option<ToctouSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_ms: Option<u64>,
 }
 

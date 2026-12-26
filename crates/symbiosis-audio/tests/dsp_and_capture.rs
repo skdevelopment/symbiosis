@@ -591,3 +591,48 @@ fn triple_clap_emergency_stop_positive_and_negative_speech_immunity() {
         );
     }
 }
+
+#[test]
+fn dsp_nan_inf_safety_and_24khz_aec_framing_stay_finite() {
+    // 1. PbfdafAec at 24 kHz (480 samples/frame, 480 % 64 != 0) + NaN/Inf resilience.
+    let mut aec24 = PbfdafAec::new(AecConfig {
+        sample_rate: 24_000,
+        step_size: 2.5, // intentionally excessive; must clamp <= 0.95 internally
+        ..AecConfig::default()
+    });
+    let mut poisoned_mic = vec![0.1_f32; 480];
+    poisoned_mic[10] = f32::NAN;
+    poisoned_mic[11] = f32::INFINITY;
+    let mut poisoned_ref = vec![0.05_f32; 480];
+    poisoned_ref[5] = f32::NEG_INFINITY;
+
+    let out1 = aec24.process_frame(&poisoned_mic, &poisoned_ref);
+    assert_eq!(out1.len(), 480);
+    assert!(
+        out1.iter().all(|s| s.is_finite()),
+        "24kHz AEC output must remain 100% finite after NaN/Inf input"
+    );
+
+    // Subsequent clean 24 kHz frames stay finite and preserve length across block boundaries.
+    let clean = synth_sine(24_000, 600.0, 0.3, 480);
+    for _ in 0..8 {
+        let out = aec24.process_frame(&clean, &clean);
+        assert_eq!(out.len(), 480);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    // 2. SpeechBandVad and TripleClapDetector stay finite after NaN/Inf bursts.
+    let mut vad = SpeechBandVad::new(VadConfig::default());
+    let bad_vad_frame = vec![f32::NAN; FRAME_SAMPLES_16K];
+    let d1 = vad.process_frame(&bad_vad_frame);
+    assert!(d1.band_dbfs.is_finite());
+    let d2 = vad.process_frame(&vec![0.0_f32; FRAME_SAMPLES_16K]);
+    assert!(d2.band_dbfs.is_finite());
+
+    let mut clap = TripleClapDetector::default_16k();
+    assert!(
+        clap.process_subframe(&vec![f32::NAN; 160], 10_000)
+            .is_none()
+    );
+    assert!(clap.process_subframe(&vec![0.0_f32; 160], 20_000).is_none());
+}

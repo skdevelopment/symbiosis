@@ -822,18 +822,51 @@ impl DexterVlaClient {
     }
 
     async fn call_websocket(&self, payload: &Value) -> Result<String, VlaError> {
-        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&self.endpoint_url)
-            .await
-            .map_err(|e| VlaError::Transport(format!("Dexter WebSocket connect failed: {e}")))?;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let ws_timeout = std::time::Duration::from_secs(15);
+        let mut request = self
+            .endpoint_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| VlaError::Transport(format!("invalid Dexter WebSocket URL: {e}")))?;
+        if let Some(ref key) = self.api_key
+            && !key.is_empty()
+        {
+            let val = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
+                .map_err(|e| VlaError::Transport(format!("invalid Dexter Bearer header: {e}")))?;
+            request.headers_mut().insert("Authorization", val);
+        }
+
+        let (mut ws_stream, _) =
+            tokio::time::timeout(ws_timeout, tokio_tungstenite::connect_async(request))
+                .await
+                .map_err(|_| {
+                    VlaError::Transport(format!(
+                        "Dexter WebSocket connect timed out after {} ms",
+                        ws_timeout.as_millis()
+                    ))
+                })?
+                .map_err(|e| {
+                    VlaError::Transport(format!("Dexter WebSocket connect failed: {e}"))
+                })?;
 
         let serialized =
             serde_json::to_string(payload).map_err(|e| VlaError::InvalidResponse(e.to_string()))?;
-        ws_stream
-            .send(WsMessage::Text(serialized.into()))
-            .await
-            .map_err(|e| VlaError::Transport(format!("Dexter WebSocket send failed: {e}")))?;
+        tokio::time::timeout(
+            ws_timeout,
+            ws_stream.send(WsMessage::Text(serialized.into())),
+        )
+        .await
+        .map_err(|_| VlaError::Transport("Dexter WebSocket send timed out".to_owned()))?
+        .map_err(|e| VlaError::Transport(format!("Dexter WebSocket send failed: {e}")))?;
 
-        while let Some(msg) = ws_stream.next().await {
+        let deadline = tokio::time::Instant::now() + ws_timeout;
+        while let Some(msg) = tokio::time::timeout_at(deadline, ws_stream.next())
+            .await
+            .map_err(|_| VlaError::Transport("Dexter WebSocket read timed out".to_owned()))?
+        {
             match msg {
                 Ok(WsMessage::Text(text)) => {
                     let _ = ws_stream.close(None).await;
@@ -1151,7 +1184,7 @@ impl OpenAiCompatVlaGrounder {
             )
         };
 
-        let mut body = json!({
+        json!({
             "model": self.model,
             "temperature": 0.0,
             "max_tokens": 64,
@@ -1170,18 +1203,7 @@ impl OpenAiCompatVlaGrounder {
                     ]
                 }
             ]
-        });
-
-        if let Some(crop) = crop_rect {
-            body["symbiosis_crop_rect"] = json!({
-                "x": crop.x,
-                "y": crop.y,
-                "width": crop.width,
-                "height": crop.height,
-            });
-        }
-
-        body
+        })
     }
 
     async fn run_single_pass(
@@ -1308,37 +1330,49 @@ impl VisualGrounder for OpenAiCompatVlaGrounder {
                     request.frame_height,
                     self.zoom_factor,
                 );
-                let cropped_bytes = extract_zoom_crop_bytes(request, crop);
-                let pass2 = self
-                    .run_single_pass(
-                        &cropped_bytes,
-                        request.encoding,
-                        &request.target_prompt,
-                        crop.width,
-                        crop.height,
+                // Only run Pass-2 zoom if we can actually crop the image bytes! Sending an
+                // uncropped full-frame JPEG/PNG while mapping results onto `crop` corrupts coords.
+                if let Some(cropped_bytes) = try_extract_zoom_crop_bytes(request, crop) {
+                    let pass2 = self
+                        .run_single_pass(
+                            &cropped_bytes,
+                            request.encoding,
+                            &request.target_prompt,
+                            crop.width,
+                            crop.height,
+                            Some(crop),
+                        )
+                        .await?;
+
+                    let mapped_point = Point {
+                        x: crop.x.saturating_add(pass2.local_point.x),
+                        y: crop.y.saturating_add(pass2.local_point.y),
+                    };
+                    let mapped_bounds = pass2.local_bounds.map(|b| Rect {
+                        x: crop.x.saturating_add(b.x),
+                        y: crop.y.saturating_add(b.y),
+                        width: b.width,
+                        height: b.height,
+                    });
+
+                    (
+                        mapped_point,
+                        mapped_bounds.or(pass1.local_bounds),
+                        pass2.confidence,
+                        pass2.spread_px.or(pass1.spread_px),
+                        true,
                         Some(crop),
                     )
-                    .await?;
-
-                let mapped_point = Point {
-                    x: crop.x.saturating_add(pass2.local_point.x),
-                    y: crop.y.saturating_add(pass2.local_point.y),
-                };
-                let mapped_bounds = pass2.local_bounds.map(|b| Rect {
-                    x: crop.x.saturating_add(b.x),
-                    y: crop.y.saturating_add(b.y),
-                    width: b.width,
-                    height: b.height,
-                });
-
-                (
-                    mapped_point,
-                    mapped_bounds.or(pass1.local_bounds),
-                    pass2.confidence,
-                    pass2.spread_px.or(pass1.spread_px),
-                    true,
-                    Some(crop),
-                )
+                } else {
+                    (
+                        pass1.local_point,
+                        pass1.local_bounds,
+                        pass1.confidence,
+                        pass1.spread_px,
+                        false,
+                        None,
+                    )
+                }
             } else {
                 (
                     pass1.local_point,
@@ -1403,22 +1437,19 @@ pub fn compute_zoom_crop_rect(
     }
 }
 
-fn extract_zoom_crop_bytes(request: &GroundRequest, crop: Rect) -> Vec<u8> {
+fn try_extract_zoom_crop_bytes(request: &GroundRequest, crop: Rect) -> Option<Vec<u8>> {
     if let Some(cb) = &request.crop_callback
         && let Some(cropped) = cb(&request.frame_bytes, crop)
     {
-        return cropped;
+        return Some(cropped);
     }
-    if let Some(raw_crop) = crop_raw_frame_bytes(
+    crop_raw_frame_bytes(
         &request.frame_bytes,
         request.frame_width,
         request.frame_height,
         request.encoding,
         crop,
-    ) {
-        return raw_crop;
-    }
-    request.frame_bytes.clone()
+    )
 }
 
 fn crop_raw_frame_bytes(
@@ -1466,7 +1497,8 @@ pub fn parse_normalized_0_1000_output(
     {
         let box_2d = extract_norm_box_2d(&val);
         if let Some((nx, ny)) = extract_normalized_xy_from_value(&val) {
-            return Ok((to_0_1000_i32(nx), to_0_1000_i32(ny), box_2d));
+            let (ix, iy) = pair_to_0_1000(nx, ny);
+            return Ok((ix, iy, box_2d));
         }
         if let Some(b) = box_2d {
             let cx = (b[1] + b[3]) / 2;
@@ -1482,17 +1514,15 @@ pub fn parse_normalized_0_1000_output(
         let inner = &trimmed[start + 7..start + 7 + end];
         let nums = extract_numbers(inner);
         if nums.len() >= 2 {
-            return Ok((to_0_1000_i32(nums[0]), to_0_1000_i32(nums[1]), None));
+            let (ix, iy) = pair_to_0_1000(nums[0], nums[1]);
+            return Ok((ix, iy, None));
         }
     }
 
     // 3. Try box tags or UI-TARS / DSL `(x, y)` / `(x1, y1), (x2, y2)` coordinate tuples.
     let nums = extract_numbers(trimmed);
     if nums.len() == 4 && (trimmed.contains("box") || trimmed.contains("bbox")) {
-        let x1 = to_0_1000_i32(nums[0]);
-        let y1 = to_0_1000_i32(nums[1]);
-        let x2 = to_0_1000_i32(nums[2]);
-        let y2 = to_0_1000_i32(nums[3]);
+        let [x1, y1, x2, y2] = quad_to_0_1000([nums[0], nums[1], nums[2], nums[3]]);
         return Ok((
             (x1 + x2) / 2,
             (y1 + y2) / 2,
@@ -1500,7 +1530,8 @@ pub fn parse_normalized_0_1000_output(
         ));
     }
     if nums.len() >= 2 {
-        return Ok((to_0_1000_i32(nums[0]), to_0_1000_i32(nums[1]), None));
+        let (ix, iy) = pair_to_0_1000(nums[0], nums[1]);
+        return Ok((ix, iy, None));
     }
 
     Err(VlaError::InvalidResponse(format!(
@@ -1509,11 +1540,10 @@ pub fn parse_normalized_0_1000_output(
 }
 
 /// Computes uncertainty spread (in desktop pixels) over `choices[0].logprobs.content`
-/// for predicted numeric coordinate tokens.
-///
-/// For each numeric coordinate token (`x`, `y`), converts `top_logprobs` numeric candidates
-/// into a normalized softmax probability distribution and computes the weighted standard
-/// deviation of candidate coordinate values, scaled from `0..1000` normalized units into pixels.
+/// for predicted numeric coordinate tokens, grouping contiguous BPE multi-token numeric spans
+/// (e.g. `"5"` + `"00"` for `500`) so each coordinate's leading/contributing token variance is
+/// scaled cleanly into `0..1000` normalized units and then into pixels.
+#[allow(clippy::too_many_lines)]
 pub fn compute_coordinate_spread_px(
     response_json: &Value,
     region_width: u32,
@@ -1523,61 +1553,121 @@ pub fn compute_coordinate_spread_px(
         .pointer("/choices/0/logprobs/content")
         .and_then(Value::as_array)?;
 
-    let mut coord_stds_norm: Vec<f64> = Vec::new();
+    // Group contiguous digit/decimal tokens into multi-token numeric spans.
+    // A new span starts whenever the raw token has leading whitespace/punctuation or follows
+    // a non-numeric token (preserving single-token mocks like ["750", "250"] while also
+    // reassembling BPE splits like ["5", "00", ",", "2", "50"] -> [("5","00"), ("2","50")]!).
+    let mut spans: Vec<Vec<(String, &Value)>> = Vec::new();
+    let mut current_span: Vec<(String, &Value)> = Vec::new();
+
     for token_entry in tokens {
-        let chosen = token_entry.get("token").and_then(Value::as_str)?;
-        if parse_numeric_token(chosen).is_none() {
-            continue;
-        }
-        let Some(top) = token_entry.get("top_logprobs").and_then(Value::as_array) else {
+        let Some(chosen) = token_entry.get("token").and_then(Value::as_str) else {
+            if !current_span.is_empty() {
+                spans.push(std::mem::take(&mut current_span));
+            }
             continue;
         };
+        let has_leading_delim = chosen
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || matches!(c, ',' | ':' | '(' | '[' | '"' | '\''));
+        let has_trailing_delim = chosen
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_whitespace() || matches!(c, ',' | ')' | ']' | '}' | '"' | '\''));
+        let cleaned = chosen.trim().trim_matches(|c: char| {
+            matches!(c, ',' | '"' | '\'' | '(' | ')' | '[' | ']' | ':' | '}')
+        });
+        let is_pure_digits = !cleaned.is_empty() && cleaned.chars().all(|c| c.is_ascii_digit());
 
-        let mut candidates: Vec<(f64, f64)> = Vec::new();
-        for alt in top {
-            let Some(alt_tok) = alt.get("token").and_then(Value::as_str) else {
+        if parse_numeric_token(chosen).is_some() {
+            // Two back-to-back multi-digit tokens without delimiters only happen in single-token
+            // synthetic/full-number tokenizers if the combined string would exceed 1000 (>3 digits).
+            let existing_digits: usize = current_span.iter().map(|(s, _)| s.len()).sum();
+            let would_overflow_coord =
+                is_pure_digits && !current_span.is_empty() && existing_digits + cleaned.len() > 4;
+
+            if (has_leading_delim || would_overflow_coord || !is_pure_digits)
+                && !current_span.is_empty()
+            {
+                spans.push(std::mem::take(&mut current_span));
+            }
+            current_span.push((cleaned.to_owned(), token_entry));
+            if has_trailing_delim {
+                spans.push(std::mem::take(&mut current_span));
+            }
+        } else if !current_span.is_empty() {
+            spans.push(std::mem::take(&mut current_span));
+        }
+    }
+    if !current_span.is_empty() {
+        spans.push(current_span);
+    }
+
+    let mut coord_stds_norm: Vec<f64> = Vec::new();
+    for span in spans {
+        // Compute variance across the span by scaling each token's local digit spread by its
+        // place-value multiplier (10^(trailing_digits)) and combining variances in quadrature.
+        let total_digits: usize = span.iter().map(|(s, _)| s.len()).sum();
+        let mut remaining_digits = total_digits;
+        let mut span_variance = 0.0_f64;
+
+        for (cleaned, token_entry) in span {
+            remaining_digits = remaining_digits.saturating_sub(cleaned.len());
+            let place_scale = if remaining_digits > 0 && remaining_digits <= 4 {
+                10_f64.powi(i32::try_from(remaining_digits).unwrap_or(0))
+            } else {
+                1.0
+            };
+
+            let Some(top) = token_entry.get("top_logprobs").and_then(Value::as_array) else {
                 continue;
             };
-            let Some(alt_lp) = alt.get("logprob").and_then(Value::as_f64) else {
-                continue;
-            };
-            if !alt_lp.is_finite() {
+            let mut candidates: Vec<(f64, f64)> = Vec::new();
+            for alt in top {
+                let Some(alt_tok) = alt.get("token").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(alt_lp) = alt.get("logprob").and_then(Value::as_f64) else {
+                    continue;
+                };
+                if !alt_lp.is_finite() {
+                    continue;
+                }
+                if let Some(val) = parse_numeric_token(alt_tok) {
+                    candidates.push((val * place_scale, alt_lp));
+                }
+            }
+
+            if candidates.len() < 2 {
                 continue;
             }
-            if let Some(val) = parse_numeric_token(alt_tok) {
-                candidates.push((val, alt_lp));
+            let max_lp = candidates
+                .iter()
+                .map(|(_, lp)| *lp)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = candidates
+                .iter()
+                .map(|(_, lp)| (lp - max_lp).exp())
+                .collect();
+            let sum_w: f64 = weights.iter().sum();
+            if sum_w <= 0.0 || !sum_w.is_finite() {
+                continue;
             }
+            let mean: f64 = candidates
+                .iter()
+                .zip(&weights)
+                .map(|((v, _), w)| v * (w / sum_w))
+                .sum();
+            let variance: f64 = candidates
+                .iter()
+                .zip(&weights)
+                .map(|((v, _), w)| (v - mean).powi(2) * (w / sum_w))
+                .sum();
+            span_variance += variance.max(0.0);
         }
 
-        if candidates.len() < 2 {
-            coord_stds_norm.push(0.0);
-            continue;
-        }
-
-        let max_lp = candidates
-            .iter()
-            .map(|(_, lp)| *lp)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let weights: Vec<f64> = candidates
-            .iter()
-            .map(|(_, lp)| (lp - max_lp).exp())
-            .collect();
-        let sum_w: f64 = weights.iter().sum();
-        if sum_w <= 0.0 || !sum_w.is_finite() {
-            continue;
-        }
-
-        let mean: f64 = candidates
-            .iter()
-            .zip(&weights)
-            .map(|((v, _), w)| v * (w / sum_w))
-            .sum();
-        let variance: f64 = candidates
-            .iter()
-            .zip(&weights)
-            .map(|((v, _), w)| (v - mean).powi(2) * (w / sum_w))
-            .sum();
-        coord_stds_norm.push(variance.max(0.0).sqrt());
+        coord_stds_norm.push(span_variance.sqrt());
     }
 
     if coord_stds_norm.is_empty() {
@@ -1857,12 +1947,7 @@ fn extract_norm_box_2d(val: &Value) -> Option<[i32; 4]> {
     {
         let nums: Option<Vec<f64>> = arr.iter().map(Value::as_f64).collect();
         if let Some(n) = nums {
-            return Some([
-                to_0_1000_i32(n[0]),
-                to_0_1000_i32(n[1]),
-                to_0_1000_i32(n[2]),
-                to_0_1000_i32(n[3]),
-            ]);
+            return Some(quad_to_0_1000([n[0], n[1], n[2], n[3]]));
         }
     }
     // `bbox_2d: [xmin, ymin, xmax, ymax]` -> reorder to `[ymin, xmin, ymax, xmax]`
@@ -1871,12 +1956,7 @@ fn extract_norm_box_2d(val: &Value) -> Option<[i32; 4]> {
     {
         let nums: Option<Vec<f64>> = arr.iter().map(Value::as_f64).collect();
         if let Some(n) = nums {
-            return Some([
-                to_0_1000_i32(n[1]),
-                to_0_1000_i32(n[0]),
-                to_0_1000_i32(n[3]),
-                to_0_1000_i32(n[2]),
-            ]);
+            return Some(quad_to_0_1000([n[1], n[0], n[3], n[2]]));
         }
     }
     None
@@ -1896,9 +1976,14 @@ fn denormalize_flexible_xy(raw_x: f64, raw_y: f64, frame_width: u32, frame_heigh
     Point { x, y }
 }
 
+/// Converts a coordinate pair to unit `[0.0, 1.0]` scale using pair-level disambiguation:
+/// only treats `[0.0..=1.0]` as unit-normalized when BOTH coordinates are in `0.0..=1.0` AND
+/// at least one is fractional (or both are `0.0`/`1.0` with neither appearing as an integer `1`
+/// pixel index alongside `0` in `0..1000` space when explicitly fractional).
 fn to_unit_pair(raw_x: f64, raw_y: f64) -> (f32, f32) {
-    let is_unit_scale = (0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y);
-    if is_unit_scale {
+    let both_in_unit = (0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y);
+    let any_fractional = raw_x.fract() != 0.0 || raw_y.fract() != 0.0;
+    if both_in_unit && (any_fractional || (raw_x == 0.0 && raw_y == 0.0)) {
         (clamp_unit_f64(raw_x), clamp_unit_f64(raw_y))
     } else {
         (
@@ -1908,17 +1993,41 @@ fn to_unit_pair(raw_x: f64, raw_y: f64) -> (f32, f32) {
     }
 }
 
-fn to_0_1000_i32(val: f64) -> i32 {
-    if (0.0..=1.0).contains(&val) && val.fract() != 0.0 {
+fn pair_to_0_1000(raw_x: f64, raw_y: f64) -> (i32, i32) {
+    let both_in_unit = (0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y);
+    let any_fractional = raw_x.fract() != 0.0 || raw_y.fract() != 0.0;
+    if both_in_unit && any_fractional {
         #[allow(clippy::cast_possible_truncation)]
-        {
-            (val * 1000.0).round() as i32
-        }
+        (
+            (raw_x * 1000.0).round().clamp(0.0, 1000.0) as i32,
+            (raw_y * 1000.0).round().clamp(0.0, 1000.0) as i32,
+        )
     } else {
         #[allow(clippy::cast_possible_truncation)]
-        {
-            val.round().clamp(0.0, 1000.0) as i32
-        }
+        (
+            raw_x.round().clamp(0.0, 1000.0) as i32,
+            raw_y.round().clamp(0.0, 1000.0) as i32,
+        )
+    }
+}
+
+fn quad_to_0_1000(vals: [f64; 4]) -> [i32; 4] {
+    let all_in_unit = vals.iter().all(|v| (0.0..=1.0).contains(v));
+    let any_fractional = vals.iter().any(|v| v.fract() != 0.0);
+    if all_in_unit && any_fractional {
+        vals.map(|v| {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (v * 1000.0).round().clamp(0.0, 1000.0) as i32
+            }
+        })
+    } else {
+        vals.map(|v| {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.round().clamp(0.0, 1000.0) as i32
+            }
+        })
     }
 }
 

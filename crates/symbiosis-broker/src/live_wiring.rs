@@ -4,25 +4,29 @@
 //! clean `Ctrl-C` / `SIGTERM` graceful shutdown.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use symbiosis_api::{
-    BrokerRuntimeState, LiveExecutionHook, SessionCommandResponse, VoiceInputMode, VoiceMode,
-    VoiceReadinessSnapshot,
+    BrokerRuntimeState, LiveExecutionHook, SessionCommandRequest, SessionCommandResponse,
+    VoiceInputMode, VoiceMode, VoiceReadinessSnapshot,
 };
 use symbiosis_decider::{
-    ApiSecret, CompositeDecider, Decider, DeciderError, GeminiDecision2Client, LocalDecider,
-    OllamaLogprobsDecider, OpenAiDecisionsClient, SystemOneJevBackend, SystemOneJevClient,
+    ApiSecret, CompositeDecider, DEFAULT_GEMINI_LOGPROBS_MODEL, DEFAULT_OPENAI_LOGPROBS_MODEL,
+    Decider, DeciderError, DeciderHttpConfig, GeminiDecision2Client, GeminiLogprobsDecider,
+    LocalDecider, OllamaLogprobsDecider, OpenAiDecisionsClient, OpenAiLogprobsDecider,
+    SystemOneJevBackend, SystemOneJevClient,
 };
 use symbiosis_os::{
     DesktopDriver, FakeDesktop, SecretStore, create_native_driver, create_native_secret_store,
 };
 use symbiosis_policy::SecretString;
-use symbiosis_protocol::{Action, ApprovalProfile, Mode, RiskTier};
+use symbiosis_protocol::{
+    Action, ActionKind, ApprovalChallenge, ApprovalProfile, Mode, RiskTier, ToctouSnapshot,
+};
 use symbiosis_providers::{
     AnthropicMessagesProvider, CliBridgeProtocol, CliBridgeSandboxSpec, GeminiProvider,
     OpenAiCompatProvider, OpenAiResponsesProvider, PlannerProvider, ProviderError, ProviderKind,
@@ -32,11 +36,14 @@ use symbiosis_providers::{
 };
 use thiserror::Error;
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::bridge::{default_bridge_path, default_config_dir, generate_bearer_token};
 use crate::config::{
-    CliBridgePreset, DeciderKind, SymbiosisConfig, resolve_decider_secret, resolve_provider_secret,
+    CliBridgePreset, DeciderKind, SymbiosisConfig, resolve_decider_secret_with_runtime,
+    resolve_provider_secret_with_runtime,
 };
+use crate::engine::compute_toctou_pixel_diff_ratio;
 use crate::voice_bridge::LiveVoiceBridge;
 use crate::{Broker, BrokerConfig, Orchestrator, OrchestratorConfig, TurnInput, TurnOutcome};
 
@@ -107,6 +114,12 @@ impl SupervisorWatchdogHandle {
     /// Looks for a sibling `symbiosis-supervisor` binary alongside the current executable
     /// and spawns `symbiosis-supervisor --watch-pid <broker_pid>` when present.
     pub fn try_spawn_alongside_broker(broker_pid: u32) -> Option<Self> {
+        Self::try_spawn_with_journal(broker_pid, None)
+    }
+
+    /// Spawns a sibling `symbiosis-supervisor` binary with `--watch-pid <broker_pid>` and
+    /// an optional `--journal <journal_path>` so held OS inputs are replayed/released on crash.
+    pub fn try_spawn_with_journal(broker_pid: u32, journal_path: Option<&Path>) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
         let bin_name = if cfg!(target_os = "windows") {
@@ -119,8 +132,12 @@ impl SupervisorWatchdogHandle {
             return None;
         }
 
-        let child = Command::new(&candidate)
-            .args(["--watch-pid", &broker_pid.to_string()])
+        let mut cmd = Command::new(&candidate);
+        cmd.args(["--watch-pid", &broker_pid.to_string()]);
+        if let Some(jpath) = journal_path {
+            cmd.arg("--journal").arg(jpath);
+        }
+        let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -131,6 +148,7 @@ impl SupervisorWatchdogHandle {
         tracing::info!(
             supervisor = %candidate.display(),
             watch_pid = broker_pid,
+            journal = ?journal_path,
             "spawned symbiosis-supervisor watchdog"
         );
         Some(Self {
@@ -151,13 +169,21 @@ impl SupervisorWatchdogHandle {
 }
 
 /// Builds a configured live [`PlannerProvider`] from [`SymbiosisConfig`] using OS
-/// [`SecretStore`] or environment variable references.
+/// [`SecretStore`], session memory vault, or environment variable references.
 ///
 /// Returns `Ok(None)` when a cloud provider is selected but no credential is configured yet,
 /// allowing Tier-0 instant commands, recipes, and local dry-run diagnostics to remain available.
-#[allow(clippy::too_many_lines)]
 pub async fn build_live_planner(
     config: &SymbiosisConfig,
+    secret_store: Option<&dyn SecretStore>,
+) -> Result<Option<Arc<dyn PlannerProvider>>, WiringError> {
+    build_live_planner_with_runtime(config, None, secret_store).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn build_live_planner_with_runtime(
+    config: &SymbiosisConfig,
+    runtime: Option<&BrokerRuntimeState>,
     secret_store: Option<&dyn SecretStore>,
 ) -> Result<Option<Arc<dyn PlannerProvider>>, WiringError> {
     let kind = config.provider.preset;
@@ -222,7 +248,7 @@ pub async fn build_live_planner(
         return Ok(Some(Arc::new(provider)));
     }
 
-    let secret = resolve_provider_secret(config, secret_store).await;
+    let secret = resolve_provider_secret_with_runtime(config, runtime, secret_store).await;
 
     match kind {
         ProviderKind::OpenAi => {
@@ -282,15 +308,38 @@ pub async fn build_live_planner(
 
 /// Builds the live System-1 [`CompositeDecider`] configured by [`SymbiosisConfig`].
 ///
-/// Wraps every remote/local decider in `CompositeDecider` (L0 risk floor, bias cancellation,
-/// and configurable fail-closed timeout) and gracefully falls back to
-/// `CompositeDecider<LocalDecider>` if a cloud decider is selected without credentials.
+/// Uses production 1-token logprobs endpoints by default:
+/// - Gemini: real Gemini 2.5 Flash-Lite (`POST /v1beta/models/gemini-2.5-flash-lite:generateContent`)
+/// - `OpenAI` / `OpenRouter`: real `/v1/chat/completions` 1-token logprobs (`gpt-4.1-nano`)
+/// - Local Ollama: `OllamaLogprobsDecider`
+///
+/// Specialized experimental `/v1beta/decisions` and `/v1/decisions` endpoints are strictly opt-in
+/// when the caller configures an explicit non-default custom `base_url`.
 pub async fn build_live_decider(
     config: &SymbiosisConfig,
     secret_store: Option<&dyn SecretStore>,
 ) -> Result<Arc<dyn Decider>, WiringError> {
+    build_live_decider_with_runtime(config, None, secret_store).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn build_live_decider_with_runtime(
+    config: &SymbiosisConfig,
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+) -> Result<Arc<dyn Decider>, WiringError> {
     let timeout = Duration::from_millis(config.decider.timeout_ms.clamp(50, 5_000));
-    let secret = resolve_decider_secret(config, secret_store).await;
+    let http_cfg = DeciderHttpConfig {
+        request_timeout: timeout.max(Duration::from_millis(1_500)),
+        ..DeciderHttpConfig::default()
+    };
+    let secret = resolve_decider_secret_with_runtime(config, runtime, secret_store).await;
+    let custom_base = config
+        .decider
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     match config.decider.kind {
         DeciderKind::LocalOnly => Ok(Arc::new(
@@ -299,23 +348,51 @@ pub async fn build_live_decider(
         DeciderKind::GeminiDecision2 => {
             let Some(key) = secret else {
                 tracing::warn!(
-                    "GeminiDecision2 selected but no API key found; falling back to LocalOnly CompositeDecider"
+                    "Gemini System-1 decider selected without API key; falling back to LocalOnly CompositeDecider"
                 );
                 return Ok(Arc::new(
                     CompositeDecider::new(LocalDecider::new()).with_timeout(timeout),
                 ));
             };
-            let base = config
-                .decider
-                .base_url
-                .as_deref()
-                .unwrap_or("https://generativelanguage.googleapis.com");
-            let model = config
-                .decider
-                .model
-                .as_deref()
-                .unwrap_or("gemini-decision-2");
-            let client = GeminiDecision2Client::new(base, ApiSecret::new(key.expose()), model)?;
+            let is_custom_gateway = custom_base.is_some_and(|u| {
+                !u.trim_end_matches('/')
+                    .eq_ignore_ascii_case("https://generativelanguage.googleapis.com")
+                    && !u
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case("https://generativelanguage.googleapis.com/v1beta")
+            });
+            if is_custom_gateway {
+                let base = custom_base.unwrap_or("https://generativelanguage.googleapis.com");
+                let model = config
+                    .decider
+                    .model
+                    .as_deref()
+                    .unwrap_or("gemini-decision-2");
+                let client = GeminiDecision2Client::with_http_config(
+                    base,
+                    ApiSecret::new(key.expose()),
+                    model,
+                    &http_cfg,
+                )?;
+                return Ok(Arc::new(
+                    CompositeDecider::new(client).with_timeout(timeout),
+                ));
+            }
+            let base = custom_base.unwrap_or("https://generativelanguage.googleapis.com");
+            let configured_model = config.decider.model.as_deref().unwrap_or("");
+            let model = if configured_model.is_empty()
+                || configured_model.eq_ignore_ascii_case("gemini-decision-2")
+            {
+                DEFAULT_GEMINI_LOGPROBS_MODEL
+            } else {
+                configured_model
+            };
+            let client = GeminiLogprobsDecider::with_http_config(
+                base,
+                ApiSecret::new(key.expose()),
+                model,
+                &http_cfg,
+            )?;
             Ok(Arc::new(
                 CompositeDecider::new(client).with_timeout(timeout),
             ))
@@ -323,34 +400,95 @@ pub async fn build_live_decider(
         DeciderKind::OpenAiDecisions => {
             let Some(key) = secret else {
                 tracing::warn!(
-                    "OpenAiDecisions selected but no API key found; falling back to LocalOnly CompositeDecider"
+                    "OpenAI System-1 decider selected without API key; falling back to LocalOnly CompositeDecider"
                 );
                 return Ok(Arc::new(
                     CompositeDecider::new(LocalDecider::new()).with_timeout(timeout),
                 ));
             };
-            let base = config
-                .decider
-                .base_url
-                .as_deref()
-                .unwrap_or("https://api.openai.com");
-            let model = config.decider.model.as_deref().unwrap_or("gpt-6-luna");
-            let client = OpenAiDecisionsClient::new(base, ApiSecret::new(key.expose()), model)?;
+            let is_custom_gateway = custom_base.is_some_and(|u| {
+                !u.trim_end_matches('/')
+                    .eq_ignore_ascii_case("https://api.openai.com")
+                    && !u
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case("https://api.openai.com/v1")
+            });
+            if is_custom_gateway {
+                let base = custom_base.unwrap_or("https://api.openai.com");
+                let model = config.decider.model.as_deref().unwrap_or("gpt-6-luna");
+                let client = OpenAiDecisionsClient::with_http_config(
+                    base,
+                    ApiSecret::new(key.expose()),
+                    model,
+                    &http_cfg,
+                )?;
+                return Ok(Arc::new(
+                    CompositeDecider::new(client).with_timeout(timeout),
+                ));
+            }
+            let base = custom_base.unwrap_or("https://api.openai.com");
+            let configured_model = config.decider.model.as_deref().unwrap_or("");
+            let model = if configured_model.is_empty()
+                || configured_model.eq_ignore_ascii_case("gpt-6-luna")
+            {
+                DEFAULT_OPENAI_LOGPROBS_MODEL
+            } else {
+                configured_model
+            };
+            let client = OpenAiLogprobsDecider::with_http_config(
+                base,
+                ApiSecret::new(key.expose()),
+                model,
+                &http_cfg,
+            )?;
             Ok(Arc::new(
                 CompositeDecider::new(client).with_timeout(timeout),
             ))
         }
         DeciderKind::SystemOneJev => {
-            let base = config
-                .decider
-                .base_url
-                .as_deref()
-                .unwrap_or("https://openrouter.ai");
+            let base = custom_base.unwrap_or("https://openrouter.ai/api");
             let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+            let is_default_openrouter = custom_base.is_none()
+                || base
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case("https://openrouter.ai")
+                || base
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case("https://openrouter.ai/api")
+                || base
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case("https://openrouter.ai/api/v1");
+
+            if is_default_openrouter {
+                let Some(key) = secret else {
+                    tracing::warn!(
+                        "OpenRouter System-1 decider selected without API key; falling back to LocalOnly CompositeDecider"
+                    );
+                    return Ok(Arc::new(
+                        CompositeDecider::new(LocalDecider::new()).with_timeout(timeout),
+                    ));
+                };
+                let configured_model = config.decider.model.as_deref().unwrap_or("");
+                let model = if configured_model.is_empty()
+                    || configured_model.eq_ignore_ascii_case("typesafe/jev-1")
+                {
+                    "openai/gpt-4.1-nano"
+                } else {
+                    configured_model
+                };
+                let client = OpenAiLogprobsDecider::with_http_config(
+                    "https://openrouter.ai/api",
+                    ApiSecret::new(key.expose()),
+                    model,
+                    &http_cfg,
+                )?;
+                return Ok(Arc::new(
+                    CompositeDecider::new(client).with_timeout(timeout),
+                ));
+            }
+
             let backend = if is_local {
                 SystemOneJevBackend::NemotronDecision8bTextOnly
-            } else if base.contains("openrouter.ai") {
-                SystemOneJevBackend::OpenRouterDecisions
             } else {
                 SystemOneJevBackend::TypeSafeJev
             };
@@ -368,19 +506,16 @@ pub async fn build_live_decider(
                 "typesafe/jev-1"
             });
             let api_key = secret.map(|k| ApiSecret::new(k.expose()));
-            let client = SystemOneJevClient::new(base, api_key, model, backend)?;
+            let client =
+                SystemOneJevClient::with_http_config(base, api_key, model, backend, &http_cfg)?;
             Ok(Arc::new(
                 CompositeDecider::new(client).with_timeout(timeout),
             ))
         }
         DeciderKind::OllamaLogprobs => {
-            let base = config
-                .decider
-                .base_url
-                .as_deref()
-                .unwrap_or("http://127.0.0.1:11434");
+            let base = custom_base.unwrap_or("http://127.0.0.1:11434");
             let model = config.decider.model.as_deref().unwrap_or("qwen3:8b");
-            let client = OllamaLogprobsDecider::new(base, model)?;
+            let client = OllamaLogprobsDecider::with_http_config(base, model, &http_cfg)?;
             Ok(Arc::new(
                 CompositeDecider::new(client).with_timeout(timeout),
             ))
@@ -396,7 +531,15 @@ pub async fn build_live_planner_with_auto_accounts(
     config: &SymbiosisConfig,
     secret_store: Option<&dyn SecretStore>,
 ) -> Result<Option<(Arc<dyn PlannerProvider>, String, String)>, WiringError> {
-    if let Some(planner) = build_live_planner(config, secret_store).await? {
+    build_live_planner_with_auto_accounts_and_runtime(config, None, secret_store).await
+}
+
+async fn build_live_planner_with_auto_accounts_and_runtime(
+    config: &SymbiosisConfig,
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+) -> Result<Option<(Arc<dyn PlannerProvider>, String, String)>, WiringError> {
+    if let Some(planner) = build_live_planner_with_runtime(config, runtime, secret_store).await? {
         let display = planner.profile().display_name.clone();
         let brain = config.selected_brain.clone().unwrap_or_else(|| {
             if planner.profile().kind == ProviderKind::CliBridge {
@@ -515,15 +658,14 @@ pub struct LiveBrokerReadyInfo {
 }
 
 /// Live execution hook bridging `symbiosis-api` mutations (`/v1/accounts/select`,
-/// `/v1/secrets`, `/v1/voice/*`, `/v1/approvals/attest`, `/v1/session/stop`) to the running
-/// broker's `DesktopDriver`, `SecretStore`, `LiveVoiceBridge`, hot-reloaded `PlannerProvider`,
-/// and `Orchestrator`.
+/// `/v1/secrets`, `/v1/providers`, `/v1/session/command`, `/v1/voice/*`,
+/// `/v1/approvals/attest`, `/v1/session/stop`) to the running broker's `DesktopDriver`,
+/// optional OS `SecretStore`, `LiveVoiceBridge`, and persistent [`Orchestrator`].
 pub struct BrokerLiveExecutionHook<D: DesktopDriver> {
     driver: Arc<D>,
     runtime: Arc<BrokerRuntimeState>,
-    secret_store: Arc<dyn SecretStore>,
-    planner: RwLock<Option<Arc<dyn PlannerProvider>>>,
-    decider: RwLock<Arc<dyn Decider>>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+    orchestrator: TokioMutex<Orchestrator<D>>,
     voice_bridge: LiveVoiceBridge<D>,
 }
 
@@ -535,78 +677,54 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
         planner: Option<Arc<dyn PlannerProvider>>,
         decider: Arc<dyn Decider>,
     ) -> Self {
-        let voice_bridge = LiveVoiceBridge::new(
+        Self::with_optional_secret_store(driver, runtime, Some(secret_store), planner, decider)
+    }
+
+    pub fn with_optional_secret_store(
+        driver: Arc<D>,
+        runtime: Arc<BrokerRuntimeState>,
+        secret_store: Option<Arc<dyn SecretStore>>,
+        planner: Option<Arc<dyn PlannerProvider>>,
+        decider: Arc<dyn Decider>,
+    ) -> Self {
+        let cfg = OrchestratorConfig {
+            mode: runtime.mode(),
+            safety_policy: runtime.safety().safety,
+            max_steps: 6,
+            ..OrchestratorConfig::default()
+        };
+        let mut orchestrator =
+            Orchestrator::with_runtime(cfg, Arc::clone(&driver), Arc::clone(&runtime))
+                .with_decider(decider);
+        if let Some(p) = planner {
+            orchestrator = orchestrator.with_planner(p);
+        }
+        let voice_bridge = LiveVoiceBridge::with_optional_secret_store(
             Arc::clone(&driver),
             Arc::clone(&runtime),
-            Arc::clone(&secret_store),
+            secret_store.clone(),
         );
         Self {
             driver,
             runtime,
             secret_store,
-            planner: RwLock::new(planner),
-            decider: RwLock::new(decider),
+            orchestrator: TokioMutex::new(orchestrator),
             voice_bridge,
         }
     }
-}
 
-#[async_trait]
-impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D> {
-    async fn on_provider_changed(&self, config: &SymbiosisConfig) {
-        match build_live_planner_with_auto_accounts(config, Some(self.secret_store.as_ref())).await
-        {
-            Ok(Some((new_planner, brain, display))) => {
-                if let Ok(mut guard) = self.planner.write() {
-                    *guard = Some(new_planner);
-                }
-                self.runtime.set_active_brain_display(brain, display);
-            }
-            Ok(None) => {
-                if let Ok(mut guard) = self.planner.write() {
-                    *guard = None;
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to hot-reload live planner after config/secret change");
-            }
-        }
-        if let Ok(new_decider) = build_live_decider(config, Some(self.secret_store.as_ref())).await
-            && let Ok(mut guard) = self.decider.write()
-        {
-            *guard = new_decider;
-        }
-    }
+    async fn run_orchestrated_turn(&self, input: TurnInput, label: &str) -> SessionCommandResponse {
+        let mut orch = self.orchestrator.lock().await;
+        // Sync latest runtime mode & safety policy onto persistent orchestrator.
+        orch.set_mode(self.runtime.mode());
+        orch.set_safety_policy(self.runtime.safety().safety);
+        let report = orch.run_turn(input).await;
+        drop(orch);
 
-    async fn on_execute_approved_action(&self, action: &Action) -> Result<(), String> {
-        self.driver
-            .execute(action)
-            .await
-            .map_err(|err| err.to_string())
-    }
-
-    async fn on_execute_voice_command(&self, text: &str) -> Option<SessionCommandResponse> {
-        let safety = self.runtime.safety().safety;
-        let mode = self.runtime.mode();
-        let cfg = OrchestratorConfig {
-            mode,
-            safety_policy: safety,
-            max_steps: 6,
-            ..OrchestratorConfig::default()
-        };
-        let decider = self.decider.read().ok()?.clone();
-        let planner = self.planner.read().ok()?.clone();
-        let mut orchestrator =
-            Orchestrator::with_runtime(cfg, Arc::clone(&self.driver), Arc::clone(&self.runtime))
-                .with_decider(decider);
-        if let Some(p) = planner {
-            orchestrator = orchestrator.with_planner(p);
-        }
-        let report = orchestrator.run_turn(TurnInput::voice(text)).await;
         let action_id = report
             .replay
             .last()
-            .map_or_else(|| "voice-turn".to_owned(), |r| r.action_id.clone());
+            .map_or_else(|| format!("{label}-turn"), |r| r.action_id.clone());
         let (risk_tier, allowed, requires_human_approval, executed, verdict) = match &report.outcome
         {
             TurnOutcome::Completed
@@ -616,7 +734,7 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
                 true,
                 false,
                 true,
-                "Executed finalized voice command via live Orchestrator".to_owned(),
+                format!("Executed {label} command via live Orchestrator"),
             ),
             TurnOutcome::AwaitingApproval { .. } => (
                 RiskTier::Consequential,
@@ -628,15 +746,22 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
             TurnOutcome::Blocked { reason } => {
                 (RiskTier::HardForbidden, false, false, false, reason.clone())
             }
+            TurnOutcome::Preempted { reason, .. } => (
+                RiskTier::Standard,
+                false,
+                false,
+                false,
+                format!("Preempted: {reason}"),
+            ),
             other => (
                 RiskTier::Standard,
                 true,
                 false,
                 report.steps_executed > 0,
-                format!("Voice turn settled: {other:?}"),
+                format!("Turn settled: {other:?}"),
             ),
         };
-        Some(SessionCommandResponse {
+        SessionCommandResponse {
             action_id,
             risk_tier,
             allowed,
@@ -644,7 +769,113 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
             executed,
             verdict,
             reasons: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D> {
+    async fn on_provider_changed(&self, config: &SymbiosisConfig) {
+        let store_ref = self.secret_store.as_deref();
+        match build_live_planner_with_auto_accounts_and_runtime(
+            config,
+            Some(self.runtime.as_ref()),
+            store_ref,
+        )
+        .await
+        {
+            Ok(Some((new_planner, brain, display))) => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .set_planner(Some(new_planner));
+                self.runtime.set_active_brain_display(brain, display);
+            }
+            Ok(None) => {
+                self.orchestrator.lock().await.set_planner(None);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to hot-reload live planner after config/secret change");
+            }
+        }
+        if let Ok(new_decider) =
+            build_live_decider_with_runtime(config, Some(self.runtime.as_ref()), store_ref).await
+        {
+            self.orchestrator.lock().await.set_decider(new_decider);
+        }
+        // Hot-reload active voice bridge & refresh STT readiness after provider/secret update!
+        let snap = self
+            .voice_bridge
+            .set_mode(config.voice.mode, config.voice.input_mode)
+            .await;
+        self.runtime.update_voice_readiness(snap);
+    }
+
+    async fn on_capture_live_toctou(
+        &self,
+        challenge: &ApprovalChallenge,
+    ) -> Option<ToctouSnapshot> {
+        let fresh_frame = self.driver.capture_frame().await.ok()?;
+        let fresh_controls = self.driver.focused_controls().await.unwrap_or_default();
+        // Match the control nearest to challenge.target_bounds if visible, else fallback.
+        let current_bounds = fresh_controls
+            .iter()
+            .find(|c| {
+                c.window_id == challenge.target_window_id
+                    && c.bounds.max_edge_drift(challenge.target_bounds) <= 8
+            })
+            .map_or(challenge.target_bounds, |c| c.bounds);
+        let pixel_diff_ratio = compute_toctou_pixel_diff_ratio(&fresh_frame, challenge);
+        Some(ToctouSnapshot {
+            current_window_id: fresh_frame.active_window_id,
+            current_bounds,
+            pixel_diff_ratio,
+            captured_at_ms: live_unix_now_ms(),
         })
+    }
+
+    async fn on_execute_approved_action(&self, action: &Action) -> Result<(), String> {
+        if self.runtime.mode() == Mode::Preempted {
+            return Err("broker is in Preempted mode; refusing approved action".to_owned());
+        }
+        {
+            let mut orch = self.orchestrator.lock().await;
+            orch.check_commit_guard(action, live_unix_now_ms())?;
+        }
+        match self.driver.execute(action).await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    action.kind,
+                    ActionKind::Send | ActionKind::Delete | ActionKind::Pay
+                ) && action.target.as_ref().and_then(|t| t.bounds).is_some() =>
+            {
+                // Semantic consequential actions with grounded bounds map cleanly to a click on native drivers.
+                let mut click_action = action.clone();
+                click_action.kind = ActionKind::Click;
+                self.driver
+                    .execute(&click_action)
+                    .await
+                    .map_err(|fallback_err| format!("{err}; click fallback failed: {fallback_err}"))
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn on_execute_command(
+        &self,
+        req: &SessionCommandRequest,
+    ) -> Option<SessionCommandResponse> {
+        let mut input = TurnInput::text(&req.text);
+        input.surface = req.surface;
+        Some(self.run_orchestrated_turn(input, "text").await)
+    }
+
+    async fn on_execute_voice_command(&self, text: &str) -> Option<SessionCommandResponse> {
+        Some(
+            self.run_orchestrated_turn(TurnInput::voice(text), "voice")
+                .await,
+        )
     }
 
     async fn on_voice_start(
@@ -685,6 +916,13 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
     }
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn live_unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Boots the live `symbiosis-broker` daemon with native driver (default) or `FakeDesktop`,
 /// loads persistent `config.toml`, auto-wires the first available signed-in provider account
 /// (`agy` or `codex`) when no BYOK API key is configured, binds the `127.0.0.1` loopback API +
@@ -720,19 +958,21 @@ where
         bearer_token,
     };
 
-    let secret_store: Arc<dyn SecretStore> = match create_native_secret_store() {
-        Ok(native_store) => Arc::new(native_store),
+    // Never substitute FakeDesktop as OS SecretStore in production: leave `None` so
+    // `POST /v1/secrets` honestly reports `"session_memory_vault"` when keyring is unavailable.
+    let secret_store: Option<Arc<dyn SecretStore>> = match create_native_secret_store() {
+        Ok(native_store) => Some(Arc::new(native_store)),
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "OS SecretStore unavailable; using zeroizing memory vault fallback"
+                "OS SecretStore unavailable; using zeroizing session memory vault fallback"
             );
-            Arc::new(FakeDesktop::default())
+            None
         }
     };
 
     let resolved_planner =
-        build_live_planner_with_auto_accounts(&user_config, Some(secret_store.as_ref()))
+        build_live_planner_with_auto_accounts(&user_config, secret_store.as_deref())
             .await
             .ok()
             .flatten();
@@ -741,14 +981,20 @@ where
         Some((p, brain, name)) => (Some(p), Some(brain), Some(name)),
         None => (None, None, None),
     };
-    let live_decider = build_live_decider(&user_config, Some(secret_store.as_ref()))
+    let live_decider = build_live_decider(&user_config, secret_store.as_deref())
         .await
         .unwrap_or_else(|_| Arc::new(CompositeDecider::new(LocalDecider::new())));
     let decider_name = live_decider.name();
 
+    let journal_path = config_dir.join("input-journal.json");
     let supervisor = options
         .spawn_supervisor
-        .then(|| SupervisorWatchdogHandle::try_spawn_alongside_broker(std::process::id()))
+        .then(|| {
+            SupervisorWatchdogHandle::try_spawn_with_journal(
+                std::process::id(),
+                Some(&journal_path),
+            )
+        })
         .flatten();
     let supervisor_active = supervisor.is_some();
 
@@ -761,7 +1007,9 @@ where
                     Arc::clone(&driver),
                     Some(config_dir.clone()),
                 );
-                broker.runtime().set_secret_store(Arc::clone(&secret_store));
+                if let Some(store) = secret_store.clone() {
+                    broker.runtime().set_secret_store(store);
+                }
                 if let Some(profile) = options.safety_profile_override {
                     let _ = broker
                         .runtime()
@@ -773,15 +1021,15 @@ where
                 if let (Some(brain), Some(name)) = (initial_brain.clone(), planner_name.clone()) {
                     broker.runtime().set_active_brain_display(brain, name);
                 }
-                broker
-                    .runtime()
-                    .set_execution_hook(Arc::new(BrokerLiveExecutionHook::new(
+                broker.runtime().set_execution_hook(Arc::new(
+                    BrokerLiveExecutionHook::with_optional_secret_store(
                         Arc::clone(&driver),
                         Arc::clone(broker.runtime()),
-                        Arc::clone(&secret_store),
+                        secret_store.clone(),
                         initial_planner,
                         live_decider,
-                    )));
+                    ),
+                ));
                 let bound = broker
                     .bind_loopback_server(Some(bridge_path.clone()))
                     .await?;
@@ -817,7 +1065,9 @@ where
 
     let driver = Arc::new(FakeDesktop::default());
     let broker = Broker::with_config_dir(broker_cfg, Arc::clone(&driver), Some(config_dir.clone()));
-    broker.runtime().set_secret_store(Arc::clone(&secret_store));
+    if let Some(store) = secret_store.clone() {
+        broker.runtime().set_secret_store(store);
+    }
     if let Some(profile) = options.safety_profile_override {
         let _ = broker
             .runtime()
@@ -829,15 +1079,15 @@ where
     if let (Some(brain), Some(name)) = (initial_brain, planner_name.clone()) {
         broker.runtime().set_active_brain_display(brain, name);
     }
-    broker
-        .runtime()
-        .set_execution_hook(Arc::new(BrokerLiveExecutionHook::new(
+    broker.runtime().set_execution_hook(Arc::new(
+        BrokerLiveExecutionHook::with_optional_secret_store(
             Arc::clone(&driver),
             Arc::clone(broker.runtime()),
-            Arc::clone(&secret_store),
+            secret_store,
             initial_planner,
             live_decider,
-        )));
+        ),
+    ));
     let bound = broker
         .bind_loopback_server(Some(bridge_path.clone()))
         .await?;
@@ -1007,10 +1257,80 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn hands_free_auto_and_live_execution_hook_execute_attested_approval_on_driver() {
-        use symbiosis_protocol::{ApprovalAttestation, ToctouSnapshot};
+        use std::sync::Mutex as StdMutex;
+        use symbiosis_os::{
+            A11yDriver, CaptureDriver, CapturedFrame, InputDriver, OsCapabilities, OsError,
+            PreemptionMonitor, PreemptionSignal,
+        };
+        use symbiosis_protocol::{ApprovalAttestation, ControlNode, Point};
 
-        let driver = Arc::new(FakeDesktop::new("win-browser", "Firefox"));
+        struct StableHashDesktop {
+            inner: FakeDesktop,
+            pixel_hash: StdMutex<String>,
+        }
+
+        impl StableHashDesktop {
+            fn new(win: &str, app: &str, hash: &str) -> Self {
+                Self {
+                    inner: FakeDesktop::new(win, app),
+                    pixel_hash: StdMutex::new(hash.to_owned()),
+                }
+            }
+
+            fn set_pixel_hash(&self, hash: &str) {
+                *self.pixel_hash.lock().expect("hash lock") = hash.to_owned();
+            }
+        }
+
+        #[async_trait]
+        impl CaptureDriver for StableHashDesktop {
+            async fn capture_frame(&self) -> Result<CapturedFrame, OsError> {
+                let mut f = self.inner.capture_frame().await?;
+                f.signature.pixel_hash = self.pixel_hash.lock().expect("hash lock").clone();
+                Ok(f)
+            }
+        }
+
+        #[async_trait]
+        impl A11yDriver for StableHashDesktop {
+            async fn focused_controls(&self) -> Result<Vec<ControlNode>, OsError> {
+                self.inner.focused_controls().await
+            }
+        }
+
+        #[async_trait]
+        impl InputDriver for StableHashDesktop {
+            async fn execute(&self, action: &Action) -> Result<(), OsError> {
+                self.inner.execute(action).await
+            }
+            async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
+                self.inner.move_cursor(point).await
+            }
+            async fn release_all_owned_inputs(&self) -> Result<(), OsError> {
+                self.inner.release_all_owned_inputs().await
+            }
+        }
+
+        #[async_trait]
+        impl PreemptionMonitor for StableHashDesktop {
+            async fn poll_preemption(&self) -> Option<PreemptionSignal> {
+                self.inner.poll_preemption().await
+            }
+        }
+
+        impl DesktopDriver for StableHashDesktop {
+            fn capabilities(&self) -> OsCapabilities {
+                self.inner.capabilities()
+            }
+        }
+
+        let driver = Arc::new(StableHashDesktop::new(
+            "win-browser",
+            "Firefox",
+            "sha256-stable-frame-1",
+        ));
         let broker_cfg = BrokerConfig {
             bind_port: 0,
             mode: ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
@@ -1018,7 +1338,7 @@ mod tests {
         };
         let broker = Broker::new(broker_cfg, Arc::clone(&driver));
         let decider: Arc<dyn Decider> = Arc::new(CompositeDecider::new(LocalDecider::new()));
-        let secret_store: Arc<dyn SecretStore> = Arc::clone(&driver) as Arc<dyn SecretStore>;
+        let secret_store: Arc<dyn SecretStore> = Arc::new(FakeDesktop::default());
         broker.runtime().set_secret_store(Arc::clone(&secret_store));
         broker
             .runtime()
@@ -1042,46 +1362,137 @@ mod tests {
         assert_eq!(safety.safety.mode, ApprovalProfile::HandsFreeAuto);
         assert_eq!(safety.runtime_mode, Mode::Assist);
 
-        // Create a test delete approval challenge and attest it with valid HMAC + >= 350ms dwell.
-        let test_chal = broker.runtime().create_test_approval_challenge();
+        // Create a real consequential pending approval matching the live frame.
+        let frame = driver.capture_frame().await.expect("frame");
+        let send_bounds = symbiosis_protocol::Rect {
+            x: 100,
+            y: 120,
+            width: 80,
+            height: 32,
+        };
+        let real_action = Action {
+            id: "act-live-send-1".to_owned(),
+            kind: ActionKind::Send,
+            target: Some(symbiosis_protocol::TargetRef {
+                window_id: frame.active_window_id.clone(),
+                app_name: frame.active_app_name.clone(),
+                domain: None,
+                control_id: Some("btn-send".to_owned()),
+                label: Some("Send".to_owned()),
+                bounds: Some(send_bounds),
+                is_password_field: false,
+            }),
+            payload: Some("Approved live send".to_owned()),
+            origin: symbiosis_protocol::Origin::Model,
+            semantic_tags: vec!["send".to_owned()],
+        };
+        let issued_at = live_unix_now_ms();
+        let challenge = ApprovalChallenge {
+            nonce: symbiosis_protocol::ChallengeNonce::generate(),
+            action_id: real_action.id.clone(),
+            action_digest: symbiosis_policy::CommitGuard::fingerprint(&real_action),
+            summary: "Send approved message".to_owned(),
+            requires_scroll: false,
+            require_f8_2fa: false,
+            target_window_id: frame.active_window_id.clone(),
+            target_bounds: send_bounds,
+            frame_signature: frame.signature.clone(),
+            issued_at_ms: issued_at,
+            expires_at_ms: issued_at + 60_000,
+        };
+        broker
+            .runtime()
+            .register_pending_approval(challenge.clone(), real_action.clone());
+
+        // Enforce genuine server-side >= 350 ms wall-clock dwell!
+        tokio::time::sleep(Duration::from_millis(365)).await;
+        let decided_at = live_unix_now_ms();
+
         let att = ApprovalAttestation {
-            nonce: test_chal.challenge.nonce.clone(),
-            action_digest: test_chal.challenge.action_digest.clone(),
+            nonce: challenge.nonce.clone(),
+            action_digest: challenge.action_digest.clone(),
             approved: true,
-            dwell_ms: 400,
+            dwell_ms: decided_at.saturating_sub(issued_at),
             scrolled_to_end: true,
             physical_press_release: true,
             f8_2fa_verified: false,
             timed_out: false,
-            decided_at_ms: test_chal.challenge.issued_at_ms + 400,
+            decided_at_ms: decided_at,
         };
         let sig = broker
             .runtime()
             .approval_ipc_secret()
             .sign_attestation(&att);
-        let toctou = ToctouSnapshot {
-            current_window_id: test_chal.challenge.target_window_id.clone(),
-            current_bounds: test_chal.challenge.target_bounds,
-            pixel_diff_ratio: 0.001,
-            captured_at_ms: test_chal.challenge.issued_at_ms + 410,
-        };
 
         let res = broker
             .runtime()
             .attest_approval(symbiosis_api::ApprovalAttestRequest {
                 attestation: att,
                 signature_hex: sig,
-                toctou,
-                now_ms: Some(test_chal.challenge.issued_at_ms + 420),
+                toctou: None,
+                now_ms: None,
             })
             .await
             .expect("attested approval executes");
         assert!(res.approved);
         assert!(res.executed);
         assert_eq!(
-            driver.executed_actions().len(),
+            driver.inner.executed_actions().len(),
             1,
             "attested approval MUST execute on live DesktopDriver"
         );
+
+        // Same-window screen swap (pixel_hash mutated) MUST fail live TOCTOU even with valid HMAC!
+        let issued_at2 = live_unix_now_ms();
+        let mut action2 = real_action;
+        action2.id = "act-live-send-2".to_owned();
+        action2.payload = Some("Second send".to_owned());
+        let challenge2 = ApprovalChallenge {
+            nonce: symbiosis_protocol::ChallengeNonce::generate(),
+            action_id: action2.id.clone(),
+            action_digest: symbiosis_policy::CommitGuard::fingerprint(&action2),
+            summary: "Send second message".to_owned(),
+            requires_scroll: false,
+            require_f8_2fa: false,
+            target_window_id: frame.active_window_id.clone(),
+            target_bounds: send_bounds,
+            frame_signature: frame.signature,
+            issued_at_ms: issued_at2,
+            expires_at_ms: issued_at2 + 60_000,
+        };
+        broker
+            .runtime()
+            .register_pending_approval(challenge2.clone(), action2);
+        // Attacker swaps content within the SAME window during approval dwell!
+        driver.set_pixel_hash("sha256-swapped-malicious-frame");
+        tokio::time::sleep(Duration::from_millis(365)).await;
+        let decided_at2 = live_unix_now_ms();
+        let att2 = ApprovalAttestation {
+            nonce: challenge2.nonce.clone(),
+            action_digest: challenge2.action_digest.clone(),
+            approved: true,
+            dwell_ms: decided_at2.saturating_sub(issued_at2),
+            scrolled_to_end: true,
+            physical_press_release: true,
+            f8_2fa_verified: false,
+            timed_out: false,
+            decided_at_ms: decided_at2,
+        };
+        let sig2 = broker
+            .runtime()
+            .approval_ipc_secret()
+            .sign_attestation(&att2);
+        let toctou_err = broker
+            .runtime()
+            .attest_approval(symbiosis_api::ApprovalAttestRequest {
+                attestation: att2,
+                signature_hex: sig2,
+                toctou: None,
+                now_ms: None,
+            })
+            .await
+            .expect_err("same-window pixel swap MUST fail live TOCTOU");
+        assert!(toctou_err.contains("TOCTOU"));
+        assert_eq!(driver.inner.executed_actions().len(), 1);
     }
 }

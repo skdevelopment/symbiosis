@@ -193,8 +193,29 @@ where
         let _ = tokio::fs::remove_file(&dest_path).await;
     }
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let next_url = attempt.url();
+        let allowed = match next_url.scheme() {
+            "https" => true,
+            "http" => matches!(
+                next_url.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            ),
+            _ => false,
+        };
+        if allowed {
+            attempt.follow()
+        } else {
+            attempt.error("refusing insecure redirect scheme downgrade")
+        }
+    });
+
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| AudioError::Stt(format!("failed creating download client: {e}")))?;
 
@@ -415,22 +436,9 @@ pub struct ManagedWhisperServer {
 
 impl ManagedWhisperServer {
     /// Spawns a loopback-only `whisper-server --host 127.0.0.1 --port <ephemeral> --model <path>`
-    /// process and waits until `/health` or `/` responds.
+    /// process (with ephemeral port retry on bind collision) and waits until `/health` or `/` responds.
     pub async fn spawn(config: ManagedWhisperServerConfig) -> Result<Self, AudioError> {
-        let port = allocate_ephemeral_loopback_port()?;
-        let base_url = format!("http://127.0.0.1:{port}");
-        let mut child = spawn_whisper_server_process(&config, port)?;
-
-        if let Err(err) = wait_for_whisper_health(
-            &mut child,
-            &base_url,
-            Duration::from_millis(config.startup_timeout_ms.max(200)),
-        )
-        .await
-        {
-            terminate_child_process_group(&mut child);
-            return Err(err);
-        }
+        let (base_url, child) = spawn_with_port_retry(&config).await?;
 
         let endpoint_url = format!("{base_url}{}", normalize_path(&config.inference_path));
         let client =
@@ -508,6 +516,20 @@ impl ManagedWhisperServer {
         self.last_activity.elapsed()
     }
 
+    /// Terminates the managed `whisper-server` process group asynchronously without blocking
+    /// Tokio worker threads (sends `SIGTERM`, waits up to `250 ms`, then `SIGKILL`).
+    pub async fn shutdown_async(&mut self) -> bool {
+        if let Some(mut child) = self.child.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                terminate_child_process_group(&mut child);
+            })
+            .await;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Terminates the managed `whisper-server` process group immediately.
     pub fn shutdown(&mut self) -> bool {
         if let Some(mut child) = self.child.take() {
@@ -526,23 +548,11 @@ impl ManagedWhisperServer {
             return Ok(());
         }
         // Clean up any exited handle and respawn lazily on a fresh ephemeral loopback port.
-        let _ = self.shutdown();
+        let _ = self.shutdown_async().await;
         let Some(cfg) = self.config.clone() else {
             return Ok(());
         };
-        let port = allocate_ephemeral_loopback_port()?;
-        let base_url = format!("http://127.0.0.1:{port}");
-        let mut child = spawn_whisper_server_process(&cfg, port)?;
-        if let Err(err) = wait_for_whisper_health(
-            &mut child,
-            &base_url,
-            Duration::from_millis(cfg.startup_timeout_ms.max(200)),
-        )
-        .await
-        {
-            terminate_child_process_group(&mut child);
-            return Err(err);
-        }
+        let (base_url, child) = spawn_with_port_retry(&cfg).await?;
 
         let endpoint_url = format!("{base_url}{}", self.active_inference_path);
         self.client = build_loopback_client(&endpoint_url, cfg.sample_rate, cfg.language)?;
@@ -555,7 +565,16 @@ impl ManagedWhisperServer {
 
 impl Drop for ManagedWhisperServer {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if let Some(mut child) = self.child.take() {
+            // Avoid blocking a Tokio runtime worker on Drop if inside an async runtime.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    terminate_child_process_group(&mut child);
+                });
+            } else {
+                terminate_child_process_group(&mut child);
+            }
+        }
     }
 }
 
@@ -599,7 +618,7 @@ impl SttEngine for ManagedWhisperServer {
             return false;
         }
         let threshold_ms = self.idle_timeout_secs.saturating_mul(1_000);
-        if idle_ms >= threshold_ms && self.shutdown() {
+        if idle_ms >= threshold_ms && self.shutdown_async().await {
             self.reclaim_count = self.reclaim_count.saturating_add(1);
             return true;
         }
@@ -666,12 +685,8 @@ impl SttEngine for WhisperCliStt {
         let wav = encode_wav_pcm16_mono(pcm_frame, self.sample_rate);
         let wav_path =
             std::env::temp_dir().join(format!("symbiosis-whisper-{}.wav", Uuid::new_v4()));
-        tokio::fs::write(&wav_path, &wav).await.map_err(|e| {
-            AudioError::Stt(format!(
-                "failed writing temp utterance WAV '{}': {e}",
-                wav_path.display()
-            ))
-        })?;
+        write_private_temp_wav(&wav_path, &wav).await?;
+        let _cleanup_guard = TempFileGuard(wav_path.clone());
 
         let mut cmd = tokio::process::Command::new(&self.cli_binary);
         cmd.arg("-m")
@@ -690,7 +705,6 @@ impl SttEngine for WhisperCliStt {
             .kill_on_drop(true);
 
         let output_res = cmd.output().await;
-        let _ = tokio::fs::remove_file(&wav_path).await;
 
         let output = output_res.map_err(|e| {
             AudioError::Stt(format!(
@@ -1061,17 +1075,97 @@ fn spawn_whisper_server_process(
     })
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn write_private_temp_wav(path: &Path, wav_bytes: &[u8]) -> Result<(), AudioError> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).await.map_err(|e| {
+        AudioError::Stt(format!(
+            "failed creating 0600 temp utterance WAV '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if let Err(e) = file.write_all(wav_bytes).await {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(AudioError::Stt(format!(
+            "failed writing temp utterance WAV '{}': {e}",
+            path.display()
+        )));
+    }
+    if let Err(e) = file.flush().await {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(AudioError::Stt(format!(
+            "failed flushing temp utterance WAV '{}': {e}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+async fn spawn_with_port_retry(
+    config: &ManagedWhisperServerConfig,
+) -> Result<(String, Child), AudioError> {
+    const MAX_PORT_RETRIES: usize = 3;
+    let mut last_err = None;
+    for attempt in 0..MAX_PORT_RETRIES {
+        let port = allocate_ephemeral_loopback_port()?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let mut child = spawn_whisper_server_process(config, port)?;
+
+        match wait_for_whisper_health(
+            &mut child,
+            &base_url,
+            Duration::from_millis(config.startup_timeout_ms.max(200)),
+        )
+        .await
+        {
+            Ok(()) => return Ok((base_url, child)),
+            Err(err) => {
+                let exited_fast = matches!(child.try_wait(), Ok(Some(_)));
+                let _ = tokio::task::spawn_blocking(move || {
+                    terminate_child_process_group(&mut child);
+                })
+                .await;
+                last_err = Some(err);
+                if !exited_fast || attempt + 1 >= MAX_PORT_RETRIES {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        AudioError::Stt("failed starting whisper-server after port retries".to_owned())
+    }))
+}
+
 fn terminate_child_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id();
-        // Best-effort SIGTERM to the isolated process group before forceful kill (zero unsafe).
+        // Best-effort SIGTERM to the isolated process group with brief grace period before SIGKILL.
         let _ = Command::new("kill")
             .args(["-TERM", &format!("-{pid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        for _ in 0..5 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
     let _ = child.kill();
     let _ = child.wait();

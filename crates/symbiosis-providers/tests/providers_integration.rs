@@ -389,7 +389,15 @@ async fn anthropic_messages_preserves_ephemeral_cache_prefix_across_effort_escal
     assert_eq!(b0["system"][0]["cache_control"]["type"], "ephemeral");
     assert!(b0.get("thinking").is_none());
     assert_eq!(b1["thinking"]["type"], "enabled");
-    assert_eq!(b1["output_config"]["effort"], "high");
+    assert_eq!(b1["thinking"]["budget_tokens"], 4096);
+    assert!(
+        b1["max_tokens"].as_u64().unwrap() >= 4096 + 1024,
+        "Anthropic max_tokens must exceed budget_tokens by >= 1024"
+    );
+    assert!(
+        b1.get("output_config").is_none(),
+        "speculative output_config must be omitted"
+    );
 }
 
 #[tokio::test]
