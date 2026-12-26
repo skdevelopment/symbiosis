@@ -5,11 +5,14 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/skdevelopment/symbiosis"
-description = "Tauri v2 Studio Console and Floating Island desktop shell for Symbiosis"
+description = "Tauri v2 Studio Console and Floating Dynamic Island desktop shell for Symbiosis"
 
 [lib]
 name = "symbiosis_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -17,4 +20,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-global-shortcut = "2"

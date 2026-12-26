@@ -325,3 +325,67 @@ export interface BrokerConnectionInfo {
   pid: number;
   bridge_path?: string;
 }
+
+export interface BridgeStatusReport {
+  connected: boolean;
+  alive: boolean;
+  mode: string;
+  port: number | null;
+  pid: number | null;
+  bridge_path: string | null;
+  status: StatusResponse | null;
+  error: string | null;
+}
+
+export interface HotkeyRegistrationStatus {
+  wayland_session: boolean;
+  summon_shortcut: string;
+  summon_registered: boolean;
+  emergency_stop_shortcut: string;
+  emergency_stop_registered: boolean;
+  fallback_notice: string | null;
+}
+
+export interface HostCapabilityDiagnostics {
+  os: string;
+  arch: string;
+  display_server: string;
+  capture_backend: string;
+  a11y_backend: string;
+  secret_store: string;
+  audio_pipeline: string;
+  approval_capture_exclusion: boolean;
+}
+
+export interface DoctorDiagnostics {
+  app_version: string;
+  host: HostCapabilityDiagnostics;
+  broker_connected: boolean;
+  broker_port: number | null;
+  bridge_path: string | null;
+  hotkeys: HotkeyRegistrationStatus;
+  tray_available: boolean;
+  approval_self_check: Record<string, unknown> | null;
+}
+
+export type IslandActivityState =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "acting"
+  | "confirm"
+  | "preempted";
+
+export type VoicePipelineChoice = "hybrid_local" | "cloud_live_ws";
+
+export interface OnboardingState {
+  completed: boolean;
+  currentStep: number;
+  plannerKind: ProviderKind;
+  deciderTier: System1DeciderTier;
+  cliBridgeOptIn: boolean;
+  voicePipeline: VoicePipelineChoice;
+  operatingMode: OperatingMode;
+  themePreset: ThemePresetId;
+  customAccentHex: string;
+}

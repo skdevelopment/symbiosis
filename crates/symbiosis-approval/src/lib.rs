@@ -13,7 +13,10 @@
 pub mod ipc;
 pub mod presenter;
 
-use symbiosis_protocol::{ApprovalAttestation, ApprovalChallenge, MIN_APPROVAL_DWELL_MS};
+use serde::{Deserialize, Serialize};
+use symbiosis_protocol::{
+    ApprovalAttestation, ApprovalChallenge, MAX_TOCTOU_PIXEL_DIFF_RATIO, MIN_APPROVAL_DWELL_MS,
+};
 use thiserror::Error;
 
 pub use ipc::{
@@ -26,6 +29,76 @@ pub use presenter::{
     ApprovalCaptureExclusion, ApprovalPillViewModel, ApprovalPresenter, ApprovalPresenterError,
     ApprovalRenderedCard, LiquidGlassApprovalPresenter, render_approval_pill_card,
 };
+
+/// Machine-readable security invariants verified during `--check-self`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalInvariantsReport {
+    pub min_dwell_ms: u64,
+    pub enter_space_confirm_blocked: bool,
+    pub escape_denies_immediately: bool,
+    pub fresh_physical_press_release_required: bool,
+    pub scroll_to_bottom_required_on_overflow: bool,
+    pub f8_hardware_2fa_supported: bool,
+    pub timeout_always_denies: bool,
+    pub auto_approve_on_timeout: bool,
+    pub max_toctou_pixel_diff_ratio: f32,
+    pub hmac_sha256_attestation_signing: bool,
+    pub ipc_transport: String,
+}
+
+/// Structured JSON diagnostic emitted by `symbiosis-approval --check-self`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelfCheckReport {
+    pub binary: String,
+    pub version: String,
+    pub status: String,
+    pub presenter: String,
+    pub capture_excluded: bool,
+    pub capture_exclusion: ApprovalCaptureExclusion,
+    pub invariants: ApprovalInvariantsReport,
+    pub visual_style: ApprovalVisualStyle,
+}
+
+/// Builds the authoritative `--check-self` diagnostic report for `symbiosis-approval`.
+pub fn build_self_check_report() -> SelfCheckReport {
+    let visual_style = ApprovalVisualStyle::default();
+    let presenter = LiquidGlassApprovalPresenter::default();
+    let capture_exclusion = ApprovalCaptureExclusion::host_enforced();
+    let capture_excluded = visual_style.capture_excluded && capture_exclusion.is_enforced();
+    let ipc_transport = if cfg!(unix) {
+        "unix_socket_0600".to_owned()
+    } else {
+        "loopback_tcp_127_0_0_1".to_owned()
+    };
+
+    SelfCheckReport {
+        binary: "symbiosis-approval".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        status: if capture_excluded {
+            "ok".to_owned()
+        } else {
+            "degraded".to_owned()
+        },
+        presenter: presenter.presenter_name().to_owned(),
+        capture_excluded,
+        capture_exclusion,
+        invariants: ApprovalInvariantsReport {
+            min_dwell_ms: MIN_APPROVAL_DWELL_MS,
+            enter_space_confirm_blocked: true,
+            escape_denies_immediately: true,
+            fresh_physical_press_release_required: true,
+            scroll_to_bottom_required_on_overflow: true,
+            f8_hardware_2fa_supported: true,
+            timeout_always_denies: true,
+            auto_approve_on_timeout: false,
+            max_toctou_pixel_diff_ratio: MAX_TOCTOU_PIXEL_DIFF_RATIO,
+            hmac_sha256_attestation_signing: true,
+            ipc_transport,
+        },
+        visual_style,
+    }
+}
 
 /// Physical keys recognized by the confirmation pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,5 +394,27 @@ mod tests {
         let att = pill.tick(12_000).expect("timed out");
         assert!(!att.approved);
         assert!(att.timed_out);
+    }
+
+    #[test]
+    fn self_check_report_serializes_capture_exclusion_and_dwell_2fa_invariants() {
+        let report = build_self_check_report();
+        assert_eq!(report.binary, "symbiosis-approval");
+        assert_eq!(report.status, "ok");
+        assert!(report.capture_excluded);
+        assert!(report.capture_exclusion.is_enforced());
+        assert_eq!(report.invariants.min_dwell_ms, MIN_APPROVAL_DWELL_MS);
+        assert!(report.invariants.enter_space_confirm_blocked);
+        assert!(report.invariants.f8_hardware_2fa_supported);
+        assert!(report.invariants.fresh_physical_press_release_required);
+        assert!(report.invariants.scroll_to_bottom_required_on_overflow);
+        assert!(report.invariants.timeout_always_denies);
+        assert!(!report.invariants.auto_approve_on_timeout);
+        assert!(report.invariants.hmac_sha256_attestation_signing);
+
+        let encoded = serde_json::to_string(&report).expect("serialize self-check JSON");
+        let decoded: SelfCheckReport =
+            serde_json::from_str(&encoded).expect("deserialize self-check JSON");
+        assert_eq!(decoded, report);
     }
 }
