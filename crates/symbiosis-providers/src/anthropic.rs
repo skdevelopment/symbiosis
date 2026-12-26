@@ -162,26 +162,23 @@ impl AnthropicMessagesProvider {
         });
 
         // Per-turn effort escalation without touching the cached system prefix.
-        if let Some(budget) = options.thinking_budget_tokens
-            && budget > 0
-        {
+        // Anthropic requires `max_tokens > thinking.budget_tokens`; always ensure headroom >= 1024.
+        let budget =
+            options
+                .thinking_budget_tokens
+                .filter(|&b| b > 0)
+                .or(match options.reasoning_effort {
+                    ReasoningEffort::Minimal | ReasoningEffort::Low => Some(1024),
+                    ReasoningEffort::Medium => Some(2048),
+                    ReasoningEffort::High => Some(4096),
+                    ReasoningEffort::None => None,
+                });
+        if let Some(budget_tokens) = budget {
+            let required_max_tokens = self.max_tokens.max(budget_tokens.saturating_add(1024));
+            body["max_tokens"] = json!(required_max_tokens);
             body["thinking"] = json!({
                 "type": "enabled",
-                "budget_tokens": budget,
-            });
-        } else if options.reasoning_effort != ReasoningEffort::None {
-            let budget = match options.reasoning_effort {
-                ReasoningEffort::Minimal | ReasoningEffort::Low => 1024,
-                ReasoningEffort::Medium => 2048,
-                ReasoningEffort::High => 4096,
-                ReasoningEffort::None => 0,
-            };
-            body["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": budget,
-            });
-            body["output_config"] = json!({
-                "effort": options.reasoning_effort.as_str(),
+                "budget_tokens": budget_tokens,
             });
         }
 
@@ -239,6 +236,24 @@ impl PlannerProvider for AnthropicMessagesProvider {
                     match sse.next().await {
                         Some(Ok(frame)) => {
                             if let Ok(val) = serde_json::from_str::<Value>(&frame.data) {
+                                let kind = val
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    .or(frame.event.as_deref())
+                                    .unwrap_or_default();
+                                if kind == "error" || val.get("error").is_some() {
+                                    let msg = val
+                                        .pointer("/error/message")
+                                        .and_then(Value::as_str)
+                                        .map_or_else(|| val.to_string(), str::to_owned);
+                                    done = true;
+                                    return Some((
+                                        Err(ProviderError::Transport(format!(
+                                            "anthropic SSE error: {msg}"
+                                        ))),
+                                        (sse, parser, queue, text, first_action, usage, done),
+                                    ));
+                                }
                                 let finished = handle_anthropic_event(
                                     frame.event.as_deref(),
                                     &val,
@@ -303,11 +318,17 @@ fn handle_anthropic_event(
     match kind {
         "message_start" => {
             if let Some(u) = val.pointer("/message/usage") {
-                usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                usage.cached_input_tokens = u
+                let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cache_create = u
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cache_read = u
                     .get("cache_read_input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                usage.input_tokens = raw_in.saturating_add(cache_create);
+                usage.cached_input_tokens = cache_read;
             }
             false
         }

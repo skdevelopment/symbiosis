@@ -331,7 +331,14 @@ pub struct SseEvent {
     pub id: Option<String>,
 }
 
-/// Incremental line-by-line SSE parser tolerant of arbitrary chunk splits and `\r\n` endings.
+/// Maximum buffered SSE line length (`4 MiB`) before dropping runaway lines to prevent OOM.
+const MAX_SSE_RAW_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum buffered JSON action object/array size (`16 KiB`) before resetting wedged parser state.
+const MAX_JSON_ACTION_BYTES: usize = 16 * 1024;
+
+/// Incremental line-by-line SSE parser tolerant of arbitrary chunk splits, `\r\n`, and bare `\r`
+/// line endings, retaining `Last-Event-ID` per WHATWG SSE specification.
 #[derive(Debug, Default)]
 pub struct SseParser {
     raw_buf: Vec<u8>,
@@ -348,19 +355,39 @@ impl SseParser {
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         self.raw_buf.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(pos) = self.raw_buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = self.raw_buf.drain(..=pos).collect();
-            // Remove trailing `\n` and optional `\r`.
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
+        loop {
+            let mut sep_idx = None;
+            for (idx, &b) in self.raw_buf.iter().enumerate() {
+                if b == b'\n' {
+                    sep_idx = Some((idx, 1));
+                    break;
+                }
+                if b == b'\r' {
+                    if idx + 1 < self.raw_buf.len() {
+                        if self.raw_buf[idx + 1] == b'\n' {
+                            sep_idx = Some((idx, 2));
+                        } else {
+                            sep_idx = Some((idx, 1));
+                        }
+                        break;
+                    }
+                    // Trailing '\r' at end of current chunk: wait for next chunk to distinguish `\r\n`.
+                    break;
+                }
             }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
+            let Some((pos, sep_len)) = sep_idx else {
+                break;
+            };
+            let line_bytes: Vec<u8> = self.raw_buf.drain(..pos).collect();
+            self.raw_buf.drain(..sep_len);
             let line = String::from_utf8_lossy(&line_bytes);
             if let Some(ev) = self.process_line(&line) {
                 events.push(ev);
             }
+        }
+        // Cap runaway single-line buffers at 4 MiB so hostile/corrupt servers cannot OOM the broker.
+        if self.raw_buf.len() > MAX_SSE_RAW_BUF_BYTES {
+            self.raw_buf.clear();
         }
         events
     }
@@ -394,7 +421,7 @@ impl SseParser {
         match field {
             "event" => self.event_name = Some(value.to_owned()),
             "data" => self.data_lines.push(value.to_owned()),
-            "id" => self.event_id = Some(value.to_owned()),
+            "id" if !value.contains('\0') => self.event_id = Some(value.to_owned()),
             _ => {}
         }
         None
@@ -407,7 +434,8 @@ impl SseParser {
         let data = self.data_lines.join("\n");
         self.data_lines.clear();
         let event = self.event_name.take();
-        let id = self.event_id.take();
+        // Retain `event_id` across events per WHATWG SSE Last-Event-ID spec.
+        let id = self.event_id.clone();
         Some(SseEvent { event, data, id })
     }
 }
@@ -494,16 +522,58 @@ impl ActionStreamParser {
         let mut emitted = Vec::new();
         for ch in delta.chars() {
             if self.json_array_depth > 0 {
+                // Guard against prose brackets like `[Note: ...` or `[MODE: FAST_ACT]` wedging
+                // the parser: a valid JSON action array starts with `{`, `[`, `]`, or whitespace.
+                if self.json_buf.len() == 1 && !ch.is_whitespace() && !matches!(ch, '{' | '[' | ']')
+                {
+                    let prev = std::mem::take(&mut self.json_buf);
+                    self.json_array_depth = 0;
+                    self.in_json_string = false;
+                    self.json_escape = false;
+                    self.line_buf.push_str(&prev);
+                    if ch == '\n' {
+                        let line = std::mem::take(&mut self.line_buf);
+                        if let Some(action) = self.parse_dsl_line(&line) {
+                            emitted.push(action);
+                        }
+                    } else {
+                        self.line_buf.push(ch);
+                    }
+                    continue;
+                }
                 self.json_buf.push(ch);
                 self.advance_json_array_state(ch);
                 if self.json_array_depth == 0 {
                     let raw = std::mem::take(&mut self.json_buf);
                     emitted.extend(self.parse_json_action_array(&raw));
+                } else if self.json_buf.len() >= MAX_JSON_ACTION_BYTES {
+                    // Reset wedged unmatched `[` buffer cleanly so subsequent actions still parse.
+                    self.json_buf.clear();
+                    self.json_array_depth = 0;
+                    self.in_json_string = false;
+                    self.json_escape = false;
                 }
                 continue;
             }
 
             if self.json_depth > 0 {
+                // Valid JSON object after `{` must begin with `"`, `}`, or whitespace.
+                if self.json_buf.len() == 1 && !ch.is_whitespace() && !matches!(ch, '"' | '}') {
+                    let prev = std::mem::take(&mut self.json_buf);
+                    self.json_depth = 0;
+                    self.in_json_string = false;
+                    self.json_escape = false;
+                    self.line_buf.push_str(&prev);
+                    if ch == '\n' {
+                        let line = std::mem::take(&mut self.line_buf);
+                        if let Some(action) = self.parse_dsl_line(&line) {
+                            emitted.push(action);
+                        }
+                    } else {
+                        self.line_buf.push(ch);
+                    }
+                    continue;
+                }
                 self.json_buf.push(ch);
                 self.advance_json_state(ch);
                 if self.json_depth == 0 {
@@ -511,6 +581,11 @@ impl ActionStreamParser {
                     if let Some(action) = self.parse_json_action(&raw) {
                         emitted.push(action);
                     }
+                } else if self.json_buf.len() >= MAX_JSON_ACTION_BYTES {
+                    self.json_buf.clear();
+                    self.json_depth = 0;
+                    self.in_json_string = false;
+                    self.json_escape = false;
                 }
                 continue;
             }
@@ -817,7 +892,14 @@ impl ActionStreamParser {
             self.saw_done = true;
             return None;
         }
-        let kind = parse_action_kind(verb)?;
+        let Some(kind) = parse_action_kind(verb) else {
+            // Fall back to scanning for an embedded JSON object after prose prefixes
+            // (e.g. `Next step: {"action":"click","x":10,"y":20}`).
+            if let Some(json_slice) = extract_embedded_json_object(trimmed) {
+                return self.parse_json_action(json_slice);
+            }
+            return None;
+        };
         let rest = trimmed[verb_end..].trim();
 
         // Parse `(x, y)` or `x y` or `x=10 y=20` or quoted strings.
@@ -955,6 +1037,39 @@ fn unquote(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn extract_embedded_json_object(input: &str) -> Option<&str> {
+    let start = input.find('{')?;
+    let bytes = input.as_bytes();
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (rel_idx, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&input[start..=start + rel_idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn split_dsl_tokens(input: &str) -> Vec<String> {

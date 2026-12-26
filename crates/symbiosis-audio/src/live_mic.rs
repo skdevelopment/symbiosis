@@ -6,17 +6,17 @@
 //! CI and developer machines work out of the box across Linux, macOS, and Windows while
 //! optionally supporting `cpal` when compiled with `--features native-audio`.
 
-use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
 
 use crate::capture::{
     AudioDeviceBackend, AudioDeviceConfig, AudioRouteEvent, FRAME_DURATION_MS, FrameRingBuffer,
@@ -577,17 +577,18 @@ impl Default for PipeWireSubprocessConfig {
 /// `parec` or `ffmpeg`) and streaming continuous `20 ms` (`320`-sample / `640`-byte at `16 kHz`)
 /// mono `PCM16LE` frames into a bounded [`AudioRingBuffer`].
 ///
-/// Guarantees deterministic child-process termination on [`Drop`] and automatic recovery when
-/// the underlying OS audio route disconnects (e.g. USB unplug/replug or `PipeWire` restart).
+/// Guarantees deterministic async child-process termination on [`AudioDeviceBackend::stop`] /
+/// [`Drop`] (zero blocking `child.wait()` or `thread::join()` on Tokio worker threads) and
+/// automatic recovery when the underlying OS audio route disconnects.
 pub struct PipeWireSubprocessMic {
     config: PipeWireSubprocessConfig,
     ring: AudioRingBuffer,
     frame_notify: Arc<Notify>,
     stop_flag: Arc<AtomicBool>,
+    shutdown_tx: Option<watch::Sender<bool>>,
     running: bool,
     headphone_output: bool,
-    active_child: Arc<Mutex<Option<Child>>>,
-    reader_thread: Option<JoinHandle<()>>,
+    reader_task: Option<JoinHandle<()>>,
     reconnect_count: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     active_command: Option<SubprocessCaptureCommand>,
@@ -605,10 +606,10 @@ impl PipeWireSubprocessMic {
             ring,
             frame_notify: Arc::new(Notify::new()),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            shutdown_tx: None,
             running: false,
             headphone_output: false,
-            active_child: Arc::new(Mutex::new(None)),
-            reader_thread: None,
+            reader_task: None,
             reconnect_count: Arc::new(AtomicU64::new(0)),
             last_error: Arc::new(Mutex::new(None)),
             active_command: None,
@@ -635,7 +636,7 @@ impl PipeWireSubprocessMic {
         self.active_command.as_ref()
     }
 
-    /// Returns `true` if the capture thread and subprocess are active.
+    /// Returns `true` if the capture task and subprocess are active.
     pub const fn is_running(&self) -> bool {
         self.running
     }
@@ -656,20 +657,24 @@ impl PipeWireSubprocessMic {
         })
     }
 
-    fn stop_sync(&mut self) {
+    fn signal_stop_nonblocking(&mut self) {
         self.running = false;
         self.stop_flag.store(true, Ordering::Release);
-        kill_child_slot(&self.active_child);
-        self.frame_notify.notify_waiters();
-        if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
         }
+        self.frame_notify.notify_waiters();
     }
 }
 
 impl Drop for PipeWireSubprocessMic {
     fn drop(&mut self) {
-        self.stop_sync();
+        self.signal_stop_nonblocking();
+        if let Some(task) = self.reader_task.take() {
+            // Aborting the async task drops `tokio::process::Child` (which has `kill_on_drop(true)`)
+            // cleanly without ever blocking a Tokio worker thread!
+            task.abort();
+        }
     }
 }
 
@@ -693,8 +698,8 @@ impl AudioDeviceBackend for PipeWireSubprocessMic {
         }
         let command = self.resolve_command()?;
 
-        // Spawn the initial child synchronously so missing binaries fail fast inside `start()`.
-        let initial_child = spawn_capture_child(&command)?;
+        // Spawn the initial async child immediately so missing binaries fail fast inside `start()`.
+        let initial_child = spawn_async_capture_child(&command)?;
 
         self.stop_flag.store(false, Ordering::Release);
         if let Ok(mut guard) = self.last_error.lock() {
@@ -712,42 +717,47 @@ impl AudioDeviceBackend for PipeWireSubprocessMic {
         let max_restarts = self.config.max_restart_attempts;
         let backoff = Duration::from_millis(self.config.restart_backoff_ms.max(10));
 
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ring = self.ring.clone();
         let notify = Arc::clone(&self.frame_notify);
         let stop_flag = Arc::clone(&self.stop_flag);
-        let child_slot = Arc::clone(&self.active_child);
         let reconnects = Arc::clone(&self.reconnect_count);
         let last_err = Arc::clone(&self.last_error);
 
-        let handle = thread::Builder::new()
-            .name("symbiosis-pipewire-mic".to_owned())
-            .spawn(move || {
-                run_subprocess_capture_loop(
-                    initial_child,
-                    &command,
-                    sample_rate,
-                    frame_bytes,
-                    max_restarts,
-                    backoff,
-                    &ring,
-                    &notify,
-                    &stop_flag,
-                    &child_slot,
-                    &reconnects,
-                    &last_err,
-                );
-            })
-            .map_err(|e| {
-                AudioError::DeviceUnavailable(format!("failed spawning mic reader thread: {e}"))
-            })?;
+        let task = tokio::spawn(async move {
+            run_async_subprocess_capture_loop(
+                initial_child,
+                command,
+                sample_rate,
+                frame_bytes,
+                max_restarts,
+                backoff,
+                ring,
+                notify,
+                stop_flag,
+                shutdown_rx,
+                reconnects,
+                last_err,
+            )
+            .await;
+        });
 
-        self.reader_thread = Some(handle);
+        self.shutdown_tx = Some(shutdown_tx);
+        self.reader_task = Some(task);
         self.running = true;
         Ok(())
     }
 
     async fn stop(&mut self) -> Result<(), AudioError> {
-        self.stop_sync();
+        self.signal_stop_nonblocking();
+        if let Some(mut task) = self.reader_task.take()
+            && tokio::time::timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
         Ok(())
     }
 
@@ -762,6 +772,12 @@ impl AudioDeviceBackend for PipeWireSubprocessMic {
             + Duration::from_millis(self.config.read_timeout_ms.max(50));
 
         loop {
+            // Register the Notify waiter BEFORE checking the ring/error/stop state to eliminate
+            // any lost-wakeup race between `try_pop()` and `.notified().await`!
+            let notified = self.frame_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             if let Some(frame) = self.ring.try_pop() {
                 return Ok(frame);
             }
@@ -781,7 +797,7 @@ impl AudioDeviceBackend for PipeWireSubprocessMic {
                     "timed out waiting for live microphone frame".to_owned(),
                 ));
             }
-            let _ = tokio::time::timeout(remaining, self.frame_notify.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -859,44 +875,46 @@ impl AudioCapture for PipeWireSubprocessMic {
     }
 }
 
-fn spawn_capture_child(cmd_spec: &SubprocessCaptureCommand) -> Result<Child, AudioError> {
-    Command::new(&cmd_spec.program)
-        .args(&cmd_spec.args)
+fn spawn_async_capture_child(
+    cmd_spec: &SubprocessCaptureCommand,
+) -> Result<tokio::process::Child, AudioError> {
+    let mut cmd = tokio::process::Command::new(&cmd_spec.program);
+    cmd.args(&cmd_spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            AudioError::DeviceUnavailable(format!(
-                "failed to spawn audio capture subprocess '{}': {e}",
-                cmd_spec.program.display()
-            ))
-        })
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    cmd.spawn().map_err(|e| {
+        AudioError::DeviceUnavailable(format!(
+            "failed to spawn audio capture subprocess '{}': {e}",
+            cmd_spec.program.display()
+        ))
+    })
 }
 
-fn kill_child_slot(slot: &Arc<Mutex<Option<Child>>>) {
-    if let Ok(mut guard) = slot.lock()
-        && let Some(mut child) = guard.take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+async fn kill_async_child(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_subprocess_capture_loop(
-    initial_child: Child,
-    command: &SubprocessCaptureCommand,
+async fn run_async_subprocess_capture_loop(
+    initial_child: tokio::process::Child,
+    command: SubprocessCaptureCommand,
     sample_rate: u32,
     frame_bytes: usize,
     max_restarts: u32,
     backoff: Duration,
-    ring: &AudioRingBuffer,
-    notify: &Arc<Notify>,
-    stop_flag: &Arc<AtomicBool>,
-    child_slot: &Arc<Mutex<Option<Child>>>,
-    reconnect_count: &Arc<AtomicU64>,
-    last_error: &Arc<Mutex<Option<String>>>,
+    ring: AudioRingBuffer,
+    notify: Arc<Notify>,
+    stop_flag: Arc<AtomicBool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    reconnect_count: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
 ) {
     let mut clock = MonotonicClock::realtime();
     let mut sequence = 0_u64;
@@ -904,10 +922,10 @@ fn run_subprocess_capture_loop(
     let mut pending_child = Some(initial_child);
     let mut buf = vec![0_u8; frame_bytes];
 
-    while !stop_flag.load(Ordering::Acquire) {
+    while !stop_flag.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
         let mut child = match pending_child.take() {
             Some(c) => c,
-            None => match spawn_capture_child(command) {
+            None => match spawn_async_capture_child(&command) {
                 Ok(c) => c,
                 Err(err) => {
                     consecutive_restarts = consecutive_restarts.saturating_add(1);
@@ -915,33 +933,37 @@ fn run_subprocess_capture_loop(
                         if let Ok(mut guard) = last_error.lock() {
                             *guard = Some(err.to_string());
                         }
-                        notify.notify_waiters();
+                        notify.notify_one();
                         break;
                     }
-                    sleep_interruptible(backoff, stop_flag);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        () = tokio::time::sleep(backoff) => {}
+                    }
                     continue;
                 }
             },
         };
 
         let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_async_child(&mut child).await;
             if let Ok(mut guard) = last_error.lock() {
                 *guard = Some("audio capture subprocess stdout pipe unavailable".to_owned());
             }
-            notify.notify_waiters();
+            notify.notify_one();
             break;
         };
 
-        if let Ok(mut guard) = child_slot.lock() {
-            *guard = Some(child);
-        }
-
         let mut got_frame_in_session = false;
-        while !stop_flag.load(Ordering::Acquire) {
-            match stdout.read_exact(&mut buf) {
-                Ok(()) => {
+        while !stop_flag.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
+            let read_res = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = stdout.read_exact(&mut buf) => res,
+            };
+            match read_res {
+                Ok(_) => {
                     got_frame_in_session = true;
                     consecutive_restarts = 0;
                     let ts = clock.now_us();
@@ -949,7 +971,7 @@ fn run_subprocess_capture_loop(
                     sequence = sequence.saturating_add(1);
                     if let Ok(frame) = Pcm16Frame::from_le_bytes(&buf, sample_rate, ts, seq) {
                         let _ = ring.push(frame);
-                        notify.notify_waiters();
+                        notify.notify_one();
                     }
                 }
                 Err(_) => {
@@ -960,9 +982,9 @@ fn run_subprocess_capture_loop(
         }
 
         // Clean up exited/broken child before checking restart policy.
-        kill_child_slot(child_slot);
+        kill_async_child(&mut child).await;
 
-        if stop_flag.load(Ordering::Acquire) {
+        if stop_flag.load(Ordering::Acquire) || *shutdown_rx.borrow() {
             break;
         }
 
@@ -974,7 +996,7 @@ fn run_subprocess_capture_loop(
                     command.program.display()
                 ));
             }
-            notify.notify_waiters();
+            notify.notify_one();
             break;
         }
 
@@ -986,20 +1008,13 @@ fn run_subprocess_capture_loop(
             );
         }
         reconnect_count.fetch_add(1, Ordering::AcqRel);
-        sleep_interruptible(backoff, stop_flag);
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            () = tokio::time::sleep(backoff) => {}
+        }
     }
-
-    kill_child_slot(child_slot);
-}
-
-fn sleep_interruptible(duration: Duration, stop_flag: &Arc<AtomicBool>) {
-    let step = Duration::from_millis(20);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < duration && !stop_flag.load(Ordering::Acquire) {
-        let nap = duration.saturating_sub(elapsed).min(step);
-        thread::sleep(nap);
-        elapsed += nap;
-    }
+    notify.notify_waiters();
 }
 
 /// Opens the best available live microphone backend for the current machine, gracefully falling
@@ -1182,17 +1197,35 @@ pub(crate) fn find_executable_in_path(name: &str) -> Option<PathBuf> {
 
 pub(crate) fn check_executable_in_dir(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
     let candidate = dir.join(name);
-    if candidate.is_file() {
+    if is_executable_file(&candidate) {
         return Some(candidate);
     }
     #[cfg(target_os = "windows")]
     {
         if !name.to_ascii_lowercase().ends_with(".exe") {
             let exe = dir.join(format!("{name}.exe"));
-            if exe.is_file() {
+            if is_executable_file(&exe) {
                 return Some(exe);
             }
         }
     }
     None
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }

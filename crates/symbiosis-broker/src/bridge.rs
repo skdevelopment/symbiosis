@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use symbiosis_api::BridgeDiscovery;
+use symbiosis_api::config::atomic_write_private;
 use symbiosis_policy::SecretString;
 use symbiosis_protocol::PROTOCOL_VERSION;
+use zeroize::Zeroize;
 
 /// Generates a cryptographically random 32-byte (64 hex char) Bearer token from OS CSPRNG.
 pub fn generate_bearer_token() -> io::Result<SecretString> {
@@ -18,6 +20,7 @@ pub fn generate_bearer_token() -> io::Result<SecretString> {
     for b in bytes {
         let _ = write!(hex, "{b:02x}");
     }
+    bytes.zeroize();
     Ok(SecretString::new(hex))
 }
 
@@ -129,15 +132,17 @@ pub fn build_discovery(port: u16, token: &SecretString) -> BridgeDiscovery {
     build_discovery_with_approval_key(port, token, None)
 }
 
-/// Constructs a [`BridgeDiscovery`] payload for a bound `127.0.0.1:<port>` listener,
-/// optionally embedding the per-session ephemeral 256-bit HMAC approval authority key
-/// strictly inside the `0600` `bridge.json` file (NEVER exposed over HTTP).
+/// Constructs a [`BridgeDiscovery`] payload for a bound `127.0.0.1:<port>` listener.
+///
+/// Security invariant: `approval_key_hex` is NEVER written to `bridge.json` in production.
+/// The parameter is retained solely for API compatibility and is zeroized and ignored.
 #[allow(clippy::cast_possible_truncation)]
 pub fn build_discovery_with_approval_key(
     port: u16,
     token: &SecretString,
-    approval_key_hex: Option<String>,
+    mut approval_key_hex: Option<String>,
 ) -> BridgeDiscovery {
+    approval_key_hex.zeroize();
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
@@ -148,47 +153,26 @@ pub fn build_discovery_with_approval_key(
         pid: std::process::id(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
         started_at_ms,
-        approval_key_hex,
+        approval_key_hex: None,
     }
 }
 
-/// Writes `bridge.json` with strict `0600` owner-only permissions on POSIX systems.
+/// Atomically writes `bridge.json` with strict `0600` owner-only permissions inside a `0700`
+/// directory (never following symlinks, and never serializing `approval_key_hex`).
 pub fn write_bridge_discovery(
     path: &Path,
     discovery: &BridgeDiscovery,
 ) -> io::Result<BridgeDiscoveryGuard> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
+    let mut sanitized = discovery.clone();
+    sanitized.approval_key_hex.zeroize();
+    sanitized.approval_key_hex = None;
 
-    let payload = serde_json::to_vec_pretty(discovery)
+    let mut payload = serde_json::to_vec_pretty(&sanitized)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, payload)?;
-    }
+    let write_res = atomic_write_private(path, &payload);
+    payload.zeroize();
+    write_res?;
 
     Ok(BridgeDiscoveryGuard {
         path: path.to_path_buf(),

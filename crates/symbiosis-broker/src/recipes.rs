@@ -267,8 +267,8 @@ impl RecipeStore {
         let actual_app = normalize_label(active_app);
         if !expected_app.is_empty()
             && expected_app != "desktop"
-            && !actual_app.contains(&expected_app)
-            && !expected_app.contains(&actual_app)
+            && (actual_app.is_empty()
+                || (!actual_app.contains(&expected_app) && !expected_app.contains(&actual_app)))
         {
             return Err(RecipeDriftError::AppMismatch {
                 expected: step.app_name.clone(),

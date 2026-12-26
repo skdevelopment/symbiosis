@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -79,8 +80,6 @@ impl LocalOriginGuard {
             "tauri://localhost",
             "http://tauri.localhost",
             "https://tauri.localhost",
-            "http://127.0.0.1",
-            "http://localhost",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -144,18 +143,7 @@ impl LocalOriginGuard {
         if origin.eq_ignore_ascii_case("null") {
             return false;
         }
-        if self.allowed_origins.contains(origin) {
-            return true;
-        }
-        for prefix in ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"] {
-            if let Some(port) = origin.strip_prefix(prefix)
-                && !port.is_empty()
-                && port.chars().all(|c| c.is_ascii_digit())
-            {
-                return true;
-            }
-        }
-        false
+        self.allowed_origins.contains(origin)
     }
 }
 
@@ -166,8 +154,7 @@ fn is_loopback_host(host: &str) -> bool {
     }
     for prefix in ["127.0.0.1:", "localhost:", "[::1]:"] {
         if let Some(port) = normalized.strip_prefix(prefix)
-            && !port.is_empty()
-            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
         {
             return true;
         }
@@ -269,7 +256,10 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
             guard_middleware,
         ));
 
-    public_routes.merge(protected_routes).with_state(state)
+    public_routes
+        .merge(protected_routes)
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .with_state(state)
 }
 
 async fn origin_only_middleware(
@@ -415,14 +405,21 @@ async fn put_theme_handler(
 }
 
 async fn get_providers_handler(State(state): State<Arc<ApiState>>) -> Json<ProvidersResponse> {
-    Json(state.runtime.providers())
+    Json(state.runtime.providers_live().await)
 }
 
 async fn put_providers_handler(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<UpdateProvidersRequest>,
-) -> Json<ProvidersResponse> {
-    Json(state.runtime.update_providers(req))
+) -> Response {
+    match state.runtime.update_providers_live(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_accounts_handler(State(state): State<Arc<ApiState>>) -> Json<AccountsResponse> {
@@ -608,7 +605,7 @@ async fn post_command_handler(
         )
             .into_response();
     }
-    let result = state.runtime.submit_command(&req);
+    let result = state.runtime.submit_command_live(&req).await;
     (StatusCode::OK, Json(result)).into_response()
 }
 
@@ -623,14 +620,19 @@ async fn events_handler(
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     if let Ok(upgrade) = ws {
-        return upgrade.on_upgrade(move |socket| handle_socket(socket, state));
+        return upgrade
+            .max_message_size(64 * 1024)
+            .max_frame_size(64 * 1024)
+            .on_upgrade(move |socket| handle_socket(socket, state));
     }
 
     sse_response(&state)
 }
 
 async fn events_ws_handler(State(state): State<Arc<ApiState>>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 fn sse_response(state: &ApiState) -> Response {
@@ -1425,7 +1427,12 @@ mod tests {
             serde_json::from_str(&secret_raw_body).expect("json");
         assert!(saved_secret.saved);
         assert_eq!(saved_secret.provider, "gemini");
-        assert_eq!(saved_secret.masked_hint, "AIza...3210");
+        assert!(
+            saved_secret.masked_hint.starts_with("AIza")
+                && !saved_secret.masked_hint.contains("3210"),
+            "masked_hint must not leak tail chars: {}",
+            saved_secret.masked_hint
+        );
         assert_eq!(
             vault
                 .get_secret("provider.gemini.api_key")
@@ -1599,7 +1606,7 @@ mod tests {
                 serde_json::to_vec(&ApprovalAttestRequest {
                     attestation: valid_att.clone(),
                     signature_hex: "00".repeat(32),
-                    toctou: valid_toctou.clone(),
+                    toctou: Some(valid_toctou.clone()),
                     now_ms: Some(created.challenge.issued_at_ms + 460),
                 })
                 .expect("ser"),
@@ -1631,7 +1638,7 @@ mod tests {
                 serde_json::to_vec(&ApprovalAttestRequest {
                     attestation: fast_att,
                     signature_hex: fast_sig,
-                    toctou: valid_toctou.clone(),
+                    toctou: Some(valid_toctou.clone()),
                     now_ms: Some(created.challenge.issued_at_ms + 460),
                 })
                 .expect("ser"),
@@ -1642,7 +1649,41 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        // 5c. Valid HMAC + dwell >= 350ms + valid TOCTOU -> 200 OK & executed & recorded!
+        // 5b2. Server-side wall-clock dwell check rejects immediate submission even with forged now_ms!
+        let early_sig = state
+            .runtime
+            .approval_ipc_secret()
+            .sign_attestation(&valid_att);
+        let early_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/approvals/attest")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&ApprovalAttestRequest {
+                    attestation: valid_att.clone(),
+                    signature_hex: early_sig.clone(),
+                    toctou: Some(valid_toctou.clone()),
+                    now_ms: Some(created.challenge.issued_at_ms + 460),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone()
+                .oneshot(early_req)
+                .await
+                .expect("early")
+                .status(),
+            StatusCode::FORBIDDEN,
+            "server wall clock must reject <350ms dwell regardless of caller-supplied now_ms"
+        );
+
+        // Wait for real >= 350ms wall-clock dwell before submitting valid attestation.
+        tokio::time::sleep(std::time::Duration::from_millis(360)).await;
+
+        // 5c. Valid HMAC + real wall-clock dwell >= 350ms -> 200 OK & executed & recorded!
         let valid_sig = state
             .runtime
             .approval_ipc_secret()
@@ -1657,8 +1698,8 @@ mod tests {
                 serde_json::to_vec(&ApprovalAttestRequest {
                     attestation: valid_att.clone(),
                     signature_hex: valid_sig.clone(),
-                    toctou: valid_toctou.clone(),
-                    now_ms: Some(created.challenge.issued_at_ms + 460),
+                    toctou: None,
+                    now_ms: None,
                 })
                 .expect("ser"),
             ))
@@ -1683,8 +1724,8 @@ mod tests {
                 serde_json::to_vec(&ApprovalAttestRequest {
                     attestation: valid_att,
                     signature_hex: valid_sig,
-                    toctou: valid_toctou,
-                    now_ms: Some(created.challenge.issued_at_ms + 500),
+                    toctou: None,
+                    now_ms: None,
                 })
                 .expect("ser"),
             ))

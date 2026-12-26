@@ -272,14 +272,19 @@ impl<D: Decider> Decider for CompositeDecider<D> {
         let remote_outcomes = self.remote.decide_batch(queries).await?;
 
         let mut final_outcomes = Vec::with_capacity(queries.len());
-        for (l0, remote) in l0_outcomes.into_iter().zip(remote_outcomes) {
+        for ((query, l0), remote) in queries.iter().zip(l0_outcomes).zip(remote_outcomes) {
+            let is_risk_proposition = matches!(
+                query,
+                DecisionQuery::Noul { proposition, .. } if is_hazard_noul_proposition(proposition)
+            );
             match (l0, remote) {
                 // Any remote escalation (timeout, malformed, high positional bias) ALWAYS stays escalated.
                 (_, escalated @ DecisionOutcome::Escalated { .. }) => {
                     final_outcomes.push(escalated);
                 }
-                // Risk monotonicity: if L0 deterministic floor detected high risk (`p_yes >= threshold`),
-                // remote cannot downgrade `p_yes` below L0's conservative floor.
+                // Risk monotonicity: ONLY for conservative hazard/risk propositions (never for
+                // positive allow-propositions like voice directedness or "step succeeded"),
+                // remote cannot downgrade L0's high-risk floor (`p_yes >= threshold`).
                 (
                     DecisionOutcome::Noul {
                         p_yes: l0_yes,
@@ -292,6 +297,7 @@ impl<D: Decider> Decider for CompositeDecider<D> {
                         p_uncertain: r_unc,
                     },
                 ) if self.preserve_l0_risk_floor
+                    && is_risk_proposition
                     && l0_yes >= self.l0_risk_floor_threshold
                     && r_yes < l0_yes =>
                 {
@@ -308,6 +314,46 @@ impl<D: Decider> Decider for CompositeDecider<D> {
 
         Ok(final_outcomes)
     }
+}
+
+/// Returns `true` when a `Noul` proposition asks whether an action/context is hazardous or
+/// risky (so higher `p_yes` is MORE conservative), and `false` for positive allow-propositions
+/// such as voice directedness ("user directed desktop command"), task success, or safety checks.
+fn is_hazard_noul_proposition(proposition: &str) -> bool {
+    const HAZARD_MARKERS: &[&str] = &[
+        "risk",
+        "danger",
+        "hazard",
+        "harm",
+        "malicious",
+        "injection",
+        "exfiltrat",
+        "payment",
+        "pay ",
+        "wire",
+        "transfer",
+        "checkout",
+        "purchase",
+        "delete",
+        "destructive",
+        "irreversible",
+        "credential",
+        "password",
+        "secret",
+        "sensitive",
+        "phishing",
+        "spoof",
+        "unauthorized",
+        "shell",
+        "sudo",
+        "rm -rf",
+        "publish",
+        "broadcast",
+        "send email",
+        "commit",
+    ];
+    let lower = proposition.to_ascii_lowercase();
+    HAZARD_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 #[cfg(test)]

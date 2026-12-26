@@ -261,7 +261,17 @@ pub struct PbfdafAec {
 
 impl PbfdafAec {
     /// Creates a new `PbfdafAec` instance with the given [`AecConfig`].
-    pub fn new(config: AecConfig) -> Self {
+    pub fn new(mut config: AecConfig) -> Self {
+        config.step_size = if config.step_size.is_finite() {
+            config.step_size.clamp(1e-4, 0.95)
+        } else {
+            0.55
+        };
+        config.regularization = if config.regularization.is_finite() {
+            config.regularization.clamp(1e-7, 1.0)
+        } else {
+            1e-4
+        };
         let block_size = config.block_size.max(16).next_power_of_two();
         let fft_size = block_size * 2;
         let partitions = config.partitions.max(1);
@@ -429,7 +439,11 @@ impl PbfdafAec {
         }
 
         for sample in &mut out {
-            *sample = sample.clamp(-1.0, 1.0);
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
         out
     }
@@ -508,18 +522,24 @@ impl PbfdafAec {
         }
         fft_in_place(&mut shadow_err_spec, false);
 
-        let mu = if self.double_talk_detected {
-            self.config.step_size * 0.10
+        let base_mu = if self.config.step_size.is_finite() {
+            self.config.step_size.clamp(1e-4, 0.95)
         } else {
-            self.config.step_size
+            0.55
+        };
+        let mu = if self.double_talk_detected {
+            base_mu * 0.10
+        } else {
+            base_mu
         };
         let delta = self.config.regularization.max(1e-7);
 
         let mut grad = vec![C32::ZERO; n];
+        let mut diverged = false;
         for part in 0..self.partitions {
             let far_spec = &self.x_hist[part];
             for bin in 0..n {
-                let denom = self.power_psd[bin] + delta;
+                let denom = (self.power_psd[bin] + delta).max(1e-7);
                 grad[bin] = shadow_err_spec[bin]
                     .mul(far_spec[bin].conj())
                     .scale(mu / denom);
@@ -532,7 +552,21 @@ impl PbfdafAec {
 
             let shadow_weights = &mut self.w_bg[part];
             for bin in 0..n {
-                shadow_weights[bin] = shadow_weights[bin].add(grad[bin]);
+                let updated = shadow_weights[bin].add(grad[bin]);
+                if !updated.re.is_finite() || !updated.im.is_finite() || updated.norm_sq() > 1e6 {
+                    diverged = true;
+                    break;
+                }
+                shadow_weights[bin] = updated;
+            }
+            if diverged {
+                break;
+            }
+        }
+        if diverged {
+            // Auto-reset diverging background weights so the filter never poisons itself.
+            for slot in &mut self.w_bg {
+                slot.fill(C32::ZERO);
             }
         }
     }
@@ -571,24 +605,40 @@ impl EchoCanceller for PbfdafAec {
         if mic_pcm.is_empty() {
             return Vec::new();
         }
+        // Sanitize all incoming samples so NaN/Inf can never poison filter state.
+        let clean_mic: Vec<f32> = mic_pcm
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        // Align speaker reference length to mic_pcm (zero-pad if shorter) and sanitize.
+        let mut aligned_ref = Vec::with_capacity(clean_mic.len());
+        let copy_len = speaker_ref.len().min(clean_mic.len());
+        for &s in &speaker_ref[..copy_len] {
+            aligned_ref.push(if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            });
+        }
+        aligned_ref.resize(clean_mic.len(), 0.0);
+
         if self.config.headphone_bypass {
-            // Keep delay ring synchronized so disabling bypass later starts cleanly.
-            let _ = self.delay_ring.process(speaker_ref);
+            // Keep delay ring length-aligned so disabling bypass later starts cleanly.
+            let _ = self.delay_ring.process(&aligned_ref);
             self.double_talk_detected = false;
-            return mic_pcm.to_vec();
+            return clean_mic;
         }
 
-        // Align speaker reference length to mic_pcm (zero-pad if shorter).
-        let mut aligned_ref = Vec::with_capacity(mic_pcm.len());
-        if speaker_ref.len() >= mic_pcm.len() {
-            aligned_ref.extend_from_slice(&speaker_ref[..mic_pcm.len()]);
-        } else {
-            aligned_ref.extend_from_slice(speaker_ref);
-            aligned_ref.resize(mic_pcm.len(), 0.0);
-        }
         let delayed_ref = self.delay_ring.process(&aligned_ref);
 
-        self.mic_fifo.extend(mic_pcm.iter().copied());
+        self.mic_fifo.extend(clean_mic.iter().copied());
         self.far_fifo.extend(delayed_ref.iter().copied());
 
         let b = self.block_size;
@@ -603,8 +653,18 @@ impl EchoCanceller for PbfdafAec {
             self.out_fifo.extend(processed);
         }
 
-        let mut output = Vec::with_capacity(mic_pcm.len());
-        for _ in 0..mic_pcm.len() {
+        // For non-block-aligned frame sizes (e.g. 24 kHz = 480 samples with block_size = 64),
+        // prepend the initial constant framing delay ONCE at the front of `out_fifo` rather than
+        // inserting mid-stream trailing zero glitches on every odd frame.
+        if self.out_fifo.len() < clean_mic.len() {
+            let deficit = clean_mic.len() - self.out_fifo.len();
+            for _ in 0..deficit {
+                self.out_fifo.push_front(0.0);
+            }
+        }
+
+        let mut output = Vec::with_capacity(clean_mic.len());
+        for _ in 0..clean_mic.len() {
             output.push(self.out_fifo.pop_front().unwrap_or(0.0));
         }
         output

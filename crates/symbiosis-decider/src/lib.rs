@@ -13,11 +13,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use clients::{
-    GeminiDecision2Client, OllamaEndpointStyle, OllamaLogprobsDecider, OpenAiDecisionsClient,
+    DEFAULT_GEMINI_LOGPROBS_MODEL, DEFAULT_OLLAMA_DECIDER_TIMEOUT_MS,
+    DEFAULT_OPENAI_LOGPROBS_MODEL, GeminiDecision2Client, GeminiLogprobsDecider,
+    OllamaEndpointStyle, OllamaLogprobsDecider, OpenAiDecisionsClient, OpenAiLogprobsDecider,
     SystemOneJevBackend, SystemOneJevClient,
 };
 pub use codecs::{
-    GeminiDecision2Codec, OllamaLogprobsCodec, OpenAiDecisionsCodec, SystemOneJevCodec,
+    GeminiDecision2Codec, GeminiLogprobsCodec, MAX_SINGLE_LETTER_OPTIONS, OllamaLogprobsCodec,
+    OpenAiDecisionsCodec, SystemOneJevCodec,
 };
 pub use http::{ApiSecret, DeciderHttpConfig, DeciderHttpPool};
 pub use injection::{

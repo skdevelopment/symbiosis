@@ -223,28 +223,28 @@ impl DeciderConfig {
             DeciderKind::GeminiDecision2 => Self {
                 kind,
                 base_url: Some("https://generativelanguage.googleapis.com".to_owned()),
-                model: Some("gemini-decision-2".to_owned()),
+                model: Some("gemini-2.5-flash-lite".to_owned()),
                 api_key_env: Some("GEMINI_API_KEY".to_owned()),
                 secret_store_key: Some("decider.gemini_decision2.api_key".to_owned()),
-                timeout_ms: 250,
+                timeout_ms: 800,
                 bias_cancellation: true,
             },
             DeciderKind::OpenAiDecisions => Self {
                 kind,
                 base_url: Some("https://api.openai.com".to_owned()),
-                model: Some("gpt-6-luna".to_owned()),
+                model: Some("gpt-4.1-nano".to_owned()),
                 api_key_env: Some("OPENAI_API_KEY".to_owned()),
                 secret_store_key: Some("decider.openai_decisions.api_key".to_owned()),
-                timeout_ms: 250,
+                timeout_ms: 800,
                 bias_cancellation: true,
             },
             DeciderKind::SystemOneJev => Self {
                 kind,
                 base_url: Some("https://openrouter.ai".to_owned()),
-                model: Some("typesafe/jev-1".to_owned()),
+                model: Some("openai/gpt-4.1-nano".to_owned()),
                 api_key_env: Some("OPENROUTER_API_KEY".to_owned()),
                 secret_store_key: Some("decider.systemone_jev.api_key".to_owned()),
-                timeout_ms: 250,
+                timeout_ms: 800,
                 bias_cancellation: true,
             },
             DeciderKind::OllamaLogprobs => Self {
@@ -253,7 +253,7 @@ impl DeciderConfig {
                 model: Some("qwen3:8b".to_owned()),
                 api_key_env: None,
                 secret_store_key: None,
-                timeout_ms: 250,
+                timeout_ms: 1_500,
                 bias_cancellation: true,
             },
         }
@@ -420,39 +420,11 @@ impl SymbiosisConfig {
         }
     }
 
-    /// Validates and writes `config.toml` to `path` with strict `0600` owner-only permissions on POSIX.
+    /// Validates and atomically writes `config.toml` to `path` with strict `0600` owner-only
+    /// permissions inside a `0700` parent directory on POSIX.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
         let rendered = self.to_toml_string()?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            file.write_all(rendered.as_bytes())?;
-            file.sync_all()?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
-
-        #[cfg(not(unix))]
-        {
-            std::fs::write(path, rendered.as_bytes())?;
-        }
-
+        atomic_write_private(path, rendered.as_bytes())?;
         Ok(())
     }
 
@@ -701,7 +673,7 @@ fn validate_optional_secret_store_key(field: &str, value: Option<&str>) -> Resul
     Ok(())
 }
 
-fn validate_optional_url(field: &str, value: Option<&str>) -> Result<(), ConfigError> {
+pub(crate) fn validate_optional_url(field: &str, value: Option<&str>) -> Result<(), ConfigError> {
     let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
@@ -715,7 +687,7 @@ fn validate_optional_url(field: &str, value: Option<&str>) -> Result<(), ConfigE
         .strip_prefix("https://")
         .or_else(|| raw.strip_prefix("http://"))
         .unwrap_or(raw);
-    let authority = after_scheme.split('/').next().unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
         return Err(ConfigError::PlaintextSecretRejected {
             field: field.to_owned(),
@@ -732,7 +704,10 @@ fn validate_optional_url(field: &str, value: Option<&str>) -> Result<(), ConfigE
     Ok(())
 }
 
-fn validate_no_secret_in_text(field: &str, value: Option<&str>) -> Result<(), ConfigError> {
+pub(crate) fn validate_no_secret_in_text(
+    field: &str,
+    value: Option<&str>,
+) -> Result<(), ConfigError> {
     if let Some(raw) = value
         && looks_like_plaintext_secret(raw)
     {
@@ -741,5 +716,101 @@ fn validate_no_secret_in_text(field: &str, value: Option<&str>) -> Result<(), Co
             reason: "raw secret token detected in configuration text".to_owned(),
         });
     }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` via an exclusive (`O_CREAT | O_EXCL | O_NOFOLLOW`)
+/// `0600` sibling temporary file inside a `0700` parent directory, calling `sync_all()`,
+/// atomic `rename`, and parent-directory `fsync`.
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write private file inside symlink directory '{}'",
+                    dir.display()
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("symbiosis");
+    let tmp_name = format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => std::path::PathBuf::from(tmp_name),
+    };
+
+    let write_result = (|| -> io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+            const O_NOFOLLOW: i32 = 0o400_000;
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            const O_NOFOLLOW: i32 = 0o100_000;
+            #[cfg(target_os = "macos")]
+            const O_NOFOLLOW: i32 = 0x0100;
+            #[cfg(not(any(
+                all(
+                    target_os = "linux",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "x86",
+                        target_arch = "aarch64",
+                        target_arch = "arm"
+                    )
+                ),
+                target_os = "macos"
+            )))]
+            const O_NOFOLLOW: i32 = 0;
+
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            if O_NOFOLLOW != 0 {
+                opts.custom_flags(O_NOFOLLOW);
+            }
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if let Some(dir) = parent
+        && let Ok(dir_file) = std::fs::File::open(dir)
+    {
+        let _ = dir_file.sync_all();
+    }
+
     Ok(())
 }

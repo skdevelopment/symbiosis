@@ -87,21 +87,22 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
     let bridge_path = temp_root.join("bridge.json");
     let (broker, driver) = build_wired_broker(Some(temp_root.join("config")));
 
-    // Bind server so 0600 bridge.json writes the shared ephemeral HMAC approval key.
+    // Bind server and verify 0600 bridge.json NEVER exposes approval_key_hex!
     let bound = broker
         .bind_loopback_server(Some(bridge_path.clone()))
         .await
         .expect("bind loopback");
     let discovery = read_bridge_discovery(&bridge_path).expect("read bridge.json");
-    let key_hex = discovery
-        .approval_key_hex
-        .as_deref()
-        .expect("bridge.json must share ephemeral HMAC approval key");
-    let shared_secret = IpcSecretKey::from_hex(key_hex).expect("valid 256-bit HMAC hex");
+    assert!(
+        discovery.approval_key_hex.is_none(),
+        "bridge.json MUST NOT contain approval_key_hex (isolated inside broker process)"
+    );
+    // In-process broker-spawned approval authority holds the ephemeral 256-bit HMAC key.
+    let shared_secret = broker.approval_ipc_secret().clone();
 
     let app = broker.api_router();
 
-    // 1. POST /v1/approvals/test creates a pending challenge in the broker.
+    // 1. POST /v1/approvals/test creates a pending selftest challenge in the broker.
     let test_resp = app
         .clone()
         .oneshot(authed_request(
@@ -116,7 +117,7 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
         serde_json::from_slice(&to_bytes(test_resp.into_body(), 65_536).await.expect("body"))
             .expect("json");
 
-    // Verify GET /v1/approvals/pending exposes the challenge nonce + digest + bounds.
+    // Verify GET /v1/approvals/pending NEVER leaks nonce, action_digest, or target_bounds.
     let pending_resp = app
         .clone()
         .oneshot(authed_request(Method::GET, "/v1/approvals/pending", None))
@@ -130,14 +131,10 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
     )
     .expect("json");
     assert_eq!(pending.pending.len(), 1);
-    assert_eq!(
-        pending.pending[0].nonce.as_deref(),
-        Some(created.challenge.nonce.as_str())
-    );
-    assert_eq!(
-        pending.pending[0].action_digest.as_deref(),
-        Some(created.challenge.action_digest.as_str())
-    );
+    assert!(pending.pending[0].nonce.is_none());
+    assert!(pending.pending[0].action_digest.is_none());
+    assert!(pending.pending[0].target_bounds.is_none());
+    assert!(pending.pending[0].challenge_id.is_some());
 
     let toctou = ToctouSnapshot {
         current_window_id: created.challenge.target_window_id.clone(),
@@ -170,7 +167,7 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
                 serde_json::to_value(ApprovalAttestRequest {
                     attestation: forged_env.attestation,
                     signature_hex: forged_env.signature_hex,
-                    toctou: toctou.clone(),
+                    toctou: Some(toctou.clone()),
                     now_ms: Some(created.challenge.issued_at_ms + 430),
                 })
                 .expect("val"),
@@ -180,17 +177,17 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
         .expect("forged attest");
     assert_eq!(forged_resp.status(), StatusCode::FORBIDDEN);
 
-    // 3. Sub-350ms dwell (even signed with the real shared secret!) -> 403 Forbidden!
+    // 3. Sub-350ms dwell (even signed with the real shared secret and forged future now_ms!) -> 403 Forbidden!
     let fast_att = ApprovalAttestation {
         nonce: created.challenge.nonce.clone(),
         action_digest: created.challenge.action_digest.clone(),
         approved: true,
-        dwell_ms: 180,
+        dwell_ms: 400,
         scrolled_to_end: true,
         physical_press_release: true,
         f8_2fa_verified: false,
         timed_out: false,
-        decided_at_ms: created.challenge.issued_at_ms + 180,
+        decided_at_ms: created.challenge.issued_at_ms + 400,
     };
     let fast_sig = shared_secret.sign_attestation(&fast_att);
     let fast_resp = app
@@ -202,7 +199,7 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
                 serde_json::to_value(ApprovalAttestRequest {
                     attestation: fast_att,
                     signature_hex: fast_sig,
-                    toctou: toctou.clone(),
+                    toctou: Some(toctou.clone()),
                     now_ms: Some(created.challenge.issued_at_ms + 430),
                 })
                 .expect("val"),
@@ -212,7 +209,10 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
         .expect("fast attest");
     assert_eq!(fast_resp.status(), StatusCode::FORBIDDEN);
 
-    // 4. Genuine symbiosis-approval HMAC-signed attestation (>= 350ms dwell via F8) -> 200 OK!
+    // Wait genuine >= 350ms wall-clock dwell so server-side clock allows attestation.
+    tokio::time::sleep(std::time::Duration::from_millis(365)).await;
+
+    // 4. Genuine symbiosis-approval HMAC-signed attestation (>= 350ms wall-clock dwell via F8) -> 200 OK!
     let valid_env = sign_approval_attestation(
         &PhysicalApprovalInput {
             challenge: created.challenge.clone(),
@@ -239,8 +239,8 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
                 serde_json::to_value(ApprovalAttestRequest {
                     attestation: valid_env.attestation.clone(),
                     signature_hex: valid_env.signature_hex.clone(),
-                    toctou: toctou.clone(),
-                    now_ms: Some(created.challenge.issued_at_ms + 440),
+                    toctou: Some(toctou.clone()),
+                    now_ms: None,
                 })
                 .expect("val"),
             ),
@@ -254,7 +254,8 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
     assert!(attested.approved);
     assert!(attested.executed);
     assert_eq!(attested.action_id, created.action_id);
-    assert_eq!(driver.executed_actions().len(), 1);
+    // ALL approval_selftest categories are strictly exempt from touching the live DesktopDriver!
+    assert_eq!(driver.executed_actions().len(), 0);
 
     // Pending queue is now empty and Replay Timeline recorded the attested execution.
     let pending_after = app
@@ -279,8 +280,8 @@ async fn approval_test_signed_with_shared_bridge_hmac_succeeds_while_forged_and_
                 serde_json::to_value(ApprovalAttestRequest {
                     attestation: valid_env.attestation,
                     signature_hex: valid_env.signature_hex,
-                    toctou,
-                    now_ms: Some(created.challenge.issued_at_ms + 450),
+                    toctou: Some(toctou),
+                    now_ms: None,
                 })
                 .expect("val"),
             ),

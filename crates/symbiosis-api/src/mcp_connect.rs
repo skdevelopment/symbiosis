@@ -120,12 +120,20 @@ pub struct McpConnectResponse {
 
 /// Generates a safe, secret-free MCP stdio config snippet pointing to `symbiosis mcp`.
 pub fn generate_mcp_connect_response(req: &McpConnectRequest) -> McpConnectResponse {
-    let command = req
+    let raw_command = req
         .binary_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("symbiosis");
+    // Strip any ASCII control characters (e.g. \r, \n, \0) so binary_path can never
+    // inject lines or control sequences into JSON/TOML output.
+    let sanitized_cmd: String = raw_command.chars().filter(|c| !c.is_control()).collect();
+    let command = if sanitized_cmd.is_empty() {
+        "symbiosis"
+    } else {
+        sanitized_cmd.as_str()
+    };
 
     let mut args = vec!["mcp".to_owned()];
     if req.fake_desktop {
@@ -170,11 +178,20 @@ pub fn generate_mcp_connect_response(req: &McpConnectRequest) -> McpConnectRespo
     let target_path = req.agent.default_config_path();
 
     let toml_alternative = (req.agent == McpAgentKind::Codex).then(|| {
-        let quoted_args: Vec<String> = args.iter().map(|a| format!("\"{a}\"")).collect();
-        format!(
-            "[mcp_servers.symbiosis]\ncommand = \"{command}\"\nargs = [{}]\n",
-            quoted_args.join(", ")
-        )
+        let mut server_tbl = toml::map::Map::new();
+        server_tbl.insert(
+            "command".to_owned(),
+            toml::Value::String(command.to_owned()),
+        );
+        server_tbl.insert(
+            "args".to_owned(),
+            toml::Value::Array(args.iter().cloned().map(toml::Value::String).collect()),
+        );
+        let mut mcp_servers = toml::map::Map::new();
+        mcp_servers.insert("symbiosis".to_owned(), toml::Value::Table(server_tbl));
+        let mut root = toml::map::Map::new();
+        root.insert("mcp_servers".to_owned(), toml::Value::Table(mcp_servers));
+        toml::to_string_pretty(&toml::Value::Table(root)).unwrap_or_default()
     });
 
     let instructions = format!(
@@ -238,7 +255,7 @@ pub fn merge_json_config_preserving_bom(
     Ok(out)
 }
 
-/// Safely reads (if present), BOM-preservingly merges, and writes an MCP JSON config file.
+/// Safely reads (if present), BOM-preservingly merges, and atomically writes an MCP JSON config file.
 pub fn apply_mcp_config_merge(path: &Path, snippet: &Value) -> Result<(), io::Error> {
     let existing = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
@@ -249,13 +266,7 @@ pub fn apply_mcp_config_merge(path: &Path, snippet: &Value) -> Result<(), io::Er
     let merged = merge_json_config_preserving_bom(existing.as_deref(), snippet)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let tmp_path = path.with_extension("symbiosis.tmp");
-    std::fs::write(&tmp_path, &merged)?;
-    std::fs::rename(&tmp_path, path)?;
+    crate::config::atomic_write_private(path, &merged)?;
     Ok(())
 }
 

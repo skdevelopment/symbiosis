@@ -29,6 +29,7 @@ thiserror.workspace = true
 tokio.workspace = true
 toml = "0.8"
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"

@@ -12,16 +12,15 @@ use symbiosis_audio::{
     AudioDeviceConfig, BargeInDecision, BargeInFilter, TripleClapDetector, VoiceGuard,
 };
 use symbiosis_broker::{
-    Broker, BrokerConfig, DeciderConfig, DeciderKind, LATENCY_LEDGER_STAGE_COUNT,
-    LiveBrokerOptions, ProviderConfig, SymbiosisConfig, TurnInput, TurnReport,
-    build_configured_orchestrator_with_auto_accounts, default_config_path, parse_provider_preset,
-    run_live_broker,
+    DeciderConfig, DeciderKind, LATENCY_LEDGER_STAGE_COUNT, LiveBrokerOptions, ProviderConfig,
+    SymbiosisConfig, TurnInput, TurnReport, build_configured_orchestrator_with_auto_accounts,
+    default_config_path, parse_provider_preset, run_live_broker,
 };
 use symbiosis_decider::{CompositeDecider, Decider, DecisionQuery, LocalDecider};
 use symbiosis_mcp::McpServer;
 use symbiosis_os::{
-    DesktopDriver, FakeDesktop, create_native_driver, detect_host_diagnostics_async,
-    host_capabilities,
+    DesktopDriver, FakeDesktop, SecretStore, create_native_driver, create_native_secret_store,
+    detect_host_diagnostics_async, host_capabilities,
 };
 use symbiosis_policy::{CommitGuard, SafetyGate, ScopeGuard, SecretString};
 use symbiosis_protocol::{
@@ -222,14 +221,15 @@ enum Command {
     },
     /// Start the loopback symbiosis-broker HTTP/WS API on 127.0.0.1 (legacy alias of `up`).
     Serve {
+        /// Loopback port on 127.0.0.1 (pass 0 for an ephemeral port).
         #[arg(long, default_value_t = 47777)]
         port: u16,
-        #[arg(
-            long,
-            env = "SYMBIOSIS_API_TOKEN",
-            default_value = "dev-loopback-token"
-        )]
-        token: String,
+        /// Optional explicit Bearer token (generates a fresh 256-bit random token if omitted).
+        #[arg(long, env = "SYMBIOSIS_API_TOKEN")]
+        token: Option<String>,
+        /// Run in deterministic `FakeDesktop` dry/demo mode without touching host OS input.
+        #[arg(long)]
+        fake_desktop: bool,
     },
     /// Print version and wire protocol metadata.
     Version,
@@ -428,25 +428,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut server = McpServer::with_driver(Arc::new(demo_fake_desktop("Firefox")));
             server.run_stdio().await?;
         }
-        Command::Serve { port, token } => {
-            let config = BrokerConfig {
+        Command::Serve {
+            port,
+            token,
+            fake_desktop,
+        } => {
+            let options = LiveBrokerOptions {
                 bind_port: port,
-                mode: Mode::ConfirmRisky,
-                commit_cooldown_ms: 60_000,
-                bearer_token: SecretString::new(token),
+                bearer_token: token
+                    .filter(|s| !s.trim().is_empty())
+                    .map(SecretString::new),
+                fake_desktop,
+                ..LiveBrokerOptions::default()
             };
-            let broker = Broker::new(config, Arc::new(demo_fake_desktop("Firefox")));
-            let addr = broker.loopback_addr();
-            if cli.json {
-                println!(
-                    "{}",
-                    json!({ "event": "listening", "addr": addr.to_string() })
-                );
-            } else {
-                println!("symbiosis-broker listening on http://{addr} (127.0.0.1-only)");
-            }
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, broker.api_router()).await?;
+            let as_json = cli.json;
+            run_live_broker(options, |info| {
+                emit_up_banner(as_json, info);
+            })
+            .await?;
         }
         Command::Version => {
             if cli.json {
@@ -602,7 +601,7 @@ fn resolve_run_flags(
         (
             user_cfg.default_mode,
             dry_run,
-            user_cfg.default_mode == Mode::Assist,
+            matches!(user_cfg.safety.mode, ApprovalProfile::Guide),
         )
     }
 }
@@ -686,6 +685,12 @@ fn handle_config_command(
                 prov.secret_store_key = Some(store_key);
             }
             cfg.provider = prov;
+            if kind == symbiosis_providers::ProviderKind::CliBridge {
+                cfg.cli_bridge.enabled = true;
+                cfg.selected_brain = Some(format!("account:{}", cfg.cli_bridge.binary));
+            } else {
+                cfg.selected_brain = Some(format!("byok:{kind:?}").to_ascii_lowercase());
+            }
             cfg.save_to_path(cfg_path)?;
             emit_config_updated(cfg_path, "set-provider", &cfg, as_json)?;
         }
@@ -879,12 +884,14 @@ async fn run_turn_with_driver<D: DesktopDriver>(
     input: TurnInput,
     auto_detect_accounts: bool,
 ) -> Result<TurnReport, Box<dyn std::error::Error>> {
+    let native_store = create_native_secret_store().ok();
+    let store_ref = native_store.as_ref().map(|s| s as &dyn SecretStore);
     let mut orchestrator = build_configured_orchestrator_with_auto_accounts(
         driver,
         user_cfg,
         Some(mode),
         max_steps,
-        None,
+        store_ref,
         auto_detect_accounts,
     )
     .await?;

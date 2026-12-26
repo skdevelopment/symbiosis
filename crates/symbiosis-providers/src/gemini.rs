@@ -131,27 +131,33 @@ impl GeminiProvider {
             "parts": user_parts,
         }));
 
-        let thinking_budget =
-            options
-                .thinking_budget_tokens
-                .unwrap_or(match options.reasoning_effort {
-                    ReasoningEffort::None => 0,
-                    ReasoningEffort::Minimal | ReasoningEffort::Low => 1024,
-                    ReasoningEffort::Medium => 2048,
-                    ReasoningEffort::High => 4096,
-                });
-
-        json!({
+        let mut body = json!({
             "systemInstruction": {
                 "parts": [{ "text": system_text }]
             },
             "contents": contents,
-            "generationConfig": {
+        });
+
+        // Only include `thinkingConfig` when explicitly requested (budget or non-None effort).
+        // Omitting it when ReasoningEffort::None prevents HTTP 400 on models like `gemini-2.5-pro`
+        // that reject `thinkingBudget: 0`.
+        let explicit_budget = options
+            .thinking_budget_tokens
+            .or(match options.reasoning_effort {
+                ReasoningEffort::None => None,
+                ReasoningEffort::Minimal | ReasoningEffort::Low => Some(1024),
+                ReasoningEffort::Medium => Some(2048),
+                ReasoningEffort::High => Some(4096),
+            });
+        if let Some(thinking_budget) = explicit_budget {
+            body["generationConfig"] = json!({
                 "thinkingConfig": {
                     "thinkingBudget": thinking_budget
                 }
-            }
-        })
+            });
+        }
+
+        body
     }
 }
 
@@ -211,6 +217,30 @@ impl PlannerProvider for GeminiProvider {
                                 continue;
                             }
                             if let Ok(val) = serde_json::from_str::<Value>(&frame.data) {
+                                if let Some(err_obj) = val.get("error") {
+                                    let msg = err_obj
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .map_or_else(|| err_obj.to_string(), str::to_owned);
+                                    let status = err_obj
+                                        .get("code")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|c| u16::try_from(c).ok());
+                                    done = true;
+                                    let provider_err = match status {
+                                        Some(code) => ProviderError::HttpStatus {
+                                            status: code,
+                                            message: msg,
+                                        },
+                                        None => ProviderError::Transport(format!(
+                                            "gemini SSE error: {msg}"
+                                        )),
+                                    };
+                                    return Some((
+                                        Err(provider_err),
+                                        (sse, parser, queue, text, first_action, done),
+                                    ));
+                                }
                                 handle_gemini_chunk(
                                     &val,
                                     &mut parser,

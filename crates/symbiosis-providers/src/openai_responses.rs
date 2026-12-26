@@ -88,6 +88,7 @@ impl OpenAiResponsesProvider {
         for encrypted in &options.prior_encrypted_reasoning {
             input_items.push(json!({
                 "type": "reasoning",
+                "summary": [],
                 "encrypted_content": encrypted,
             }));
         }
@@ -121,8 +122,13 @@ impl OpenAiResponsesProvider {
             "input": input_items,
             "stream": true,
             "store": false,
-            "include": ["reasoning.encrypted_content"],
         });
+
+        if options.reasoning_effort != ReasoningEffort::None
+            || !options.prior_encrypted_reasoning.is_empty()
+        {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
 
         if options.reasoning_effort != ReasoningEffort::None {
             body["reasoning"] = json!({
@@ -188,6 +194,28 @@ impl PlannerProvider for OpenAiResponsesProvider {
                                 continue;
                             }
                             if let Ok(val) = serde_json::from_str::<Value>(&frame.data) {
+                                let kind = val
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    .or(frame.event.as_deref())
+                                    .unwrap_or_default();
+                                if matches!(kind, "response.failed" | "error")
+                                    || val.get("error").is_some_and(|e| !e.is_null())
+                                {
+                                    let msg = val
+                                        .pointer("/response/error/message")
+                                        .or_else(|| val.pointer("/error/message"))
+                                        .or_else(|| val.get("message"))
+                                        .and_then(Value::as_str)
+                                        .map_or_else(|| val.to_string(), str::to_owned);
+                                    done = true;
+                                    return Some((
+                                        Err(ProviderError::Transport(format!(
+                                            "openai responses SSE error ({kind}): {msg}"
+                                        ))),
+                                        (sse, parser, queue, text, first_action, done),
+                                    ));
+                                }
                                 handle_responses_event(
                                     frame.event.as_deref(),
                                     &val,

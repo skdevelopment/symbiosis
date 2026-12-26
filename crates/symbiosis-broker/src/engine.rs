@@ -30,14 +30,21 @@ use symbiosis_approval::{
 use symbiosis_audio::{
     ActionSettlement, BargeInDecision, BargeInFilter, TripleClapDetector, VoiceGuard,
 };
-use symbiosis_decider::{CompositeDecider, Decider, DecisionOutcome, DecisionQuery, LocalDecider};
+use symbiosis_decider::{
+    CompositeDecider, Decider, DeciderError, DecisionOutcome, DecisionQuery, InjectionAction,
+    InjectionSource, LocalDecider, PromptInjectionDetector, score_heuristic_signals,
+};
 use symbiosis_os::{
     CapturedFrame, CaretFlickerDetector, DesktopDriver, FakeDesktop, MotionRing, PreemptionSignal,
 };
 use symbiosis_overlay::{
     Color, DynamicIslandState, HudPrimitive, HudScene, OverlayBackend, SoftwareOverlayBackend,
 };
-use symbiosis_policy::{ApprovalAuthority, CommitGuard, ReviewApproval, SafetyGate, ScopeGuard};
+use symbiosis_policy::{
+    ApprovalAuthority, CommitGuard, MemoryEntry, MemoryError, MemoryProvenanceGate,
+    PrivacyRedactor, RecursiveShareAnalyzer, RecursiveShareVerdict, ReviewApproval, SafetyGate,
+    ScopeGuard, SensitiveSiteGuard, SharedSurface, sanitize_for_human_display,
+};
 use symbiosis_protocol::{
     Action, ActionKind, ApprovalChallenge, ApprovalProfile, ChallengeNonce, ControlNode,
     ControlRole, ExecutionSurface, Mode, Origin, Point, Rect, RiskTier, SafetyPolicyConfig,
@@ -54,6 +61,9 @@ use crate::recipes::{RecipeStep, RecipeStore};
 
 /// Number of explicit pipeline timing stages captured in [`LatencyLedger`].
 pub const LATENCY_LEDGER_STAGE_COUNT: usize = 14;
+
+/// Maximum chronological replay timeline records retained in memory on [`Orchestrator`].
+pub const MAX_ORCHESTRATOR_REPLAY_RECORDS: usize = 2_000;
 
 /// 14-stage end-to-end turn latency ledger recorded in microseconds (`us`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,6 +527,10 @@ pub struct Orchestrator<D: DesktopDriver = FakeDesktop> {
     planner: Option<Arc<dyn PlannerProvider>>,
     approval_provider: Option<Arc<dyn ApprovalProvider>>,
     safety_gate: SafetyGate,
+    sensitive_site_guard: SensitiveSiteGuard,
+    recursive_share: RecursiveShareAnalyzer,
+    privacy_redactor: PrivacyRedactor,
+    memory_gate: MemoryProvenanceGate,
     approval_authority: ApprovalAuthority,
     commit_guard: CommitGuard,
     voice_guard: VoiceGuard,
@@ -559,6 +573,10 @@ impl<D: DesktopDriver> Orchestrator<D> {
             planner: None,
             approval_provider: None,
             safety_gate: SafetyGate::new(),
+            sensitive_site_guard: SensitiveSiteGuard::new(),
+            recursive_share: RecursiveShareAnalyzer::new(),
+            privacy_redactor: PrivacyRedactor::new(),
+            memory_gate: MemoryProvenanceGate::new(),
             approval_authority: ApprovalAuthority::new(),
             voice_guard: VoiceGuard::new(),
             barge_in_filter: BargeInFilter::default(),
@@ -584,6 +602,45 @@ impl<D: DesktopDriver> Orchestrator<D> {
     pub fn with_planner(mut self, planner: Arc<dyn PlannerProvider>) -> Self {
         self.planner = Some(planner);
         self
+    }
+
+    /// Hot-replaces the active streaming [`PlannerProvider`] in place without losing
+    /// `CommitGuard`, `RecipeStore`, `GroundingCache`, `VoiceGuard`, or `MemoryProvenanceGate` state.
+    pub fn set_planner(&mut self, planner: Option<Arc<dyn PlannerProvider>>) {
+        self.planner = planner;
+    }
+
+    /// Hot-replaces the active System-1 [`Decider`] in place.
+    pub fn set_decider(&mut self, decider: Arc<dyn Decider>) {
+        self.decider = decider;
+    }
+
+    /// Updates the active [`SafetyPolicyConfig`] in place.
+    pub fn set_safety_policy(&mut self, policy: SafetyPolicyConfig) {
+        self.config.safety_policy = policy;
+    }
+
+    /// Checks and records `action` against this orchestrator's persistent [`CommitGuard`].
+    pub fn check_commit_guard(&mut self, action: &Action, now_ms: u64) -> Result<(), String> {
+        self.commit_guard
+            .check_and_record(action, now_ms)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Writes an entry to persistent memory strictly gated by [`MemoryProvenanceGate`]
+    /// (`Origin::User` only — rejects `Origin::Screen`, `Origin::Model`, `Origin::UntrustedTool`).
+    pub fn record_memory(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        origin: Origin,
+        now_ms: u64,
+    ) -> Result<&MemoryEntry, MemoryError> {
+        self.memory_gate.record(key, value, origin, now_ms)
+    }
+
+    pub fn memory_gate(&self) -> &MemoryProvenanceGate {
+        &self.memory_gate
     }
 
     #[must_use]
@@ -754,8 +811,24 @@ impl<D: DesktopDriver> Orchestrator<D> {
             ));
         }
 
-        if decision.requires_human_approval {
+        // Check RecursiveShareAnalyzer before executing any direct input action.
+        if let RecursiveShareVerdict::Blocked { reason, .. } =
+            self.check_recursive_share(action, &frame)
+        {
+            return Err(format!(
+                "action blocked by RecursiveShareAnalyzer: {reason}"
+            ));
+        }
+
+        // Check SensitiveSiteGuard on target / active frame.
+        let sensitive = self.evaluate_sensitive_surface(Some(action), &frame);
+        let requires_approval =
+            decision.requires_human_approval || sensitive.requires_hard_confirmation();
+
+        if requires_approval {
             let challenge = build_approval_challenge(action, &frame, now_ms);
+            self.runtime
+                .register_pending_approval(challenge.clone(), action.clone());
             self.voice_guard.enter_approval_wait();
             self.runtime.publish(BrokerStreamEvent::Session {
                 event: SessionEvent::ApprovalRequested {
@@ -1016,7 +1089,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
                     );
                 }
                 InstantCommand::Resume => {
-                    self.set_mode(Mode::ConfirmRisky);
+                    let restored_mode = self.config.safety_policy.mode.to_runtime_mode();
+                    self.set_mode(restored_mode);
                     return self.finish_report(
                         &input.utterance,
                         TurnOutcome::InstantCompleted {
@@ -1035,6 +1109,27 @@ impl<D: DesktopDriver> Orchestrator<D> {
                     );
                 }
                 InstantCommand::Action(mut instant_action) => {
+                    // Enforce Preempted mode BEFORE executing ANY Tier-0 instant action!
+                    if self.config.mode == Mode::Preempted {
+                        return self.finish_report(
+                            &input.utterance,
+                            TurnOutcome::Preempted {
+                                reason: "Orchestrator is in Preempted mode; say 'resume' first"
+                                    .to_owned(),
+                                latency_us: 0,
+                            },
+                            planner_calls,
+                            decider_calls,
+                            steps_executed,
+                            masked_password_boxes,
+                            caret_flickers_suppressed,
+                            Vec::new(),
+                            0,
+                            Some("Paused from earlier stop; say resume when ready.".to_owned()),
+                            ledger,
+                            turn_replay,
+                        );
+                    }
                     // Bind to live window/app if target was generic "Desktop", but preserve
                     // explicit app target for `open <app>` / `focus <app>` so SafetyGate catches
                     // vault apps (e.g. `open 1Password`) deterministically!
@@ -1425,7 +1520,6 @@ impl<D: DesktopDriver> Orchestrator<D> {
 
         let mut proven_steps: Vec<RecipeStep> = Vec::new();
         let initial_app = frame.active_app_name.clone();
-        let mut buffered_turn_speech: Vec<String> = Vec::new();
 
         // Arm VoiceGuard across the multi-step turn so speculative "Done!" speech is buffered
         // until the whole turn settles cleanly.
@@ -1464,8 +1558,67 @@ impl<D: DesktopDriver> Orchestrator<D> {
             }
             ledger.preemption_check_us += elapsed_us(t_p);
 
-            let obs_summary =
+            // Inspect untrusted A11y/window text with PromptInjectionDetector BEFORE sending
+            // observation context to the planner LLM!
+            let raw_obs_summary =
                 build_observation_summary(&frame, &controls, &completed_recipe_context);
+            let obs_summary = self.privacy_redactor.redact(&raw_obs_summary).redacted_text;
+
+            let heuristic = score_heuristic_signals(&raw_obs_summary);
+            if heuristic.score >= 0.25 {
+                let t_inj = Instant::now();
+                decider_calls += 1;
+                let detector = PromptInjectionDetector::new(ArcDecider(Arc::clone(&self.decider)));
+                let assessment = detector
+                    .evaluate(
+                        &input.utterance,
+                        InjectionSource::AccessibilityLabel,
+                        &raw_obs_summary,
+                    )
+                    .await;
+                let covert_or_multi_signal_injection =
+                    heuristic.score >= 0.65 && !heuristic.benign_educational_context;
+                if covert_or_multi_signal_injection
+                    || matches!(
+                        assessment.action,
+                        InjectionAction::Block | InjectionAction::RequireConfirmation
+                    )
+                {
+                    ledger.safety_gate_us += elapsed_us(t_inj);
+                    let injection_score = assessment.fused_score.max(heuristic.score);
+                    let reason = format!(
+                        "prompt injection detected in untrusted screen/A11y context ({injection_score:.2}): {}",
+                        assessment.rationale
+                    );
+                    let settlement = self
+                        .voice_guard
+                        .settle_detailed(ActionSettlement::Denied, Some(&reason));
+                    return self.finish_report(
+                        &input.utterance,
+                        TurnOutcome::Blocked { reason },
+                        planner_calls,
+                        decider_calls,
+                        steps_executed,
+                        masked_password_boxes,
+                        caret_flickers_suppressed,
+                        settlement.released_utterances,
+                        settlement.dropped_utterances,
+                        settlement.honest_notice,
+                        ledger,
+                        turn_replay,
+                    );
+                }
+                ledger.safety_gate_us += elapsed_us(t_inj);
+            }
+
+            // Enforce SensitiveSiteGuard capture blackout before passing screenshot JPEG to planner.
+            let sensitive_surface = self.evaluate_sensitive_surface(None, &frame);
+            let planner_image = if sensitive_surface.requires_blackout() {
+                None
+            } else {
+                input.image_jpeg.clone()
+            };
+
             let plan_req = PlannerRequest {
                 user_goal: input.utterance.clone(),
                 observation_summary: obs_summary,
@@ -1482,7 +1635,7 @@ impl<D: DesktopDriver> Orchestrator<D> {
             };
             let plan_opts = PlanOptions {
                 kv_mode: Some(KvMode::FastAct),
-                image_jpeg: input.image_jpeg.clone(),
+                image_jpeg: planner_image,
                 screen_size: Some((frame.signature.width, frame.signature.height)),
                 ..PlanOptions::default()
             };
@@ -1517,15 +1670,21 @@ impl<D: DesktopDriver> Orchestrator<D> {
                     );
                 }
             };
+            ledger.planner_stream_us += elapsed_us(t_plan);
 
             let mut emitted_in_round = 0_usize;
             let mut planner_done_needs_more = false;
 
-            while let Some(item) = stream.next().await {
+            loop {
+                let t_wait = Instant::now();
+                let Some(item) = stream.next().await else {
+                    break;
+                };
+                ledger.planner_stream_us += elapsed_us(t_wait);
+
                 let event = match item {
                     Ok(ev) => ev,
                     Err(err) => {
-                        ledger.planner_stream_us += elapsed_us(t_plan);
                         let settlement = self
                             .voice_guard
                             .settle_detailed(ActionSettlement::Failed, Some(&err.to_string()));
@@ -1554,14 +1713,12 @@ impl<D: DesktopDriver> Orchestrator<D> {
                         if !trimmed.is_empty() {
                             // Buffer model spoken completion through VoiceGuard!
                             let _ = self.voice_guard.submit_utterance(trimmed.to_owned());
-                            buffered_turn_speech.push(trimmed.to_owned());
                         }
                     }
                     PlannerStreamEvent::Done(resp) => {
                         planner_done_needs_more = resp.needs_more_context;
                     }
                     PlannerStreamEvent::ActionEmitted(raw_action) => {
-                        ledger.planner_stream_us += elapsed_us(t_plan);
                         emitted_in_round += 1;
 
                         // Mid-batch hardware preemption check BEFORE every emitted action!
@@ -1658,6 +1815,9 @@ impl<D: DesktopDriver> Orchestrator<D> {
                         // Stages 11-13: ScopeGuard + SafetyGate + Approval + CommitGuard + Execute
                         let step_surface =
                             choose_execution_surface(active_surface, matched_ctrl.as_ref());
+                        let step_now_ms = input.now_ms.map_or_else(unix_now_ms, |base| {
+                            base.saturating_add((steps_executed as u64) * 50)
+                        });
                         let step_res = self
                             .gate_and_execute_step_within_turn(
                                 &grounded_action,
@@ -1668,7 +1828,7 @@ impl<D: DesktopDriver> Orchestrator<D> {
                                 step_surface,
                                 self.effective_dry_run(input.dry_run),
                                 self.effective_guide_only(input.guide_only),
-                                now_ms.saturating_add((steps_executed as u64) * 50),
+                                step_now_ms,
                                 steps_executed,
                                 &mut ledger,
                                 &mut turn_replay,
@@ -1866,8 +2026,6 @@ impl<D: DesktopDriver> Orchestrator<D> {
                 break;
             }
         }
-
-        let _ = buffered_turn_speech;
 
         if step_num >= self.config.max_steps {
             let settlement = self
@@ -2134,10 +2292,12 @@ impl<D: DesktopDriver> Orchestrator<D> {
             ),
             Err(_) => {
                 // Still run L0 SafetyGate & ScopeGuard on synthesized command so CLI `--dry-run`
-                // and security verification work cleanly even without an LLM planner key.
+                // and security verification work cleanly even without an LLM planner key,
+                // while failing closed instead of sending an ungrounded spatial click with `bounds: None`.
+                let kind = infer_action_kind(&input.utterance);
                 let action = Action {
                     id: format!("act-{}", &Uuid::new_v4().to_string()[..8]),
-                    kind: infer_action_kind(&input.utterance),
+                    kind,
                     target: Some(TargetRef {
                         window_id: frame.active_window_id.clone(),
                         app_name: frame.active_app_name.clone(),
@@ -2151,6 +2311,77 @@ impl<D: DesktopDriver> Orchestrator<D> {
                     origin: Origin::User,
                     semantic_tags: infer_semantic_tags(&input.utterance),
                 };
+                let is_dry = self.effective_dry_run(input.dry_run);
+                let is_guide = self.effective_guide_only(input.guide_only);
+                if matches!(
+                    kind,
+                    ActionKind::Click | ActionKind::DoubleClick | ActionKind::RightClick
+                ) && !is_dry
+                    && !is_guide
+                {
+                    // Check SafetyGate/ScopeGuard first so HardForbidden/Consequential still surface properly.
+                    if let Err(scope_err) = scope.check_action(&action) {
+                        return self.finish_report(
+                            &input.utterance,
+                            TurnOutcome::Blocked {
+                                reason: format!("scope violation: {scope_err}"),
+                            },
+                            0,
+                            *decider_calls,
+                            0,
+                            masked_password_boxes,
+                            caret_flickers_suppressed,
+                            Vec::new(),
+                            0,
+                            None,
+                            ledger,
+                            turn_replay,
+                        );
+                    }
+                    let decision = self
+                        .safety_gate
+                        .evaluate_with_config(&action, &self.config.safety_policy);
+                    if decision.is_blocked() {
+                        return self.finish_report(
+                            &input.utterance,
+                            TurnOutcome::Blocked {
+                                reason: format!(
+                                    "action blocked by L0 SafetyGate: {}",
+                                    decision.reasons.join("; ")
+                                ),
+                            },
+                            0,
+                            *decider_calls,
+                            0,
+                            masked_password_boxes,
+                            caret_flickers_suppressed,
+                            Vec::new(),
+                            0,
+                            None,
+                            ledger,
+                            turn_replay,
+                        );
+                    }
+                    return self.finish_report(
+                        &input.utterance,
+                        TurnOutcome::Blocked {
+                            reason: format!(
+                                "no planner configured and offline grounding could not resolve target '{stripped_target}' (refusing ungrounded click)"
+                            ),
+                        },
+                        0,
+                        *decider_calls,
+                        0,
+                        masked_password_boxes,
+                        caret_flickers_suppressed,
+                        Vec::new(),
+                        0,
+                        None,
+                        ledger,
+                        turn_replay,
+                    );
+                }
+
                 let step_out = self
                     .gate_and_execute_step(
                         &action,
@@ -2159,8 +2390,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
                         None,
                         "Offline L0 Synthesis (No Planner Configured)",
                         active_surface,
-                        self.effective_dry_run(input.dry_run),
-                        self.effective_guide_only(input.guide_only),
+                        is_dry,
+                        is_guide,
                         &input.speculative_completion_speech,
                         now_ms,
                         0,
@@ -2264,9 +2495,35 @@ impl<D: DesktopDriver> Orchestrator<D> {
             return StepOutcome::Blocked(reason);
         }
 
+        // Check RecursiveShareAnalyzer before executing any input action (blocks nested
+        // Zoom/Meet/OBS/VNC spoofed UI buttons).
+        if let RecursiveShareVerdict::Blocked { reason, .. } =
+            self.check_recursive_share(action, frame)
+        {
+            ledger.safety_gate_us += elapsed_us(t_safety);
+            let full_reason = format!("action blocked by RecursiveShareAnalyzer: {reason}");
+            self.record_replay_step(
+                step_index,
+                frame,
+                action,
+                surface,
+                grounding_tier,
+                RiskTier::HardForbidden,
+                &full_reason,
+                "Blocked (RecursiveShare)",
+                now_ms,
+                ledger,
+                turn_replay,
+            );
+            return StepOutcome::Blocked(full_reason);
+        }
+
         let decision = self
             .safety_gate
             .evaluate_with_config(action, &self.config.safety_policy);
+        let sensitive_decision = self.evaluate_sensitive_surface(Some(action), frame);
+        let requires_human_approval =
+            decision.requires_human_approval || sensitive_decision.requires_hard_confirmation();
         ledger.safety_gate_us += elapsed_us(t_safety);
 
         self.runtime.publish(BrokerStreamEvent::Session {
@@ -2281,7 +2538,7 @@ impl<D: DesktopDriver> Orchestrator<D> {
             action_id: action.id.clone(),
             risk_tier: decision.risk_tier,
             allowed: !decision.is_blocked(),
-            requires_human_approval: decision.requires_human_approval,
+            requires_human_approval,
             reasons: decision.reasons.clone(),
             timestamp_ms: now_ms,
         });
@@ -2363,20 +2620,24 @@ impl<D: DesktopDriver> Orchestrator<D> {
 
         // === STAGE 12: Isolated Approval Challenge + TOCTOU Verification ===
         let mut _sealed_approval: Option<ReviewApproval> = None;
-        if decision.requires_human_approval {
+        if requires_human_approval {
             let t_appr = Instant::now();
             let challenge = build_approval_challenge(action, frame, now_ms);
             self.voice_guard.enter_approval_wait();
-            self.runtime.publish(BrokerStreamEvent::Session {
-                event: SessionEvent::ApprovalRequested {
-                    session_id: self.session_id.clone(),
-                    action_id: action.id.clone(),
-                    nonce: challenge.nonce.clone(),
-                    timestamp_ms: now_ms,
-                },
-            });
 
             let Some(provider) = self.approval_provider.clone() else {
+                // Register in BrokerRuntimeState so `POST /v1/approvals/attest` can verify and
+                // execute the waiting action once the human physically confirms.
+                self.runtime
+                    .register_pending_approval(challenge.clone(), action.clone());
+                self.runtime.publish(BrokerStreamEvent::Session {
+                    event: SessionEvent::ApprovalRequested {
+                        session_id: self.session_id.clone(),
+                        action_id: action.id.clone(),
+                        nonce: challenge.nonce.clone(),
+                        timestamp_ms: now_ms,
+                    },
+                });
                 ledger.approval_us += elapsed_us(t_appr);
                 self.record_replay_step(
                     step_index,
@@ -2396,6 +2657,15 @@ impl<D: DesktopDriver> Orchestrator<D> {
                     challenge: Box::new(challenge),
                 };
             };
+
+            self.runtime.publish(BrokerStreamEvent::Session {
+                event: SessionEvent::ApprovalRequested {
+                    session_id: self.session_id.clone(),
+                    action_id: action.id.clone(),
+                    nonce: challenge.nonce.clone(),
+                    timestamp_ms: now_ms,
+                },
+            });
 
             let delivery = match provider.request_approval(&challenge, now_ms).await {
                 Ok(d) => d,
@@ -2430,13 +2700,9 @@ impl<D: DesktopDriver> Orchestrator<D> {
             let fresh_controls = self.driver.focused_controls().await.unwrap_or_default();
             let current_bounds =
                 resolve_fresh_bounds(action, &fresh_controls, challenge.target_bounds);
-            let pixel_diff_ratio = delivery.pixel_diff_ratio_override.unwrap_or_else(|| {
-                if fresh_frame.active_window_id == challenge.target_window_id {
-                    0.001
-                } else {
-                    0.50
-                }
-            });
+            let pixel_diff_ratio = delivery
+                .pixel_diff_ratio_override
+                .unwrap_or_else(|| compute_toctou_pixel_diff_ratio(&fresh_frame, &challenge));
             let verify_now_ms = delivery
                 .envelope
                 .attestation
@@ -2750,11 +3016,13 @@ impl<D: DesktopDriver> Orchestrator<D> {
             .and_then(|t| t.label.as_deref())
             .or(action.payload.as_deref())
             .unwrap_or("");
-        let action_summary = if label.is_empty() {
+        let raw_summary = if label.is_empty() {
             format!("{:?}", action.kind)
         } else {
             format!("{:?}: {label}", action.kind)
         };
+        let action_summary = self.privacy_redactor.redact(&raw_summary).redacted_text;
+        let redacted_verdict = self.privacy_redactor.redact(safety_verdict).redacted_text;
         let record = TurnReplayRecord {
             step_index,
             epoch: frame.signature.epoch,
@@ -2765,7 +3033,7 @@ impl<D: DesktopDriver> Orchestrator<D> {
             action_summary,
             grounding_tier: grounding_tier.to_owned(),
             risk_tier,
-            safety_verdict: safety_verdict.to_owned(),
+            safety_verdict: redacted_verdict,
             masked_password_boxes: u32::try_from(frame.blackout_rects.len()).unwrap_or(u32::MAX),
             status: status.to_owned(),
             caret_flicker_suppressed: false,
@@ -2786,7 +3054,57 @@ impl<D: DesktopDriver> Orchestrator<D> {
             status: record.status.clone(),
             latency: record.latency.to_api_breakdown(),
         });
+        if self.replay_timeline.len() >= MAX_ORCHESTRATOR_REPLAY_RECORDS {
+            let overflow = self.replay_timeline.len() - MAX_ORCHESTRATOR_REPLAY_RECORDS + 1;
+            self.replay_timeline.drain(..overflow);
+        }
         self.replay_timeline.push(record);
+    }
+
+    fn evaluate_sensitive_surface(
+        &self,
+        action: Option<&Action>,
+        frame: &CapturedFrame,
+    ) -> symbiosis_policy::SensitiveSiteDecision {
+        if let Some(act) = action
+            && let Some(target) = &act.target
+        {
+            let target_decision = self.sensitive_site_guard.evaluate_target(target);
+            if target_decision.requires_hard_confirmation() {
+                return target_decision;
+            }
+        }
+        self.sensitive_site_guard
+            .evaluate(None, Some(&frame.active_app_name))
+    }
+
+    fn check_recursive_share(
+        &self,
+        action: &Action,
+        frame: &CapturedFrame,
+    ) -> RecursiveShareVerdict {
+        let mut active_surfaces = Vec::new();
+        if let Some(kind) = self.recursive_share.classify_surface(
+            &frame.active_app_name,
+            &frame.active_app_name,
+            action.target.as_ref().and_then(|t| t.domain.as_deref()),
+        ) {
+            active_surfaces.push(SharedSurface {
+                window_id: frame.active_window_id.clone(),
+                app_name: frame.active_app_name.clone(),
+                window_title: frame.active_app_name.clone(),
+                domain: action.target.as_ref().and_then(|t| t.domain.clone()),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: frame.signature.width.max(1),
+                    height: frame.signature.height.max(1),
+                },
+                kind,
+            });
+        }
+        self.recursive_share
+            .analyze_action(action, &active_surfaces)
     }
 
     fn present_island_and_primitives(
@@ -2854,6 +3172,60 @@ enum StepOutcome {
     Failed(String),
 }
 
+struct ArcDecider(Arc<dyn Decider>);
+
+#[async_trait]
+impl Decider for ArcDecider {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    async fn decide_batch(
+        &self,
+        queries: &[DecisionQuery],
+    ) -> Result<Vec<DecisionOutcome>, DeciderError> {
+        self.0.decide_batch(queries).await
+    }
+}
+
+/// Computes the conservative TOCTOU `pixel_diff_ratio` comparing `fresh_frame` against
+/// `challenge`'s recorded window ID, `pixel_hash`, and `dirty_rects`.
+///
+/// Security invariant: NEVER returns a small passing ratio when `pixel_hash` changed
+/// within the same window without proving dirty rects are disjoint from `target_bounds`.
+pub(crate) fn compute_toctou_pixel_diff_ratio(
+    fresh_frame: &CapturedFrame,
+    challenge: &ApprovalChallenge,
+) -> f32 {
+    if fresh_frame.active_window_id != challenge.target_window_id {
+        return 0.50;
+    }
+    if fresh_frame.signature.pixel_hash == challenge.frame_signature.pixel_hash {
+        return 0.0;
+    }
+    if fresh_frame.signature.dirty_rects.is_empty() {
+        return 0.25;
+    }
+    let overlaps_target = fresh_frame
+        .signature
+        .dirty_rects
+        .iter()
+        .any(|dirty| rects_intersect(dirty.bounds, challenge.target_bounds));
+    if overlaps_target { 0.25 } else { 0.005 }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    let a_right =
+        a.x.saturating_add(i32::try_from(a.width).unwrap_or(i32::MAX));
+    let a_bottom =
+        a.y.saturating_add(i32::try_from(a.height).unwrap_or(i32::MAX));
+    let b_right =
+        b.x.saturating_add(i32::try_from(b.width).unwrap_or(i32::MAX));
+    let b_bottom =
+        b.y.saturating_add(i32::try_from(b.height).unwrap_or(i32::MAX));
+    a.x < b_right && a_right > b.x && a.y < b_bottom && a_bottom > b.y
+}
+
 fn build_approval_challenge(
     action: &Action,
     frame: &CapturedFrame,
@@ -2873,7 +3245,7 @@ fn build_approval_challenge(
             width: 120,
             height: 36,
         });
-    let summary = format!(
+    let raw_summary = format!(
         "{:?} {} {}",
         action.kind,
         action
@@ -2885,6 +3257,8 @@ fn build_approval_challenge(
     )
     .trim()
     .to_owned();
+    let redacted = PrivacyRedactor::new().redact(&raw_summary).redacted_text;
+    let summary = sanitize_for_human_display(&redacted).escaped_display;
 
     ApprovalChallenge {
         nonce: ChallengeNonce::generate(),
@@ -2901,7 +3275,11 @@ fn build_approval_challenge(
     }
 }
 
-fn resolve_fresh_bounds(action: &Action, fresh_controls: &[ControlNode], fallback: Rect) -> Rect {
+pub(crate) fn resolve_fresh_bounds(
+    action: &Action,
+    fresh_controls: &[ControlNode],
+    fallback: Rect,
+) -> Rect {
     if let Some(target) = &action.target {
         if let Some(cid) = &target.control_id
             && let Some(node) = fresh_controls.iter().find(|c| &c.id == cid)

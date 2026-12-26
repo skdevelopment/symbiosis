@@ -364,7 +364,10 @@ impl GroundingFunnel {
         });
 
         // === TIER 0A: Explicit Ordinal Match ("first button", "2nd tab", "#3") ===
-        if let Some((ord_index, ord_role)) = parse_ordinal_query(&query_norm) {
+        // Parse `#N` from the raw query BEFORE `normalize_label` strips punctuation like `#`.
+        if let Some((ord_index, ord_role)) =
+            parse_ordinal_query(&req.query).or_else(|| parse_ordinal_query(&query_norm))
+        {
             let role_filter = ord_role.or(req.preferred_role);
             let filtered: Vec<&ControlNode> = eligible
                 .iter()
@@ -896,13 +899,14 @@ fn normalized_levenshtein_similarity(a: &str, b: &str) -> f32 {
     }
 }
 
-fn parse_ordinal_query(query_norm: &str) -> Option<(usize, Option<ControlRole>)> {
-    let tokens: Vec<&str> = query_norm.split_whitespace().collect();
+fn parse_ordinal_query(query_raw: &str) -> Option<(usize, Option<ControlRole>)> {
+    let lower = query_raw.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
     if tokens.is_empty() || tokens.len() > 3 {
         return None;
     }
 
-    let first = tokens[0];
+    let first = tokens[0].trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
     let ordinal = match first {
         "first" | "1st" => Some(0),
         "second" | "2nd" => Some(1),
@@ -920,16 +924,19 @@ fn parse_ordinal_query(query_norm: &str) -> Option<(usize, Option<ControlRole>)>
             .and_then(|n| n.checked_sub(1)),
     }?;
 
-    let role = tokens.get(1).and_then(|w| match *w {
-        "button" | "btn" => Some(ControlRole::Button),
-        "tab" => Some(ControlRole::Tab),
-        "link" => Some(ControlRole::Link),
-        "field" | "input" | "textbox" => Some(ControlRole::TextField),
-        "checkbox" => Some(ControlRole::CheckBox),
-        "item" | "row" => Some(ControlRole::ListItem),
-        "menu" | "menuitem" => Some(ControlRole::MenuItem),
-        _ => None,
-    });
+    let role = tokens
+        .get(1)
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .and_then(|w| match w {
+            "button" | "btn" => Some(ControlRole::Button),
+            "tab" => Some(ControlRole::Tab),
+            "link" => Some(ControlRole::Link),
+            "field" | "input" | "textbox" => Some(ControlRole::TextField),
+            "checkbox" => Some(ControlRole::CheckBox),
+            "item" | "row" => Some(ControlRole::ListItem),
+            "menu" | "menuitem" => Some(ControlRole::MenuItem),
+            _ => None,
+        });
 
     Some((ordinal, role))
 }

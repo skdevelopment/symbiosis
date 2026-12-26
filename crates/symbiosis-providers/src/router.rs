@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::{
     DEFAULT_SYSTEM_PROMPT, KvMode, PlanOptions, PlannerProvider, PlannerRequest, PlannerResponse,
-    PlannerStream, ProviderError, ProviderProfile, ReasoningEffort, TokenUsage,
+    PlannerStream, PlannerStreamEvent, ProviderError, ProviderProfile, ReasoningEffort, TokenUsage,
 };
 
 /// Micro-USD pricing per 1,000,000 tokens (`1 USD = 1_000_000 micro-USD`).
@@ -38,14 +39,16 @@ impl ModelPricing {
         }
     }
 
-    /// Computes cost in integer micro-USD (rounded up to nearest micro-USD when non-zero).
+    /// Computes cost in integer micro-USD (rounded up to nearest micro-USD when non-zero),
+    /// including separately billed reasoning/thought tokens at the output token rate.
     pub fn compute_micro_usd(self, usage: &TokenUsage) -> u64 {
         let cached = usage.cached_input_tokens.min(usage.input_tokens);
         let uncached = usage.input_tokens.saturating_sub(cached);
+        let billable_output = usage.output_tokens.saturating_add(usage.reasoning_tokens);
         let input_num = u128::from(uncached) * u128::from(self.input_micro_usd_per_million);
         let cached_num = u128::from(cached) * u128::from(self.cached_input_micro_usd_per_million);
         let output_num =
-            u128::from(usage.output_tokens) * u128::from(self.output_micro_usd_per_million);
+            u128::from(billable_output) * u128::from(self.output_micro_usd_per_million);
         let total_num = input_num + cached_num + output_num;
         let micro = total_num.div_ceil(1_000_000);
         u64::try_from(micro).unwrap_or(u64::MAX)
@@ -245,14 +248,18 @@ impl<P: PlannerProvider> PlannerProvider for DualModeKvRouter<P> {
     }
 }
 
-/// Ordered failover router that places failing providers into temporary cooldown and
-/// automatically fails over to the next healthy provider.
+/// Ordered failover router that places failing providers into temporary cooldown,
+/// automatically fails over to the next healthy provider, and taps `PlannerStreamEvent::Usage`
+/// into its [`SpendMeter`].
 pub struct CooldownRouter {
     providers: Vec<Arc<dyn PlannerProvider>>,
+    provider_pricing: Vec<ModelPricing>,
     cooldown: Duration,
     cooldown_until: Mutex<Vec<Option<Instant>>>,
     spend_meter: Arc<SpendMeter>,
 }
+
+const DEFAULT_ROUTER_PRICING: ModelPricing = ModelPricing::new(1_000_000, 100_000, 3_000_000);
 
 impl CooldownRouter {
     pub fn new(
@@ -265,8 +272,19 @@ impl CooldownRouter {
             ));
         }
         let n = providers.len();
+        let provider_pricing = providers
+            .iter()
+            .map(|p| {
+                if p.profile().is_local {
+                    ModelPricing::new(0, 0, 0)
+                } else {
+                    DEFAULT_ROUTER_PRICING
+                }
+            })
+            .collect();
         Ok(Self {
             providers,
+            provider_pricing,
             cooldown,
             cooldown_until: Mutex::new(vec![None; n]),
             spend_meter: Arc::new(SpendMeter::default()),
@@ -276,6 +294,18 @@ impl CooldownRouter {
     #[must_use]
     pub fn with_spend_meter(mut self, meter: Arc<SpendMeter>) -> Self {
         self.spend_meter = meter;
+        self
+    }
+
+    /// Overrides per-provider [`ModelPricing`] used to record `PlannerStreamEvent::Usage` into
+    /// [`Self::spend_meter`].
+    #[must_use]
+    pub fn with_provider_pricing(mut self, pricing: Vec<ModelPricing>) -> Self {
+        for (idx, p) in pricing.into_iter().enumerate() {
+            if let Some(slot) = self.provider_pricing.get_mut(idx) {
+                *slot = p;
+            }
+        }
         self
     }
 
@@ -375,8 +405,26 @@ impl PlannerProvider for CooldownRouter {
         let mut errors = Vec::new();
         for idx in candidates {
             let provider = Arc::clone(&self.providers[idx]);
+            let pricing = self
+                .provider_pricing
+                .get(idx)
+                .copied()
+                .unwrap_or(DEFAULT_ROUTER_PRICING);
             match provider.plan_stream_with_options(request, options).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    let meter = Arc::clone(&self.spend_meter);
+                    let tapped = stream.map(move |item| match item {
+                        Ok(PlannerStreamEvent::Usage(u)) => {
+                            if let Err(budget_err) = meter.record_usage(&u, pricing) {
+                                Err(budget_err)
+                            } else {
+                                Ok(PlannerStreamEvent::Usage(u))
+                            }
+                        }
+                        other => other,
+                    });
+                    return Ok(Box::pin(tapped));
+                }
                 Err(err) => {
                     self.mark_cooldown(idx);
                     errors.push(format!("{}: {err}", provider.profile().display_name));

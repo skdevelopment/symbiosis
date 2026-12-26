@@ -79,6 +79,9 @@ pub struct VoiceGuardSettlement {
     pub honest_notice: Option<String>,
 }
 
+/// Maximum number of buffered speculative assistant utterances retained while an action is pending.
+pub const MAX_BUFFERED_UTTERANCES: usize = 64;
+
 /// Buffers speculative assistant completion speech ("Done!", "Sent!") and TTS audio up to `2.5 s`
 /// while a desktop action is executing or awaiting confirmation.
 ///
@@ -89,7 +92,7 @@ pub struct VoiceGuardSettlement {
 #[derive(Debug, Clone)]
 pub struct VoiceGuard {
     state: ActionAudioState,
-    buffered_utterances: Vec<String>,
+    buffered_utterances: VecDeque<String>,
     buffered_audio: VecDeque<BufferedAudioChunk>,
     buffered_audio_ms: u32,
     max_buffer_duration_ms: u32,
@@ -109,7 +112,7 @@ impl VoiceGuard {
     pub fn new() -> Self {
         Self {
             state: ActionAudioState::Idle,
-            buffered_utterances: Vec::new(),
+            buffered_utterances: VecDeque::new(),
             buffered_audio: VecDeque::new(),
             buffered_audio_ms: 0,
             max_buffer_duration_ms: DEFAULT_MAX_BUFFER_DURATION_MS,
@@ -165,6 +168,13 @@ impl VoiceGuard {
         self.max_buffer_duration_ms
     }
 
+    fn push_bounded_utterance(&mut self, text: String) {
+        while self.buffered_utterances.len() >= MAX_BUFFERED_UTTERANCES {
+            self.buffered_utterances.pop_front();
+        }
+        self.buffered_utterances.push_back(text);
+    }
+
     /// Accepts an assistant utterance. Returns `Some(text)` if it may be spoken immediately,
     /// or `None` if it is held in the gate until the active action settles.
     pub fn submit_utterance(&mut self, text: impl Into<String>) -> Option<String> {
@@ -172,7 +182,7 @@ impl VoiceGuard {
         match self.state {
             ActionAudioState::Idle => Some(text),
             ActionAudioState::Executing | ActionAudioState::AwaitingApproval => {
-                self.buffered_utterances.push(text);
+                self.push_bounded_utterance(text);
                 None
             }
         }
@@ -183,8 +193,8 @@ impl VoiceGuard {
     /// - When [`ActionAudioState::Idle`]: returns the chunk immediately (with `0.15x` overlap
     ///   ducking applied if [`Self::is_user_overlapping`] is true).
     /// - When [`ActionAudioState::Executing`] or [`ActionAudioState::AwaitingApproval`]: buffers
-    ///   the chunk up to [`Self::max_buffer_duration_ms`] (`2.5 s`), evicting oldest chunks if
-    ///   necessary to keep latency bounded, and returns `None`.
+    ///   the chunk up to [`Self::max_buffer_duration_ms`] (`2.5 s`), evicting oldest chunks (and
+    ///   matching transcripts) if necessary to keep latency bounded, and returns `None`.
     pub fn submit_audio_chunk(
         &mut self,
         mut chunk: BufferedAudioChunk,
@@ -197,10 +207,11 @@ impl VoiceGuard {
                 Some(chunk)
             }
             ActionAudioState::Executing | ActionAudioState::AwaitingApproval => {
-                if let Some(ref text) = chunk.transcript {
-                    self.buffered_utterances.push(text.clone());
+                // Reject single chunks exceeding the buffer cap BEFORE evicting valid audio!
+                if chunk.duration_ms > self.max_buffer_duration_ms {
+                    return None;
                 }
-                // Enforce 2.5 s buffer cap by evicting oldest buffered audio.
+                // Enforce 2.5 s buffer cap by evicting oldest buffered audio & matching transcripts.
                 while self.buffered_audio_ms.saturating_add(chunk.duration_ms)
                     > self.max_buffer_duration_ms
                 {
@@ -209,12 +220,20 @@ impl VoiceGuard {
                     };
                     self.buffered_audio_ms =
                         self.buffered_audio_ms.saturating_sub(evicted.duration_ms);
+                    if let Some(evicted_tx) = evicted.transcript
+                        && let Some(pos) = self
+                            .buffered_utterances
+                            .iter()
+                            .position(|u| u == &evicted_tx)
+                    {
+                        self.buffered_utterances.remove(pos);
+                    }
                 }
-                if chunk.duration_ms <= self.max_buffer_duration_ms {
-                    self.buffered_audio_ms =
-                        self.buffered_audio_ms.saturating_add(chunk.duration_ms);
-                    self.buffered_audio.push_back(chunk);
+                if let Some(ref text) = chunk.transcript {
+                    self.push_bounded_utterance(text.clone());
                 }
+                self.buffered_audio_ms = self.buffered_audio_ms.saturating_add(chunk.duration_ms);
+                self.buffered_audio.push_back(chunk);
                 None
             }
         }
@@ -236,7 +255,7 @@ impl VoiceGuard {
         self.state = ActionAudioState::Idle;
         match outcome {
             ActionSettlement::Succeeded => {
-                let released_utterances = std::mem::take(&mut self.buffered_utterances);
+                let released_utterances: Vec<String> = self.buffered_utterances.drain(..).collect();
                 let mut released_audio: Vec<BufferedAudioChunk> =
                     self.buffered_audio.drain(..).collect();
                 self.buffered_audio_ms = 0;
