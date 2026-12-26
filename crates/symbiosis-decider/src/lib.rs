@@ -5,6 +5,7 @@
 pub mod clients;
 pub mod codecs;
 pub mod http;
+pub mod injection;
 pub mod wrappers;
 
 use async_trait::async_trait;
@@ -19,6 +20,11 @@ pub use codecs::{
     GeminiDecision2Codec, OllamaLogprobsCodec, OpenAiDecisionsCodec, SystemOneJevCodec,
 };
 pub use http::{ApiSecret, DeciderHttpConfig, DeciderHttpPool};
+pub use injection::{
+    DEFAULT_HARD_BLOCK_THRESHOLD, DEFAULT_INJECTION_THRESHOLD, HeuristicAssessment,
+    InjectionAction, InjectionAssessment, InjectionSource, PromptInjectionDetector,
+    score_heuristic_signals,
+};
 pub use wrappers::{
     BiasCancelingDecider, CompositeDecider, DEFAULT_DECIDER_TIMEOUT_MS,
     DEFAULT_MAX_BIAS_DISAGREEMENT, FailClosedDecider,
