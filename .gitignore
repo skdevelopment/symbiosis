@@ -1,0 +1,37 @@
+# Rust
+/target
+**/target/
+Cargo.lock
+
+# Keep Cargo.lock only for standalone binary packages if desired later;
+# workspace library/dev scaffold ignores root lockfile or tracks it intentionally.
+# Uncomment if committing workspace Cargo.lock:
+# !Cargo.lock
+
+# Node / Tauri Frontend
+node_modules/
+**/node_modules/
+apps/desktop/dist/
+apps/desktop/dist-ssr/
+apps/desktop/.vite/
+*.local
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Logs & runtime state
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+.env
+.env.*
+!.env.example
