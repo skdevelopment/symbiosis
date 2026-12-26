@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { ApprovalPopupWindow } from "./components/ApprovalPopupWindow";
 import { DynamicIslandWindow } from "./components/DynamicIslandWindow";
 import { FloatingIslandPreview } from "./components/FloatingIslandPreview";
 import { LiveCommandPanel, type StreamFeedItem } from "./components/LiveCommandPanel";
@@ -17,30 +18,58 @@ import { StudioConsole } from "./components/StudioConsole";
 import { brokerClient, isTauriRuntime } from "./lib/brokerClient";
 import { buildThemeCssVars, fromWireThemeSpec, presetById, resolveIsLight } from "./theme";
 import type {
+  ActiveApprovalPayload,
+  ApprovalCategory,
   CapabilitiesView,
   CreateWorkflowRequest,
   ExecutionSurface,
   OnboardingState,
   OperatingMode,
+  PendingApprovalView,
   PendingApprovalsResponse,
+  ProviderAccountKind,
+  ProviderAccountsReport,
   ProvidersResponse,
   ReplayResponse,
+  ResolveApprovalResult,
+  SafetySettings,
+  SafetySettingsPatch,
+  SaveSecretResponse,
   SessionCommandResponse,
   SessionSpend,
   StudioTab,
   ThemeSpec,
   UpdateProvidersRequest,
+  VoiceBridgeState,
+  VoiceEngineMode,
+  VoiceTriggerMode,
   WireThemeSpec,
   WorkflowDefinition,
 } from "./types";
 
-function detectHashWindowRoute(): "studio" | "island" {
+function detectHashWindowRoute(): "studio" | "island" | "approval" {
   if (typeof window === "undefined") return "studio";
-  return window.location.hash.toLowerCase().startsWith("#island") ? "island" : "studio";
+  const hash = window.location.hash.toLowerCase();
+  if (hash.startsWith("#approval")) return "approval";
+  if (hash.startsWith("#island")) return "island";
+  return "studio";
+}
+
+function inferCategoryFromSummary(summary: string): ApprovalCategory {
+  const lower = summary.toLowerCase();
+  if (lower.includes("delete") || lower.includes("rm ")) return "DELETE";
+  if (lower.includes("pay") || lower.includes("wire") || lower.includes("invoice")) return "PAY";
+  if (lower.includes("shell") || lower.includes("sudo") || lower.includes("terminal"))
+    return "SHELL";
+  if (lower.includes("password") || lower.includes("keychain") || lower.includes("credential"))
+    return "CREDENTIALS";
+  return "SEND";
 }
 
 export function App() {
-  const [windowRoute, setWindowRoute] = useState<"studio" | "island">(detectHashWindowRoute);
+  const [windowRoute, setWindowRoute] = useState<"studio" | "island" | "approval">(
+    detectHashWindowRoute
+  );
   const [viewMode, setViewMode] = useState<"studio" | "island">("studio");
   const [nativeIslandVisible, setNativeIslandVisible] = useState(false);
   const [activeTab, setActiveTab] = useState<StudioTab>("overview");
@@ -50,11 +79,19 @@ export function App() {
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(
     () => detectHashWindowRoute() === "studio" && !loadOnboardingState().completed
   );
-  const [mode, setMode] = useState<OperatingMode>("confirm_risky");
+  const [mode, setMode] = useState<OperatingMode>("hands_free_auto");
   const [surface, setSurface] = useState<ExecutionSurface>("foreground_primary");
-  const [voiceListening, setVoiceListening] = useState(true);
-  const [waveformBars, setWaveformBars] = useState<number[]>([18, 42, 74, 56, 30, 62, 48, 22]);
-  const [statusText, setStatusText] = useState("Ready · Foreground Voice");
+  const [voiceState, setVoiceState] = useState<VoiceBridgeState>({
+    listening: false,
+    voice_mode: "local_whisper",
+    trigger_mode: "push_to_talk",
+    status: "Click mic or press Alt+Space to talk",
+    last_transcript: null,
+  });
+  const [waveformBars, setWaveformBars] = useState<number[]>([
+    16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18,
+  ]);
+  const [statusText, setStatusText] = useState("Click mic or press Alt+Space to talk");
   const [theme, setTheme] = useState<ThemeSpec>(() => presetById("obsidian_glass"));
   const [liveBroker, setLiveBroker] = useState(false);
   const [brokerPort, setBrokerPort] = useState<number | null>(null);
@@ -77,12 +114,33 @@ export function App() {
     },
     providers: [],
   });
+  const [accounts, setAccounts] = useState<ProviderAccountsReport>({
+    active_account_id: null,
+    source: "local_probe",
+    accounts: [],
+  });
+  const [savedSecrets, setSavedSecrets] = useState<Record<string, string>>({});
+  const [safetySettings, setSafetySettings] = useState<SafetySettings>({
+    mode: "hands_free_auto",
+    confirm_outbound_messages: false,
+    confirm_new_recipients: true,
+    confirm_system_settings: false,
+    locked_protections: {
+      delete: true,
+      pay: true,
+      shell: true,
+      credentials: true,
+    },
+  });
   const [approvals, setApprovals] = useState<PendingApprovalsResponse>({
     pending: [],
     api_approval_supported: false,
     security_notice:
-      "Approvals are structurally read-only over HTTP/API and require physical confirmation in isolated symbiosis-approval.",
+      "Approvals require physical confirmation inside the capture-excluded Approval Popup.",
   });
+  const [activeApproval, setActiveApproval] = useState<ActiveApprovalPayload | null>(null);
+  const [lastApprovalResolution, setLastApprovalResolution] =
+    useState<ResolveApprovalResult | null>(null);
 
   const pushStreamEvent = (
     kind: string,
@@ -106,7 +164,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (windowRoute === "island") {
+    if (windowRoute === "island" || windowRoute === "approval") {
       document.body.classList.add("island-transparent");
     } else {
       document.body.classList.remove("island-transparent");
@@ -116,21 +174,25 @@ export function App() {
 
   useEffect(() => {
     let unsubscribe = () => {};
-    let unlistenTheme: (() => void) | null = null;
-    let unlistenStop: (() => void) | null = null;
-    let unlistenMode: (() => void) | null = null;
-    let unlistenSummon: (() => void) | null = null;
-    let unlistenVisibility: (() => void) | null = null;
+    const unlisteners: (() => void)[] = [];
     let cancelled = false;
 
     void (async () => {
-      const snapshot = await brokerClient.connect();
+      const [snapshot, accs, safety, pendingActive] = await Promise.all([
+        brokerClient.connect(),
+        brokerClient.listProviderAccounts(),
+        brokerClient.getSafetySettings(),
+        brokerClient.getActiveApproval(),
+      ]);
       if (cancelled) return;
       setLiveBroker(snapshot.live);
       setBrokerPort(snapshot.connection?.port ?? null);
-      setMode(snapshot.status.mode);
+      setMode(safety.mode ?? snapshot.status.mode);
       setSurface(snapshot.status.surface);
-      setVoiceListening(snapshot.status.voice.listening);
+      setVoiceState((prev) => ({
+        ...prev,
+        listening: snapshot.status.voice.listening,
+      }));
       setWaveformBars(snapshot.status.dynamic_island.waveform_bars);
       setStatusText(snapshot.status.dynamic_island.status_text);
       setTheme((prev) => fromWireThemeSpec(snapshot.status.theme, prev.secondaryHex));
@@ -140,42 +202,92 @@ export function App() {
       setReplay(snapshot.replay);
       setWorkflows(snapshot.workflows);
       setApprovals(snapshot.approvals);
+      setAccounts(accs);
+      setSafetySettings(safety);
+      if (pendingActive) setActiveApproval(pendingActive);
+
       pushStreamEvent(
         "connected",
         snapshot.live
           ? `Connected to loopback broker on 127.0.0.1:${snapshot.connection?.port ?? 47777}`
-          : "Standalone Liquid Glass preview stream active",
+          : "Standalone Liquid Glass preview active",
         "accent"
       );
 
       if (isTauriRuntime()) {
         try {
-          unlistenTheme = await listen<WireThemeSpec>("symbiosis:theme-updated", (event) => {
-            setTheme((prev) => fromWireThemeSpec(event.payload, prev.secondaryHex));
-          });
-          unlistenStop = await listen<boolean>("symbiosis:emergency-stop", () => {
-            setMode("preempted");
-            setVoiceListening(false);
-            setStatusText("Preempted · Emergency Stop");
-          });
-          unlistenMode = await listen<OperatingMode>("symbiosis:mode-changed", (event) => {
-            setMode(event.payload);
-            setStatusText(`Mode switched to ${event.payload.replace("_", " ")}`);
-          });
-          unlistenSummon = await listen<{ start_listening?: boolean }>(
-            "symbiosis:island-summon",
-            (event) => {
-              if (event.payload?.start_listening) {
-                setVoiceListening(true);
-                setStatusText("Listening · Summoned via Alt+Space");
-              }
-            }
+          unlisteners.push(
+            await listen<WireThemeSpec>("symbiosis:theme-updated", (event) => {
+              setTheme((prev) => fromWireThemeSpec(event.payload, prev.secondaryHex));
+            })
           );
-          unlistenVisibility = await listen<boolean>(
-            "symbiosis:island-visibility",
-            (event) => {
+          unlisteners.push(
+            await listen<boolean>("symbiosis:emergency-stop", () => {
+              setMode("preempted");
+              setVoiceState((prev) => ({ ...prev, listening: false }));
+              setStatusText("Stopped · Emergency Stop");
+            })
+          );
+          unlisteners.push(
+            await listen<OperatingMode>("symbiosis:mode-changed", (event) => {
+              setMode(event.payload);
+              setSafetySettings((prev) => ({ ...prev, mode: event.payload }));
+              setStatusText(`Mode switched to ${event.payload.replace(/_/g, " ")}`);
+            })
+          );
+          unlisteners.push(
+            await listen<{ start_listening?: boolean }>(
+              "symbiosis:island-summon",
+              (event) => {
+                if (event.payload?.start_listening) {
+                  setVoiceState((prev) => ({
+                    ...prev,
+                    listening: true,
+                    status: "Listening...",
+                  }));
+                  setStatusText("Listening...");
+                }
+              }
+            )
+          );
+          unlisteners.push(
+            await listen<boolean>("symbiosis:island-visibility", (event) => {
               setNativeIslandVisible(Boolean(event.payload));
-            }
+            })
+          );
+          unlisteners.push(
+            await listen<ActiveApprovalPayload>("symbiosis:approval-challenge", (event) => {
+              setActiveApproval(event.payload);
+            })
+          );
+          unlisteners.push(
+            await listen<ResolveApprovalResult>("symbiosis:approval-resolved", (event) => {
+              setActiveApproval(null);
+              setLastApprovalResolution(event.payload);
+              pushStreamEvent(
+                "approval",
+                event.payload.message,
+                event.payload.approved ? "accent" : "warn"
+              );
+              void brokerClient.fetchPendingApprovals().then(setApprovals);
+            })
+          );
+          unlisteners.push(
+            await listen<SafetySettings>("symbiosis:safety-updated", (event) => {
+              setSafetySettings(event.payload);
+              setMode(event.payload.mode);
+            })
+          );
+          unlisteners.push(
+            await listen<VoiceBridgeState>("symbiosis:voice-updated", (event) => {
+              setVoiceState(event.payload);
+              setStatusText(event.payload.status);
+            })
+          );
+          unlisteners.push(
+            await listen<ProviderAccountsReport>("symbiosis:account-changed", (event) => {
+              setAccounts(event.payload);
+            })
           );
         } catch {
           // ignore if Tauri event plugin is unavailable
@@ -185,11 +297,11 @@ export function App() {
       unsubscribe = brokerClient.subscribeEvents((evt) => {
         if (evt.stream_event === "waveform") {
           setWaveformBars(evt.levels);
-          setVoiceListening(evt.voice_active);
+          setVoiceState((prev) => ({ ...prev, listening: evt.voice_active }));
         } else if (evt.stream_event === "island_updated") {
           setMode(evt.island.mode);
           setSurface(evt.island.surface);
-          setVoiceListening(evt.island.voice_active);
+          setVoiceState((prev) => ({ ...prev, listening: evt.island.voice_active }));
           setWaveformBars(evt.island.waveform_bars);
           setStatusText(evt.island.status_text);
           pushStreamEvent(
@@ -218,11 +330,7 @@ export function App() {
     return () => {
       cancelled = true;
       unsubscribe();
-      if (unlistenTheme) unlistenTheme();
-      if (unlistenStop) unlistenStop();
-      if (unlistenMode) unlistenMode();
-      if (unlistenSummon) unlistenSummon();
-      if (unlistenVisibility) unlistenVisibility();
+      for (const unlisten of unlisteners) unlisten();
     };
   }, []);
 
@@ -234,9 +342,104 @@ export function App() {
     void brokerClient.saveTheme(next);
   };
 
+  const handleToggleVoice = () => {
+    void (async () => {
+      const next = voiceState.listening
+        ? await brokerClient.voiceStop()
+        : await brokerClient.voiceStart(voiceState.voice_mode, voiceState.trigger_mode);
+      setVoiceState(next);
+      setStatusText(next.status);
+    })();
+  };
+
+  const handleSetVoiceMode = async (
+    engine: VoiceEngineMode,
+    triggerMode?: VoiceTriggerMode
+  ) => {
+    const next = await brokerClient.setVoiceMode(engine, triggerMode);
+    setVoiceState(next);
+    pushStreamEvent("voice", `Voice set to ${engine} (${next.trigger_mode})`, "accent");
+  };
+
   const handleSaveProviders = async (update: UpdateProvidersRequest) => {
     const saved = await brokerClient.saveProviders(update);
     setProviders(saved);
+  };
+
+  const handleSelectAccount = async (
+    accountId: ProviderAccountKind,
+    tosOptIn?: boolean
+  ) => {
+    const report = await brokerClient.selectProviderAccount(accountId, tosOptIn);
+    setAccounts(report);
+    pushStreamEvent("account", `Active provider account: ${accountId}`, "accent");
+  };
+
+  const handleRefreshAccounts = async () => {
+    const report = await brokerClient.listProviderAccounts();
+    setAccounts(report);
+  };
+
+  const handleSaveSecret = async (
+    provider: string,
+    secret: string
+  ): Promise<SaveSecretResponse> => {
+    const resp = await brokerClient.saveProviderSecret(provider, secret);
+    setSavedSecrets((prev) => ({ ...prev, [provider]: resp.masked }));
+    pushStreamEvent("secret", `Saved ${provider} key (${resp.masked}) to OS Keychain`, "accent");
+    return resp;
+  };
+
+  const handleUpdateSafetySettings = async (patch: SafetySettingsPatch) => {
+    const updated = await brokerClient.updateSafetySettings(patch);
+    setSafetySettings(updated);
+    setMode(updated.mode);
+    pushStreamEvent("safety", `Safety mode: ${updated.mode}`, "accent");
+  };
+
+  const handleTriggerTestApproval = async (category: ApprovalCategory) => {
+    const challenge = await brokerClient.triggerTestApproval(category);
+    if (!isTauriRuntime()) {
+      setActiveApproval(challenge);
+    }
+    pushStreamEvent("approval", `Opened test Approval Popup (${category})`, "warn");
+  };
+
+  const handleOpenPendingApproval = async (item: PendingApprovalView) => {
+    const challenge = await brokerClient.openApprovalPopup({
+      action_id: item.action_id,
+      category: inferCategoryFromSummary(item.summary),
+      summary: item.summary,
+      target_app: item.target_window_id.replace(/^win-/, ""),
+      target_window_id: item.target_window_id,
+      requires_scroll: item.requires_scroll,
+      require_f8_2fa: item.require_f8_2fa,
+      is_test: false,
+    });
+    if (!isTauriRuntime()) {
+      setActiveApproval(challenge);
+    }
+  };
+
+  const handleResolveApproval = async (
+    challengeId: string,
+    approved: boolean,
+    dwellMs: number,
+    viaF8: boolean,
+    scrolledToEnd: boolean
+  ): Promise<ResolveApprovalResult> => {
+    const res = await brokerClient.resolveApprovalPhysical(
+      challengeId,
+      approved,
+      dwellMs,
+      viaF8,
+      scrolledToEnd
+    );
+    setActiveApproval(null);
+    setLastApprovalResolution(res);
+    setApprovals(await brokerClient.fetchPendingApprovals());
+    pushStreamEvent("approval", res.message, res.approved ? "accent" : "warn");
+    return res;
   };
 
   const handleCreateWorkflow = async (req: CreateWorkflowRequest) => {
@@ -248,6 +451,7 @@ export function App() {
     text: string,
     targetApp?: string
   ): Promise<SessionCommandResponse> => {
+    setVoiceState((prev) => ({ ...prev, last_transcript: text }));
     const res = await brokerClient.submitCommand(text, targetApp, surface);
     setStatusText(res.verdict);
     const [nextReplay, nextApprovals] = await Promise.all([
@@ -256,7 +460,21 @@ export function App() {
     ]);
     setReplay(nextReplay);
     setApprovals(nextApprovals);
+
+    // Automatically pop the isolated Approval Popup when a pending approval arrives!
+    if (res.requires_human_approval) {
+      const pendingItem =
+        nextApprovals.pending.find((p) => p.action_id === res.action_id) ??
+        nextApprovals.pending[nextApprovals.pending.length - 1];
+      if (pendingItem) {
+        await handleOpenPendingApproval(pendingItem);
+      }
+    }
     return res;
+  };
+
+  const handleSubmitVoiceTranscript = async (transcript: string) => {
+    await handleSubmitCommand(transcript, "Desktop");
   };
 
   const handleTriggerWorkflow = async (wf: WorkflowDefinition) => {
@@ -267,8 +485,12 @@ export function App() {
     void (async () => {
       const stop = await brokerClient.emergencyStop();
       setMode(stop.mode);
-      setVoiceListening(false);
-      setStatusText(`Preempted · Emergency Stop (${stop.latency_us}µs)`);
+      setVoiceState((prev) => ({
+        ...prev,
+        listening: false,
+        status: "Stopped · Emergency Stop",
+      }));
+      setStatusText(`Stopped · Emergency Stop (${stop.latency_us}µs)`);
       pushStreamEvent("stop", `Emergency stop triggered (${stop.latency_us}µs)`, "danger");
       const nextReplay = await brokerClient.fetchReplay();
       setReplay(nextReplay);
@@ -289,6 +511,7 @@ export function App() {
     setOnboardingOpen(false);
     setMode(result.operatingMode);
     handleThemeChange(chosenTheme);
+    void handleUpdateSafetySettings({ mode: result.operatingMode });
     void handleSaveProviders({
       active_planner: result.plannerKind,
       active_decider: result.deciderTier,
@@ -301,19 +524,43 @@ export function App() {
     );
   };
 
-  // Dedicated second Tauri window route (`index.html#island`): transparent always-on-top Liquid Glass pill.
+  // Dedicated Capture-Excluded Approval Popup Window Route (`index.html#approval`).
+  if (windowRoute === "approval") {
+    return (
+      <div style={themeVars}>
+        <ApprovalPopupWindow
+          challenge={activeApproval}
+          onResolve={handleResolveApproval}
+          framelessWindow
+        />
+      </div>
+    );
+  }
+
+  // Dedicated Floating Dynamic Island Window Route (`index.html#island`).
   if (windowRoute === "island") {
     return (
       <div style={themeVars} className={isLight ? "text-slate-900" : "text-zinc-100"}>
         <DynamicIslandWindow
           mode={mode}
-          onModeChange={setMode}
-          voiceListening={voiceListening}
-          onToggleVoice={() => setVoiceListening((v) => !v)}
+          onModeChange={(nextMode) => {
+            setMode(nextMode);
+            void handleUpdateSafetySettings({ mode: nextMode });
+          }}
+          voiceListening={voiceState.listening}
+          onToggleVoice={handleToggleVoice}
+          voiceMode={voiceState.voice_mode}
+          onVoiceModeChange={(nextEngine) => void handleSetVoiceMode(nextEngine)}
           surface={surface}
           waveformBars={waveformBars}
           statusText={statusText}
+          lastTranscript={voiceState.last_transcript}
           pendingApprovalCount={approvals.pending.length}
+          onOpenApprovalPopup={() => {
+            if (approvals.pending[0]) {
+              void handleOpenPendingApproval(approvals.pending[0]);
+            }
+          }}
           onSubmitCommand={async (text) => handleSubmitCommand(text)}
           onEmergencyStop={handleEmergencyStop}
           framelessWindow
@@ -454,8 +701,11 @@ export function App() {
             onModeChange={setMode}
             surface={surface}
             onSurfaceChange={setSurface}
-            voiceListening={voiceListening}
-            onToggleVoice={() => setVoiceListening((v) => !v)}
+            voiceListening={voiceState.listening}
+            onToggleVoice={handleToggleVoice}
+            voiceState={voiceState}
+            onSetVoiceMode={handleSetVoiceMode}
+            onSubmitVoiceTranscript={handleSubmitVoiceTranscript}
             waveformBars={waveformBars}
             statusText={statusText}
             capabilities={capabilities}
@@ -463,6 +713,16 @@ export function App() {
             replay={replay}
             workflows={workflows}
             providers={providers}
+            accounts={accounts}
+            savedSecrets={savedSecrets}
+            onSelectAccount={handleSelectAccount}
+            onRefreshAccounts={handleRefreshAccounts}
+            onSaveSecret={handleSaveSecret}
+            safetySettings={safetySettings}
+            onUpdateSafetySettings={handleUpdateSafetySettings}
+            onTriggerTestApproval={handleTriggerTestApproval}
+            onOpenPendingApproval={handleOpenPendingApproval}
+            lastApprovalResolution={lastApprovalResolution}
             approvals={approvals}
             recentEvents={recentEvents}
             theme={theme}
@@ -481,13 +741,24 @@ export function App() {
           <div className="space-y-6">
             <DynamicIslandWindow
               mode={mode}
-              onModeChange={setMode}
-              voiceListening={voiceListening}
-              onToggleVoice={() => setVoiceListening((v) => !v)}
+              onModeChange={(nextMode) => {
+                setMode(nextMode);
+                void handleUpdateSafetySettings({ mode: nextMode });
+              }}
+              voiceListening={voiceState.listening}
+              onToggleVoice={handleToggleVoice}
+              voiceMode={voiceState.voice_mode}
+              onVoiceModeChange={(nextEngine) => void handleSetVoiceMode(nextEngine)}
               surface={surface}
               waveformBars={waveformBars}
               statusText={statusText}
+              lastTranscript={voiceState.last_transcript}
               pendingApprovalCount={approvals.pending.length}
+              onOpenApprovalPopup={() => {
+                if (approvals.pending[0]) {
+                  void handleOpenPendingApproval(approvals.pending[0]);
+                }
+              }}
               onSubmitCommand={async (text) => handleSubmitCommand(text)}
               onEmergencyStop={handleEmergencyStop}
               framelessWindow={false}
@@ -496,8 +767,8 @@ export function App() {
             <FloatingIslandPreview
               mode={mode}
               onModeChange={setMode}
-              voiceListening={voiceListening}
-              onToggleVoice={() => setVoiceListening((v) => !v)}
+              voiceListening={voiceState.listening}
+              onToggleVoice={handleToggleVoice}
               surface={surface}
               waveformBars={waveformBars}
               statusText={statusText}
@@ -510,13 +781,19 @@ export function App() {
             <div className="mx-auto max-w-4xl">
               <LiveCommandPanel
                 mode={mode}
-                onModeChange={setMode}
-                voiceListening={voiceListening}
-                onToggleVoice={() => setVoiceListening((v) => !v)}
+                onModeChange={(nextMode) => {
+                  setMode(nextMode);
+                  void handleUpdateSafetySettings({ mode: nextMode });
+                }}
+                voiceListening={voiceState.listening}
+                onToggleVoice={handleToggleVoice}
+                voiceMode={voiceState.voice_mode}
+                lastTranscript={voiceState.last_transcript}
                 waveformBars={waveformBars}
                 statusText={statusText}
                 liveBroker={liveBroker}
                 recentEvents={recentEvents}
+                recentSteps={replay.steps}
                 onSubmitCommand={handleSubmitCommand}
                 onEmergencyStop={handleEmergencyStop}
                 isLight={isLight}
@@ -525,6 +802,17 @@ export function App() {
           </div>
         )}
       </main>
+
+      {/* In-browser preview overlay when Approval Popup is triggered outside native Tauri */}
+      {!isTauriRuntime() && activeApproval && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4">
+          <ApprovalPopupWindow
+            challenge={activeApproval}
+            onResolve={handleResolveApproval}
+            framelessWindow={false}
+          />
+        </div>
+      )}
 
       <OnboardingWizard
         open={onboardingOpen}

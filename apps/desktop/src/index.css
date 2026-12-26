@@ -45,3 +45,20 @@
     0 0 36px -10px rgba(var(--lg-accent-rgb), var(--lg-glow-intensity)),
     0 0 22px -12px rgba(var(--lg-secondary-rgb), calc(var(--lg-glow-intensity) * 0.75));
 }
+
+.lg-approval-card {
+  background: linear-gradient(
+    160deg,
+    rgba(36, 20, 10, 0.94) 0%,
+    rgba(24, 12, 10, 0.96) 55%,
+    rgba(28, 10, 14, 0.97) 100%
+  );
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  border: 2px solid rgba(245, 158, 11, 0.85);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 243, 199, 0.22),
+    0 24px 64px -12px rgba(0, 0, 0, 0.72),
+    0 0 42px -6px rgba(239, 68, 68, 0.45),
+    0 0 24px -8px rgba(245, 158, 11, 0.55);
+}

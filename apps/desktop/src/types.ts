@@ -9,10 +9,135 @@ export type StudioTab =
   | "mcp";
 
 export type OperatingMode =
+  | "hands_free_auto"
   | "observe"
   | "assist"
   | "confirm_risky"
   | "preempted";
+
+export type VoiceEngineMode = "local_whisper" | "gemini_live" | "openai_realtime";
+
+export type VoiceTriggerMode = "push_to_talk" | "hands_free_vad";
+
+export interface VoiceBridgeState {
+  listening: boolean;
+  voice_mode: VoiceEngineMode;
+  trigger_mode: VoiceTriggerMode;
+  status: string;
+  last_transcript?: string | null;
+}
+
+export type ProviderAccountKind = "antigravity" | "codex" | "acp" | "claude";
+
+export interface DetectedProviderAccount {
+  id: ProviderAccountKind;
+  name: string;
+  binary: string;
+  detected: boolean;
+  binary_path: string | null;
+  active: boolean;
+  requires_tos_opt_in: boolean;
+  tos_accepted: boolean;
+  tos_note?: string | null;
+  description: string;
+  badge: string;
+}
+
+export interface ProviderAccountsReport {
+  accounts: DetectedProviderAccount[];
+  active_account_id: ProviderAccountKind | null;
+  source: string;
+}
+
+export interface SaveSecretResponse {
+  saved: boolean;
+  provider: string;
+  masked: string;
+  storage: string;
+}
+
+export interface LockedSafetyProtections {
+  delete: true;
+  pay: true;
+  shell: true;
+  credentials: true;
+}
+
+export interface SafetySettings {
+  mode: OperatingMode;
+  confirm_outbound_messages: boolean;
+  confirm_new_recipients: boolean;
+  confirm_system_settings: boolean;
+  locked_protections: LockedSafetyProtections;
+}
+
+export interface SafetySettingsPatch {
+  mode?: OperatingMode;
+  confirm_outbound_messages?: boolean;
+  confirm_new_recipients?: boolean;
+  confirm_system_settings?: boolean;
+}
+
+export type ApprovalCategory =
+  | "DELETE"
+  | "PAY"
+  | "SHELL"
+  | "SEND"
+  | "CREDENTIALS"
+  | "SYSTEM";
+
+export interface ApprovalBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ActiveApprovalPayload {
+  challenge_id: string;
+  action_id: string;
+  category: ApprovalCategory;
+  summary: string;
+  target_app: string;
+  target_window_id: string;
+  target_bounds: ApprovalBounds;
+  risk_tier: RiskTier | string;
+  requires_scroll: boolean;
+  require_f8_2fa: boolean;
+  toctou_fresh: boolean;
+  toctou_diff_pct: number;
+  shown_at_ms: number;
+  expires_at_ms: number;
+  is_test: boolean;
+}
+
+export interface OpenApprovalRequest {
+  challenge_id?: string;
+  action_id?: string;
+  category: ApprovalCategory;
+  summary: string;
+  target_app: string;
+  target_window_id?: string;
+  target_bounds?: ApprovalBounds;
+  risk_tier?: string;
+  requires_scroll?: boolean;
+  require_f8_2fa?: boolean;
+  toctou_fresh?: boolean;
+  toctou_diff_pct?: number;
+  expires_in_ms?: number;
+  is_test?: boolean;
+}
+
+export interface ResolveApprovalResult {
+  challenge_id: string;
+  approved: boolean;
+  dwell_ms: number;
+  via_f8: boolean;
+  timed_out: boolean;
+  signature_hex: string;
+  forwarded_to_broker: boolean;
+  message: string;
+}
 
 export type ExecutionSurface = "foreground_primary" | "background_best_effort";
 

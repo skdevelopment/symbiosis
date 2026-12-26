@@ -52,7 +52,12 @@ const VALID_DECIDER_TIERS: System1DeciderTier[] = [
   "ollama_logprobs",
   "local_nemotron8b",
 ];
-const VALID_MODES: OperatingMode[] = ["confirm_risky", "assist", "observe"];
+const VALID_MODES: OperatingMode[] = [
+  "hands_free_auto",
+  "confirm_risky",
+  "assist",
+  "observe",
+];
 const VALID_VOICE: VoicePipelineChoice[] = ["hybrid_local", "cloud_live_ws"];
 const VALID_PRESETS: ThemePresetId[] = [
   "clear_liquid",
