@@ -1,16 +1,76 @@
-//! Voice and audio pipeline abstractions (`cpal`, WebRTC AEC3 `sonora-aec3`, Silero VAD,
-//! Smart Turn, speculative `sherpa-onnx` STT, optional full-duplex Live `WebSockets`)
-//! plus [`VoiceGuard`] completion audio gating.
+//! Hybrid local/cloud voice and audio pipeline for Symbiosis:
+//! - Bounded `16 kHz`/`24 kHz` `20 ms` `PCM16LE` frame rings, `300 ms` pre-roll buffer, and
+//!   pluggable [`capture::AudioDeviceBackend`] (`NullAudioBackend`, `SyntheticAudioBackend`, and
+//!   feature-gated `CpalAudioBackend`)
+//! - Pure-Rust linear & windowed-sinc resampling (`48 kHz <-> 24 kHz <-> 16 kHz`), stereo-to-mono
+//!   mixing, and real-time RMS/dBFS + Liquid Glass Dynamic Island waveform metering
+//! - Pure-Rust DSP stack: adaptive `300-3400 Hz` [`vad::SpeechBandVad`], [`aec::PbfdafAec`]
+//!   echo canceller with Ochiai two-path double-talk protection, and out-of-band `10 ms`
+//!   [`emergency_stop::TripleClapDetector`]
+//! - Hybrid local STT: [`speculative::SpeculativeStt`], [`speculative::WhisperArtefactFilter`],
+//!   [`speculative::BargeInFilter`], [`stt::LoopbackWhisperStt`], and [`stt::SherpaWorkerStt`]
+//! - Cloud full-duplex Live `WebSockets`: [`realtime::GeminiLiveTransport`] and
+//!   [`realtime::OpenAiRealtimeTransport`]
+//! - Enhanced [`VoiceGuard`] completion audio & transcript gate with `2.5 s` buffer cap and
+//!   `0.15x` overlap ducking.
+
+pub mod aec;
+pub mod capture;
+pub mod emergency_stop;
+pub mod realtime;
+pub mod resample;
+pub mod speculative;
+pub mod stt;
+pub mod vad;
+pub mod voice_guard;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use aec::{AecConfig, AecTelemetry, PbfdafAec, PlaybackDelayRing};
+pub use capture::{
+    AudioDeviceBackend, AudioDeviceConfig, AudioRouteEvent, FRAME_DURATION_MS, FRAME_SAMPLES_16K,
+    FRAME_SAMPLES_24K, FrameRingBuffer, FrameRingConsumer, FrameRingProducer, MonotonicClock,
+    NullAudioBackend, PRE_ROLL_FRAMES, PRE_ROLL_MS, Pcm16Frame, PreRollBuffer, RingOverflowPolicy,
+    RouteRecoveryAction, SAMPLE_RATE_16K, SAMPLE_RATE_24K, SAMPLE_RATE_48K, SyntheticAudioBackend,
+    frame_samples_for_rate,
+};
+pub use emergency_stop::{EmergencyStopEvent, TripleClapConfig, TripleClapDetector};
+pub use realtime::{
+    GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig, OpenAiRealtimeTransport,
+    RealtimeEvent, ResumptionCheckpoint,
+};
+pub use resample::{
+    AudioMeterReading, DynamicIslandWaveformMeter, MIN_DBFS, ResampleQuality, Resampler,
+    WaveformSnapshot, amplitude_to_dbfs, f32_to_pcm16, interleaved_to_mono_f32, le_bytes_to_pcm16,
+    measure_pcm_f32, measure_pcm16, pcm16_to_f32, pcm16_to_le_bytes, resample_f32,
+    stereo_to_mono_f32, stereo_to_mono_i16,
+};
+pub use speculative::{
+    BargeInDecision, BargeInFilter, SpeculativeResult, SpeculativeStt, WhisperArtefactFilter,
+};
+pub use stt::{
+    DEFAULT_IDLE_RECLAIM_SECS, LoopbackWhisperConfig, LoopbackWhisperStt, SherpaModelKind,
+    SherpaWorkerConfig, SherpaWorkerStt, VerifiedModelArchive, compute_bytes_sha256,
+    compute_dynamic_audio_ctx, compute_file_sha256, encode_wav_pcm16_mono,
+    verify_model_archive_sha256,
+};
+pub use vad::{BiquadDf2t, RoomFloor, SpeechBandVad, VadConfig, VadDecision, VadEvent, VadState};
+pub use voice_guard::{
+    ActionAudioState, ActionSettlement, BufferedAudioChunk, DEFAULT_MAX_BUFFER_DURATION_MS,
+    OVERLAP_DUCK_GAIN, VoiceGuard, VoiceGuardSettlement, apply_overlap_ducking,
+    apply_overlap_ducking_in_place,
+};
+
+#[cfg(feature = "native-audio")]
+pub use capture::native::CpalAudioBackend;
+
 /// Audio transport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceMode {
-    /// Default: local `cpal` + AEC3 + Silero VAD + Smart Turn + speculative `sherpa-onnx` STT.
+    /// Default: local `cpal` + PBFDAF AEC + speech-band VAD + speculative local STT.
     HybridLocal,
     /// Optional cloud full-duplex Live WebSocket (`Gemini Live`, `OpenAI Realtime`, `Qwen Omni`).
     FullDuplexCloud,
@@ -35,6 +95,14 @@ pub enum AudioError {
     Stt(String),
     #[error("realtime transport error: {0}")]
     Realtime(String),
+    #[error("audio buffer error: {0}")]
+    Buffer(String),
+    #[error("invalid audio configuration: {0}")]
+    InvalidConfig(String),
+    #[error("model integrity verification failed: {0}")]
+    Verification(String),
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 #[async_trait]
@@ -63,109 +131,4 @@ pub trait SttEngine: Send + Sync {
 pub trait RealtimeTransport: Send + Sync {
     fn provider_name(&self) -> &'static str;
     async fn send_audio(&mut self, pcm_frame: &[f32]) -> Result<(), AudioError>;
-}
-
-/// Execution state tracked by [`VoiceGuard`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum ActionAudioState {
-    #[default]
-    Idle,
-    Executing,
-    AwaitingApproval,
-}
-
-/// Completion outcome delivered to [`VoiceGuard`] when an action settles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActionSettlement {
-    Succeeded,
-    Failed,
-    Denied,
-    Preempted,
-}
-
-/// Buffers speculative assistant completion speech ("Done!", "Sent!") while a desktop action
-/// is executing or awaiting confirmation.
-///
-/// - On [`ActionSettlement::Succeeded`]: flushes buffered audio chunks for playback.
-/// - On [`ActionSettlement::Failed`], [`ActionSettlement::Denied`], or [`ActionSettlement::Preempted`]:
-///   drops buffered completion utterances so Symbiosis never hallucinates success aloud.
-#[derive(Debug, Default, Clone)]
-pub struct VoiceGuard {
-    state: ActionAudioState,
-    buffered_utterances: Vec<String>,
-}
-
-impl VoiceGuard {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn begin_action(&mut self) {
-        self.state = ActionAudioState::Executing;
-        self.buffered_utterances.clear();
-    }
-
-    pub fn enter_approval_wait(&mut self) {
-        self.state = ActionAudioState::AwaitingApproval;
-    }
-
-    /// Accepts an assistant utterance. Returns `Some(text)` if it may be spoken immediately,
-    /// or `None` if it is held in the gate until the active action settles.
-    pub fn submit_utterance(&mut self, text: impl Into<String>) -> Option<String> {
-        let text = text.into();
-        match self.state {
-            ActionAudioState::Idle => Some(text),
-            ActionAudioState::Executing | ActionAudioState::AwaitingApproval => {
-                self.buffered_utterances.push(text);
-                None
-            }
-        }
-    }
-
-    /// Settles the active action, either releasing buffered speech on success or dropping it.
-    pub fn settle(&mut self, outcome: ActionSettlement) -> Vec<String> {
-        self.state = ActionAudioState::Idle;
-        match outcome {
-            ActionSettlement::Succeeded => std::mem::take(&mut self.buffered_utterances),
-            ActionSettlement::Failed | ActionSettlement::Denied | ActionSettlement::Preempted => {
-                self.buffered_utterances.clear();
-                Vec::new()
-            }
-        }
-    }
-
-    pub fn state(&self) -> ActionAudioState {
-        self.state
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn voice_guard_buffers_and_drops_hallucinated_done_on_failure() {
-        let mut guard = VoiceGuard::new();
-        assert_eq!(
-            guard.submit_utterance("Listening..."),
-            Some("Listening...".to_owned())
-        );
-
-        guard.begin_action();
-        assert_eq!(guard.submit_utterance("Done! Email sent."), None);
-        let released = guard.settle(ActionSettlement::Denied);
-        assert_eq!(released, Vec::<String>::new());
-        assert_eq!(guard.state(), ActionAudioState::Idle);
-    }
-
-    #[test]
-    fn voice_guard_flushes_buffered_completion_only_on_success() {
-        let mut guard = VoiceGuard::new();
-        guard.begin_action();
-        guard.enter_approval_wait();
-        assert_eq!(guard.submit_utterance("Transfer completed."), None);
-
-        let released = guard.settle(ActionSettlement::Succeeded);
-        assert_eq!(released, vec!["Transfer completed.".to_owned()]);
-    }
 }
