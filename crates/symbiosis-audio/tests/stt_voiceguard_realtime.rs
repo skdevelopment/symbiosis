@@ -287,7 +287,7 @@ async fn loopback_whisper_stt_sse_streaming_and_json_fallback() {
 }
 
 #[cfg(unix)]
-fn cross_os_mock_worker_command() -> (PathBuf, Vec<String>) {
+fn cross_os_mock_worker_command() -> (PathBuf, Vec<String>, Option<PathBuf>) {
     (
         PathBuf::from("/bin/sh"),
         vec![
@@ -295,22 +295,34 @@ fn cross_os_mock_worker_command() -> (PathBuf, Vec<String>) {
             "while IFS= read -r _line; do printf '%s\\n' '{\"text\":\"open terminal\"}'; done"
                 .to_owned(),
         ],
+        None,
     )
 }
 
 #[cfg(windows)]
-fn cross_os_mock_worker_command() -> (PathBuf, Vec<String>) {
-    // UTF-16LE base64 PowerShell loop reading lines and emitting JSON without quoting pitfalls.
-    let script = "while ($null -ne [Console]::In.ReadLine()) { [Console]::Out.WriteLine('{\"text\":\"open terminal\"}') }";
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let encoded = BASE64_STANDARD.encode(utf16);
+fn cross_os_mock_worker_command() -> (PathBuf, Vec<String>, Option<PathBuf>) {
+    let script_path =
+        std::env::temp_dir().join(format!("symbiosis-sherpa-mock-{}.ps1", Uuid::new_v4()));
+    let script = concat!(
+        "while ($null -ne ($line = [Console]::In.ReadLine())) {\r\n",
+        "    if ($line.Length -gt 0) {\r\n",
+        "        [Console]::Out.WriteLine('{\"text\":\"open terminal\"}')\r\n",
+        "        [Console]::Out.Flush()\r\n",
+        "    }\r\n",
+        "}\r\n"
+    );
+    std::fs::write(&script_path, script).expect("write temp ps1 worker shim");
     (
         PathBuf::from("powershell"),
         vec![
             "-NoProfile".to_owned(),
-            "-EncodedCommand".to_owned(),
-            encoded,
+            "-NonInteractive".to_owned(),
+            "-ExecutionPolicy".to_owned(),
+            "Bypass".to_owned(),
+            "-File".to_owned(),
+            script_path.to_string_lossy().into_owned(),
         ],
+        Some(script_path),
     )
 }
 
@@ -336,7 +348,7 @@ async fn sherpa_worker_sha256_verification_and_180s_idle_reclaim() {
         Err(AudioError::Verification(_))
     ));
 
-    let (bin, args) = cross_os_mock_worker_command();
+    let (bin, args, cleanup_script) = cross_os_mock_worker_command();
     let mut bad_cfg = SherpaWorkerConfig::new(&bin, bad_archive);
     bad_cfg.extra_args.clone_from(&args);
     let mut bad_worker = SherpaWorkerStt::new(bad_cfg);
@@ -386,6 +398,9 @@ async fn sherpa_worker_sha256_verification_and_180s_idle_reclaim() {
     assert!(worker.shutdown().await);
 
     let _ = tokio::fs::remove_file(&tmp_path).await;
+    if let Some(script_path) = cleanup_script {
+        let _ = tokio::fs::remove_file(&script_path).await;
+    }
 }
 
 #[test]

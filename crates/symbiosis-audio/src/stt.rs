@@ -611,21 +611,27 @@ impl SttEngine for SherpaWorkerStt {
         }
 
         let mut resp_line = String::new();
-        let read_bytes = match worker.stdout.read_line(&mut resp_line).await {
-            Ok(n) => n,
-            Err(err) => {
-                let _ = self.shutdown().await;
-                return Err(AudioError::Stt(format!(
-                    "failed reading sherpa worker stdout: {err}"
-                )));
-            }
-        };
+        loop {
+            resp_line.clear();
+            let read_bytes = match worker.stdout.read_line(&mut resp_line).await {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = self.shutdown().await;
+                    return Err(AudioError::Stt(format!(
+                        "failed reading sherpa worker stdout: {err}"
+                    )));
+                }
+            };
 
-        if read_bytes == 0 {
-            let _ = self.shutdown().await;
-            return Err(AudioError::Stt(
-                "sherpa worker exited unexpectedly before replying".to_owned(),
-            ));
+            if read_bytes == 0 {
+                let _ = self.shutdown().await;
+                return Err(AudioError::Stt(
+                    "sherpa worker exited unexpectedly before replying".to_owned(),
+                ));
+            }
+            if !resp_line.trim().is_empty() {
+                break;
+            }
         }
 
         worker.last_activity = Instant::now();
