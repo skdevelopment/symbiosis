@@ -1,14 +1,24 @@
 //! Core Symbiosis broker daemon orchestrating perception, L0 policy, System-1 deciders,
-//! `ScopeGuard`, `CommitGuard`, `VoiceGuard`, OS execution, and loopback API serving.
+//! `ScopeGuard`, `CommitGuard`, `VoiceGuard`, native `tiny-skia` HUD overlay, OS execution,
+//! `0600` `bridge.json` discovery, and loopback HTTP/WebSocket/SSE API serving.
 
+pub mod bridge;
+
+use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use symbiosis_api::{ApiState, LocalOriginGuard, build_loopback_router};
+use symbiosis_api::{
+    ApiState, BridgeDiscovery, BrokerRuntimeState, LocalOriginGuard, build_loopback_router,
+};
+use symbiosis_approval::{
+    ApprovalIpcError, IpcSecretKey, SignedApprovalEnvelope, verify_signed_envelope,
+};
 use symbiosis_audio::{ActionSettlement, VoiceGuard};
 use symbiosis_decider::{BiasCancelingDecider, Decider, FailClosedDecider, LocalDecider};
 use symbiosis_os::{CapturedFrame, DesktopDriver, FakeDesktop, OsCapabilities};
-use symbiosis_overlay::{HeadlessOverlayBackend, HudScene, OverlayBackend, OverlayError};
+use symbiosis_overlay::{HudScene, OverlayBackend, OverlayError, SoftwareOverlayBackend};
 use symbiosis_policy::{
     ApprovalAuthority, CommitError, CommitGuard, MemoryProvenanceGate, ReviewApproval, SafetyGate,
     ScopeError, ScopeGuard, SecretString,
@@ -16,6 +26,11 @@ use symbiosis_policy::{
 use symbiosis_protocol::{Action, Mode, RiskTier};
 use symbiosis_providers::{ProviderProfile, builtin_provider_catalog};
 use thiserror::Error;
+
+pub use bridge::{
+    BridgeDiscoveryGuard, build_discovery, default_bridge_path, default_config_dir,
+    generate_bearer_token, read_bridge_discovery, write_bridge_discovery,
+};
 
 /// Configuration for the Symbiosis broker daemon.
 #[derive(Debug, Clone)]
@@ -34,6 +49,18 @@ impl Default for BrokerConfig {
             commit_cooldown_ms: 60_000,
             bearer_token: SecretString::new("dev-loopback-token"),
         }
+    }
+}
+
+impl BrokerConfig {
+    /// Creates a production broker config with a fresh 32-byte random Bearer token.
+    pub fn with_random_token(bind_port: u16) -> io::Result<Self> {
+        Ok(Self {
+            bind_port,
+            mode: Mode::ConfirmRisky,
+            commit_cooldown_ms: 60_000,
+            bearer_token: generate_bearer_token()?,
+        })
     }
 }
 
@@ -56,7 +83,24 @@ pub enum BrokerError {
     Preempted,
 }
 
-/// Core Symbiosis broker wiring policy, decider, audio gate, and OS driver.
+/// Bound live loopback HTTP/WebSocket/SSE server paired with its `0600` `bridge.json` guard.
+pub struct BoundLoopbackServer {
+    pub addr: SocketAddr,
+    pub discovery: BridgeDiscovery,
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    _bridge_guard: Option<BridgeDiscoveryGuard>,
+}
+
+impl BoundLoopbackServer {
+    /// Serves the authenticated loopback API until the listener terminates.
+    pub async fn serve(self) -> io::Result<()> {
+        axum::serve(self.listener, self.router).await
+    }
+}
+
+/// Core Symbiosis broker wiring policy, decider, audio gate, HUD rasterizer, live API
+/// runtime state, and OS driver.
 pub struct Broker<D: DesktopDriver = FakeDesktop> {
     config: BrokerConfig,
     driver: Arc<D>,
@@ -66,13 +110,28 @@ pub struct Broker<D: DesktopDriver = FakeDesktop> {
     memory_gate: MemoryProvenanceGate,
     decider: FailClosedDecider<BiasCancelingDecider<LocalDecider>>,
     voice_guard: VoiceGuard,
-    overlay: HeadlessOverlayBackend,
+    overlay: SoftwareOverlayBackend,
     providers: Vec<ProviderProfile>,
+    runtime: Arc<BrokerRuntimeState>,
 }
 
 impl<D: DesktopDriver> Broker<D> {
     pub fn new(config: BrokerConfig, driver: Arc<D>) -> Self {
+        Self::with_config_dir(config, driver, None)
+    }
+
+    pub fn with_config_dir(
+        config: BrokerConfig,
+        driver: Arc<D>,
+        config_dir: Option<PathBuf>,
+    ) -> Self {
         let decider = FailClosedDecider::new(BiasCancelingDecider::new(LocalDecider::new()));
+        let capabilities = driver.capabilities();
+        let runtime = Arc::new(BrokerRuntimeState::new(
+            config.mode,
+            &capabilities,
+            config_dir,
+        ));
         Self {
             commit_guard: CommitGuard::new(config.commit_cooldown_ms),
             config,
@@ -82,9 +141,14 @@ impl<D: DesktopDriver> Broker<D> {
             memory_gate: MemoryProvenanceGate::new(),
             decider,
             voice_guard: VoiceGuard::new(),
-            overlay: HeadlessOverlayBackend::default(),
+            overlay: SoftwareOverlayBackend::default(),
             providers: builtin_provider_catalog(),
+            runtime,
         }
+    }
+
+    pub fn runtime(&self) -> &Arc<BrokerRuntimeState> {
+        &self.runtime
     }
 
     pub fn provider_catalog(&self) -> &[ProviderProfile] {
@@ -95,12 +159,17 @@ impl<D: DesktopDriver> Broker<D> {
         self.overlay.present(scene)
     }
 
+    pub fn overlay(&self) -> &SoftwareOverlayBackend {
+        &self.overlay
+    }
+
     pub fn mode(&self) -> Mode {
         self.config.mode
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.config.mode = mode;
+        self.runtime.set_mode(mode);
     }
 
     pub fn capabilities(&self) -> OsCapabilities {
@@ -113,6 +182,26 @@ impl<D: DesktopDriver> Broker<D> {
 
     pub fn approval_authority(&self) -> &ApprovalAuthority {
         &self.approval_authority
+    }
+
+    /// Verifies a signed IPC [`SignedApprovalEnvelope`] returned by the isolated
+    /// `symbiosis-approval` process against `challenge` and fresh `toctou` desktop state.
+    pub fn verify_signed_approval_envelope(
+        &self,
+        secret: &IpcSecretKey,
+        challenge: &symbiosis_protocol::ApprovalChallenge,
+        envelope: &SignedApprovalEnvelope,
+        toctou: &symbiosis_protocol::ToctouSnapshot,
+        now_ms: u64,
+    ) -> Result<ReviewApproval, ApprovalIpcError> {
+        verify_signed_envelope(
+            &self.approval_authority,
+            secret,
+            challenge,
+            envelope,
+            toctou,
+            now_ms,
+        )
     }
 
     pub fn memory_gate_mut(&mut self) -> &mut MemoryProvenanceGate {
@@ -137,7 +226,7 @@ impl<D: DesktopDriver> Broker<D> {
         now_ms: u64,
     ) -> Result<RiskTier, BrokerError> {
         if self.config.mode == Mode::Preempted || self.driver.poll_preemption().await.is_some() {
-            self.config.mode = Mode::Preempted;
+            self.set_mode(Mode::Preempted);
             let _ = self.driver.release_all_owned_inputs().await;
             self.voice_guard.settle(ActionSettlement::Preempted);
             return Err(BrokerError::Preempted);
@@ -183,10 +272,10 @@ impl<D: DesktopDriver> Broker<D> {
 
     /// Builds the authenticated `127.0.0.1` Axum router for this broker instance.
     pub fn api_router(&self) -> axum::Router {
-        let state = Arc::new(ApiState {
-            guard: LocalOriginGuard::new(self.config.bearer_token.clone()),
-            mode: self.config.mode,
-        });
+        let state = Arc::new(ApiState::with_runtime(
+            LocalOriginGuard::new(self.config.bearer_token.clone()),
+            Arc::clone(&self.runtime),
+        ));
         build_loopback_router(state)
     }
 
@@ -194,15 +283,42 @@ impl<D: DesktopDriver> Broker<D> {
     pub fn loopback_addr(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.config.bind_port))
     }
+
+    /// Binds the live `127.0.0.1` TCP listener and writes the `0600` `bridge.json` discovery file.
+    pub async fn bind_loopback_server(
+        &self,
+        bridge_path: Option<PathBuf>,
+    ) -> io::Result<BoundLoopbackServer> {
+        let listener = tokio::net::TcpListener::bind(self.loopback_addr()).await?;
+        let addr = listener.local_addr()?;
+        let discovery = build_discovery(addr.port(), &self.config.bearer_token);
+        let bridge_guard = match bridge_path {
+            Some(path) => Some(write_bridge_discovery(&path, &discovery)?),
+            None => None,
+        };
+        Ok(BoundLoopbackServer {
+            addr,
+            discovery,
+            listener,
+            router: self.api_router(),
+            _bridge_guard: bridge_guard,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use axum::body::{Body, to_bytes};
+    use futures_util::StreamExt;
+    use http::{HeaderValue, Method, Request as HttpRequest, StatusCode, header};
+    use symbiosis_api::{BrokerStreamEvent, StatusResponse};
     use symbiosis_approval::{ApprovalKey, ApprovalPillMachine};
     use symbiosis_protocol::{
         ActionKind, ApprovalChallenge, ChallengeNonce, FrameSignature, Origin, Rect, TargetRef,
-        ToctouSnapshot,
+        ThemePreset, ThemeSpec, ToctouSnapshot,
     };
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tower::ServiceExt;
 
     use super::*;
 
@@ -236,7 +352,6 @@ mod tests {
             semantic_tags: vec!["send".to_owned()],
         };
 
-        // 1. Without sealed ReviewApproval, broker refuses to execute.
         assert!(matches!(
             broker
                 .execute_action(&send_action, Some(&scope), None, 2_000)
@@ -244,7 +359,6 @@ mod tests {
             Err(BrokerError::ApprovalRequired { .. })
         ));
 
-        // 2. Run isolated approval pill state machine -> ApprovalAuthority -> sealed ReviewApproval.
         let challenge = ApprovalChallenge {
             nonce: ChallengeNonce::new("nonce-e2e-1"),
             action_id: send_action.id.clone(),
@@ -280,7 +394,6 @@ mod tests {
             .issue_approval(&challenge, &att, &toctou, 2_470)
             .expect("sealed review approval");
 
-        // 3. First execution succeeds.
         let tier = broker
             .execute_action(&send_action, Some(&scope), Some(&sealed), 2_500)
             .await
@@ -288,12 +401,133 @@ mod tests {
         assert_eq!(tier, RiskTier::Consequential);
         assert_eq!(desktop.executed_actions().len(), 1);
 
-        // 4. Duplicate execution within cooldown blocked by CommitGuard.
         assert!(matches!(
             broker
                 .execute_action(&send_action, Some(&scope), Some(&sealed), 5_000)
                 .await,
             Err(BrokerError::Commit(_))
         ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_broker_writes_0600_bridge_json_streams_ws_and_persists_theme() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "symbiosis-broker-live-{}-{}",
+            std::process::id(),
+            generate_bearer_token().expect("tok").expose()[..8].to_owned()
+        ));
+        let config_dir = temp_root.join("config");
+        let bridge_path = temp_root.join("bridge.json");
+
+        let config = BrokerConfig::with_random_token(0).expect("random config");
+        assert_eq!(config.bearer_token.expose().len(), 64);
+
+        let broker = Broker::with_config_dir(
+            config,
+            Arc::new(FakeDesktop::default()),
+            Some(config_dir.clone()),
+        );
+        let bound = broker
+            .bind_loopback_server(Some(bridge_path.clone()))
+            .await
+            .expect("bind loopback");
+
+        let discovery = read_bridge_discovery(&bridge_path).expect("read bridge.json");
+        assert_eq!(discovery.host, "127.0.0.1");
+        assert_eq!(discovery.port, bound.addr.port());
+        assert_eq!(discovery.token.len(), 64);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bridge_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bridge.json MUST have 0600 permissions");
+        }
+
+        let token = discovery.token.clone();
+        let addr = bound.addr;
+        let server_task = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        // Connect live WebSocket using token discovered from bridge.json.
+        let mut ws_req = format!("ws://{addr}/v1/events")
+            .into_client_request()
+            .expect("ws req");
+        ws_req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("auth"),
+        );
+        ws_req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("tauri://localhost"),
+        );
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
+            .await
+            .expect("ws connect");
+
+        let initial_txt = ws_stream
+            .next()
+            .await
+            .expect("first")
+            .expect("ok")
+            .into_text()
+            .expect("text");
+        let initial_evt: BrokerStreamEvent = serde_json::from_str(&initial_txt).expect("evt");
+        assert!(matches!(initial_evt, BrokerStreamEvent::Connected { .. }));
+
+        // PUT /v1/theme via router persists to config_dir AND streams live over WS.
+        let midnight = ThemeSpec::from_preset(ThemePreset::Midnight);
+        let put_req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/theme")
+            .header(header::HOST, format!("127.0.0.1:{}", addr.port()))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&midnight).expect("ser")))
+            .expect("req");
+        let resp = broker.api_router().oneshot(put_req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let streamed_txt = ws_stream
+            .next()
+            .await
+            .expect("theme event")
+            .expect("ok")
+            .into_text()
+            .expect("text");
+        let streamed_evt: BrokerStreamEvent = serde_json::from_str(&streamed_txt).expect("evt");
+        assert!(
+            matches!(streamed_evt, BrokerStreamEvent::ThemeUpdated { theme, .. } if theme == midnight)
+        );
+
+        // GET /v1/status reflects updated theme.
+        let status_req = HttpRequest::builder()
+            .uri("/v1/status")
+            .header(header::HOST, format!("127.0.0.1:{}", addr.port()))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("req");
+        let status_resp = broker
+            .api_router()
+            .oneshot(status_req)
+            .await
+            .expect("status");
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status: StatusResponse = serde_json::from_slice(
+            &to_bytes(status_resp.into_body(), 65_536)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(status.theme, midnight);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

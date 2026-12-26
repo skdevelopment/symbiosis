@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import type { ThemePresetId, ThemeSpec } from "./types";
+import type { ThemePresetId, ThemeSpec, WireThemeSpec } from "./types";
 
 export const LIQUID_GLASS_PRESETS: ThemeSpec[] = [
   {
@@ -78,6 +78,40 @@ export function presetById(id: ThemePresetId): ThemeSpec {
   return (
     LIQUID_GLASS_PRESETS.find((p) => p.preset === id) ?? LIQUID_GLASS_PRESETS[1]
   );
+}
+
+export function toWireThemeSpec(theme: ThemeSpec): WireThemeSpec {
+  return {
+    preset: theme.preset,
+    mode: theme.mode,
+    accent_hex: theme.accentHex,
+    surface_hex: theme.surfaceHex,
+    text_hex: theme.textHex,
+    glass: {
+      surface_opacity: Number(theme.glass.surfaceOpacity.toFixed(3)),
+      blur_radius_px: Math.round(theme.glass.blurRadiusPx),
+      border_opacity: Number(theme.glass.borderOpacity.toFixed(3)),
+      glow_intensity: Number(theme.glass.glowIntensity.toFixed(3)),
+    },
+  };
+}
+
+export function fromWireThemeSpec(wire: WireThemeSpec): ThemeSpec {
+  const matched = LIQUID_GLASS_PRESETS.find((p) => p.preset === wire.preset);
+  return {
+    preset: wire.preset,
+    label: matched?.label ?? "Custom Liquid",
+    mode: wire.mode,
+    accentHex: wire.accent_hex,
+    surfaceHex: wire.surface_hex,
+    textHex: wire.text_hex,
+    glass: {
+      surfaceOpacity: wire.glass.surface_opacity,
+      blurRadiusPx: wire.glass.blur_radius_px,
+      borderOpacity: wire.glass.border_opacity,
+      glowIntensity: wire.glass.glow_intensity,
+    },
+  };
 }
 
 export function resolveIsLight(theme: ThemeSpec): boolean {

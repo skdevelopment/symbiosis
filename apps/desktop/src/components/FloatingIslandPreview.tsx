@@ -1,4 +1,5 @@
-import { Mic, MicOff, ShieldCheck, PauseCircle, MousePointer2 } from "lucide-react";
+import { useState } from "react";
+import { Mic, MicOff, ShieldCheck, PauseCircle, MousePointer2, Send } from "lucide-react";
 import type { ExecutionSurface, OperatingMode } from "../types";
 
 interface FloatingIslandPreviewProps {
@@ -7,6 +8,10 @@ interface FloatingIslandPreviewProps {
   voiceListening: boolean;
   onToggleVoice: () => void;
   surface: ExecutionSurface;
+  waveformBars: number[];
+  statusText: string;
+  onEmergencyStop: () => void;
+  onSubmitCommand?: (text: string) => Promise<void>;
   compact?: boolean;
   isLight: boolean;
 }
@@ -18,29 +23,34 @@ const MODE_LABELS: Record<OperatingMode, string> = {
   preempted: "Preempted",
 };
 
-const WAVE_BARS = [
-  { h: 10, delay: "0ms" },
-  { h: 20, delay: "120ms" },
-  { h: 26, delay: "240ms" },
-  { h: 16, delay: "80ms" },
-  { h: 24, delay: "300ms" },
-  { h: 18, delay: "180ms" },
-  { h: 12, delay: "60ms" },
-];
-
 export function FloatingIslandPreview({
   mode,
   onModeChange,
   voiceListening,
   onToggleVoice,
   surface,
+  waveformBars,
+  statusText,
+  onEmergencyStop,
+  onSubmitCommand,
   compact = false,
   isLight,
 }: FloatingIslandPreviewProps) {
+  const [commandDraft, setCommandDraft] = useState("");
   const mutedText = isLight ? "text-slate-600" : "text-zinc-400";
   const subtlePill = isLight
     ? "bg-slate-900/5 text-slate-700 hover:bg-slate-900/10"
     : "bg-white/5 text-zinc-200 hover:bg-white/10";
+
+  const bars = waveformBars.length > 0 ? waveformBars : [18, 42, 74, 56, 30, 62, 48, 22];
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commandDraft.trim() || !onSubmitCommand) return;
+    const text = commandDraft.trim();
+    setCommandDraft("");
+    await onSubmitCommand(text);
+  };
 
   return (
     <div className={`flex flex-col items-center justify-center ${compact ? "gap-4 py-3" : "gap-7 py-10"}`}>
@@ -74,18 +84,23 @@ export function FloatingIslandPreview({
             <MicOff className="h-3.5 w-3.5 opacity-60" />
           )}
 
-          <div className="flex items-center gap-0.5 h-6" aria-label="Acoustic waveform">
-            {WAVE_BARS.map((bar, idx) => (
-              <span
-                key={idx}
-                className={voiceListening ? "lg-wave-bar w-0.5 rounded-full" : "w-0.5 rounded-full opacity-30"}
-                style={{
-                  height: voiceListening ? `${bar.h}px` : "5px",
-                  animationDelay: bar.delay,
-                  backgroundColor: "var(--lg-accent)",
-                }}
-              />
-            ))}
+          <div className="flex items-center gap-1 h-6" aria-label="Live acoustic waveform">
+            {bars.slice(0, 10).map((amp, idx) => {
+              const clamped = Math.max(12, Math.min(100, amp));
+              const heightPx = voiceListening ? Math.round((clamped / 100) * 24) : 5;
+              return (
+                <span
+                  key={idx}
+                  className="w-0.5 rounded-full transition-all duration-200"
+                  style={{
+                    height: `${Math.max(4, heightPx)}px`,
+                    opacity: voiceListening ? 0.95 : 0.3,
+                    backgroundColor:
+                      mode === "preempted" ? "#F43F5E" : "var(--lg-accent)",
+                  }}
+                />
+              );
+            })}
           </div>
 
           <span>{voiceListening ? "Listening" : "Muted"}</span>
@@ -95,13 +110,17 @@ export function FloatingIslandPreview({
 
         {/* Status & Primary Foreground Control Readout */}
         <div className="flex items-center gap-2.5 text-xs">
-          <MousePointer2 className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
+          <MousePointer2
+            className="h-3.5 w-3.5"
+            style={{ color: mode === "preempted" ? "#F43F5E" : "var(--lg-accent)" }}
+          />
           <div className="flex flex-col leading-tight">
             <span className="font-semibold tracking-tight">{MODE_LABELS[mode]}</span>
             <span className={`text-[10px] ${mutedText}`}>
-              {surface === "foreground_primary"
-                ? "Foreground Voice · BG Bonus Ready"
-                : "Best-Effort Background Active"}
+              {statusText ||
+                (surface === "foreground_primary"
+                  ? "Foreground Voice · BG Bonus Ready"
+                  : "Best-Effort Background Active")}
             </span>
           </div>
           <span
@@ -116,20 +135,57 @@ export function FloatingIslandPreview({
         <div className={`h-5 w-px ${isLight ? "bg-slate-900/15" : "bg-white/15"}`} />
 
         {/* Sealed Safety Indicator */}
-        <div className="flex items-center gap-1.5 text-xs font-medium" style={{ color: "var(--lg-accent)" }}>
+        <div
+          className="flex items-center gap-1.5 text-xs font-medium"
+          style={{ color: "var(--lg-accent)" }}
+        >
           <ShieldCheck className="h-3.5 w-3.5" />
           <span>Sealed L0</span>
         </div>
 
         <button
           type="button"
-          onClick={() => onModeChange(mode === "preempted" ? "confirm_risky" : "preempted")}
+          onClick={() => {
+            if (mode === "preempted") {
+              onModeChange("confirm_risky");
+            } else {
+              onEmergencyStop();
+            }
+          }}
           className="flex items-center gap-1 rounded-full bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/25 transition"
         >
           <PauseCircle className="h-3.5 w-3.5" />
           {mode === "preempted" ? "Resume" : "Stop"}
         </button>
       </div>
+
+      {/* Quick Voice/Text Command Bar in Island View */}
+      {!compact && onSubmitCommand && (
+        <form
+          onSubmit={handleSend}
+          className="lg-glass flex w-full max-w-xl items-center gap-2 rounded-full px-4 py-2"
+        >
+          <input
+            type="text"
+            value={commandDraft}
+            onChange={(e) => setCommandDraft(e.target.value)}
+            placeholder="Speak or type a command through L0 SafetyGate (e.g. 'Focus docs tab' or 'Pay $450 invoice')..."
+            className="flex-1 bg-transparent text-xs outline-none placeholder:opacity-55"
+          />
+          <button
+            type="submit"
+            disabled={!commandDraft.trim()}
+            className="flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold transition disabled:opacity-40"
+            style={{
+              backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
+              color: "var(--lg-accent)",
+            }}
+          >
+            <Send className="h-3 w-3" />
+            Run
+          </button>
+        </form>
+      )}
 
       {/* Mode Switcher */}
       {!compact && (
@@ -140,7 +196,9 @@ export function FloatingIslandPreview({
               <button
                 key={item}
                 type="button"
-                onClick={() => onModeChange(item)}
+                onClick={() =>
+                  item === "preempted" ? onEmergencyStop() : onModeChange(item)
+                }
                 className="lg-glass rounded-full px-3.5 py-1.5 text-xs font-medium transition"
                 style={
                   selected

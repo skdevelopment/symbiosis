@@ -14,9 +14,11 @@ workspace = true
 [dependencies]
 axum.workspace = true
 clap.workspace = true
+getrandom = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 symbiosis-api.workspace = true
+symbiosis-approval.workspace = true
 symbiosis-audio.workspace = true
 symbiosis-decider.workspace = true
 symbiosis-os.workspace = true
@@ -30,4 +32,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-symbiosis-approval.workspace = true
+futures-util = "0.3"
+http.workspace = true
+tokio-tungstenite = "0.29"
+tower.workspace = true

@@ -16,6 +16,12 @@ export type OperatingMode =
 
 export type ExecutionSurface = "foreground_primary" | "background_best_effort";
 
+export type RiskTier =
+  | "read_only"
+  | "standard"
+  | "consequential"
+  | "hard_forbidden";
+
 export type ThemeMode = "light" | "dark" | "system";
 
 export type ThemePresetId =
@@ -43,40 +49,275 @@ export interface ThemeSpec {
   glass: GlassParams;
 }
 
-export interface AuditEntry {
-  id: string;
-  timestamp: string;
-  event: string;
-  tier: "read_only" | "standard" | "consequential" | "hard_forbidden";
-  outcome: string;
+/** Wire representation matching `symbiosis_protocol::ThemeSpec`. */
+export interface WireThemeSpec {
+  preset: ThemePresetId;
+  mode: ThemeMode;
+  accent_hex: string;
+  surface_hex: string;
+  text_hex: string;
+  glass: {
+    surface_opacity: number;
+    blur_radius_px: number;
+    border_opacity: number;
+    glow_intensity: number;
+  };
 }
 
-export interface ProviderItem {
-  name: string;
-  role: "Decider" | "Planner" | "Grounder" | "Speech";
-  locality: "Local" | "Cloud" | "Hybrid";
+export interface DynamicIslandState {
+  mode: OperatingMode;
+  surface: ExecutionSurface;
+  status_text: string;
+  voice_active: boolean;
+  waveform_bars: number[];
+  preemption_hint: string;
+}
+
+export interface CapabilitiesView {
+  target: string;
+  capture_backend: string;
+  a11y_backend: string;
+  input_backend: string;
+  background_bonus_backend: string;
+  overlay_backend: string;
+  secret_store_backend: string;
+  supports_foreground_control: boolean;
+  supports_approval_capture_exclusion: boolean;
+  rejects_plaintext_secret_fallback: boolean;
+}
+
+export interface VoiceState {
+  listening: boolean;
+  pipeline: string;
+  voice_guard_armed: boolean;
+  waveform_bars: number[];
+}
+
+export interface SessionSpend {
+  estimated_usd: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  zero_token_decider_calls: number;
+}
+
+export interface StatusResponse {
+  service: string;
+  protocol_version: string;
+  session_id: string;
+  mode: OperatingMode;
+  surface: ExecutionSurface;
+  bind_policy: string;
+  capabilities: CapabilitiesView;
+  voice: VoiceState;
+  theme: WireThemeSpec;
+  dynamic_island: DynamicIslandState;
+  spend: SessionSpend;
+  pending_approval_count: number;
+}
+
+export type ProviderKind =
+  | "open_ai"
+  | "anthropic"
+  | "gemini"
+  | "open_router_zdr"
+  | "deep_seek"
+  | "groq"
+  | "cerebras"
+  | "qwen"
+  | "ollama"
+  | "lm_studio"
+  | "vllm"
+  | "sglang"
+  | "llama_cpp"
+  | "mlx"
+  | "cli_bridge";
+
+export type System1DeciderTier =
+  | "gemini_decision2"
+  | "open_ai_luna"
+  | "jev"
+  | "local_nemotron8b"
+  | "ollama_logprobs";
+
+export interface ProviderProfile {
+  kind: ProviderKind;
+  display_name: string;
+  base_url: string;
   protocol: string;
-  latencyTarget: string;
+  is_local: boolean;
+  zero_data_retention: boolean;
+  default_model: string;
 }
 
-export interface ReplayFrame {
+export interface ProviderView {
+  profile: ProviderProfile;
+  enabled: boolean;
+  api_key_configured: boolean;
+}
+
+export interface CliBridgeConfigView {
+  enabled: boolean;
+  binary: string;
+  disable_builtin_tools: boolean;
+  disable_mcp_servers: boolean;
+  kill_on_tool_attempt: boolean;
+}
+
+export interface ProvidersResponse {
+  active_planner: ProviderKind;
+  active_decider: System1DeciderTier;
+  decider_timeout_ms: number;
+  bias_cancellation_enabled: boolean;
+  cli_bridge: CliBridgeConfigView;
+  providers: ProviderView[];
+}
+
+export interface ProviderPatch {
+  kind: ProviderKind;
+  base_url?: string;
+  default_model?: string;
+  enabled?: boolean;
+  api_key?: string;
+}
+
+export interface UpdateProvidersRequest {
+  active_planner?: ProviderKind;
+  active_decider?: System1DeciderTier;
+  decider_timeout_ms?: number;
+  bias_cancellation_enabled?: boolean;
+  cli_bridge_enabled?: boolean;
+  provider_updates?: ProviderPatch[];
+}
+
+export interface LatencyBreakdown {
+  capture_ms: number;
+  grounding_ms: number;
+  safety_gate_ms: number;
+  decider_ms: number;
+  execution_ms: number;
+}
+
+export interface ReplayStep {
   epoch: number;
-  timestamp: string;
+  action_id: string;
+  timestamp_ms: number;
   app: string;
   surface: ExecutionSurface;
-  action: string;
-  groundingTier: string;
-  latencyMs: string;
-  maskedPasswordBoxes: number;
+  action_summary: string;
+  grounding_tier: string;
+  risk_tier: RiskTier;
+  safety_verdict: string;
+  masked_password_boxes: number;
   status: string;
+  latency: LatencyBreakdown;
 }
 
-export interface WorkflowItem {
+export interface ReplayResponse {
+  session_id: string;
+  steps: ReplayStep[];
+}
+
+export interface WorkflowDefinition {
   id: string;
   name: string;
-  voiceTrigger: string;
-  steps: number;
+  voice_trigger: string;
+  tags: string[];
+  steps: string[];
   surface: ExecutionSurface;
-  maxRiskTier: "standard" | "consequential";
-  scopeSummary: string;
+  max_risk_tier: RiskTier;
+  scope_summary: string;
+  created_at_ms: number;
+}
+
+export interface CreateWorkflowRequest {
+  name: string;
+  voice_trigger: string;
+  tags: string[];
+  steps: string[];
+  surface: ExecutionSurface;
+  max_risk_tier: RiskTier;
+  scope_summary: string;
+}
+
+export interface PendingApprovalView {
+  action_id: string;
+  summary: string;
+  target_window_id: string;
+  requires_scroll: boolean;
+  require_f8_2fa: boolean;
+  issued_at_ms: number;
+  expires_at_ms: number;
+  note: string;
+}
+
+export interface PendingApprovalsResponse {
+  pending: PendingApprovalView[];
+  api_approval_supported: boolean;
+  security_notice: string;
+}
+
+export interface SessionCommandResponse {
+  action_id: string;
+  risk_tier: RiskTier;
+  allowed: boolean;
+  requires_human_approval: boolean;
+  executed: boolean;
+  verdict: string;
+  reasons: string[];
+}
+
+export interface StopResponse {
+  stopped: boolean;
+  mode: OperatingMode;
+  latency_us: number;
+}
+
+export type BrokerStreamEvent =
+  | {
+      stream_event: "connected";
+      protocol_version: string;
+      session_id: string;
+      mode: OperatingMode;
+      theme: WireThemeSpec;
+      island: DynamicIslandState;
+    }
+  | {
+      stream_event: "waveform";
+      levels: number[];
+      voice_active: boolean;
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "island_updated";
+      island: DynamicIslandState;
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "theme_updated";
+      theme: WireThemeSpec;
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "safety_verdict";
+      action_id: string;
+      risk_tier: RiskTier;
+      allowed: boolean;
+      requires_human_approval: boolean;
+      reasons: string[];
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "session";
+      event: Record<string, unknown>;
+    };
+
+export interface BrokerConnectionInfo {
+  host: string;
+  port: number;
+  token: string;
+  base_url: string;
+  ws_url: string;
+  protocol_version: string;
+  pid: number;
+  bridge_path?: string;
 }
