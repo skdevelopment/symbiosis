@@ -1,9 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege capability for Symbiosis Studio window; UI never holds direct OS input or approval-minting permissions.",
-  "windows": ["studio"],
+  "description": "Least-privilege capability for Symbiosis Studio and Dynamic Island windows; UI never holds direct OS input or approval-minting permissions.",
+  "windows": ["studio", "island"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging"
   ]
 }

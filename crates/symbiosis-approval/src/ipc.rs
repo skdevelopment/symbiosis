@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +29,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::net::{UnixListener, UnixStream};
 use zeroize::ZeroizeOnDrop;
 
+use crate::presenter::{
+    ApprovalCaptureExclusion, ApprovalPillViewModel, ApprovalPresenter,
+    LiquidGlassApprovalPresenter,
+};
 use crate::{ApprovalKey, ApprovalPillMachine, PillError};
 
 /// Maximum IPC JSON frame length (64 KiB) to prevent unbounded allocation.
@@ -192,6 +196,10 @@ pub struct SignedApprovalEnvelope {
     pub attestation: ApprovalAttestation,
     pub signature_hex: String,
     pub visual_style: ApprovalVisualStyle,
+    #[serde(default = "ApprovalCaptureExclusion::host_enforced")]
+    pub capture_exclusion: ApprovalCaptureExclusion,
+    #[serde(default)]
+    pub rendered_frame_count: usize,
     pub blocked_attempts: Vec<String>,
 }
 
@@ -249,6 +257,7 @@ pub enum IpcAddress {
 pub struct ApprovalIpcServer {
     address: IpcAddress,
     secret: Arc<IpcSecretKey>,
+    presenter: Arc<Mutex<Box<dyn ApprovalPresenter>>>,
     #[cfg(unix)]
     listener: UnixListener,
     #[cfg(not(unix))]
@@ -282,6 +291,9 @@ impl ApprovalIpcServer {
         Ok(Self {
             address: IpcAddress::UnixSocket(path),
             secret: Arc::new(secret),
+            presenter: Arc::new(Mutex::new(
+                Box::new(LiquidGlassApprovalPresenter::default()),
+            )),
             listener,
         })
     }
@@ -299,8 +311,18 @@ impl ApprovalIpcServer {
         Ok(Self {
             address: IpcAddress::LoopbackTcp(local_addr),
             secret: Arc::new(secret),
+            presenter: Arc::new(Mutex::new(
+                Box::new(LiquidGlassApprovalPresenter::default()),
+            )),
             listener,
         })
+    }
+
+    /// Replaces the default [`LiquidGlassApprovalPresenter`] with a custom [`ApprovalPresenter`].
+    #[must_use]
+    pub fn with_presenter(mut self, presenter: Box<dyn ApprovalPresenter>) -> Self {
+        self.presenter = Arc::new(Mutex::new(presenter));
+        self
     }
 
     /// Cross-platform helper binding an ephemeral `0600` Unix socket (POSIX) or
@@ -345,7 +367,12 @@ impl ApprovalIpcServer {
             .await
             .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
 
-        handle_connection(stream, Arc::clone(&self.secret)).await
+        handle_connection(
+            stream,
+            Arc::clone(&self.secret),
+            Arc::clone(&self.presenter),
+        )
+        .await
     }
 
     /// Continuously serves incoming confirmation pill IPC sessions until cancelled.
@@ -364,7 +391,11 @@ impl Drop for ApprovalIpcServer {
     }
 }
 
-async fn handle_connection<S>(stream: S, secret: Arc<IpcSecretKey>) -> Result<(), ApprovalIpcError>
+async fn handle_connection<S>(
+    stream: S,
+    secret: Arc<IpcSecretKey>,
+    presenter: Arc<Mutex<Box<dyn ApprovalPresenter>>>,
+) -> Result<(), ApprovalIpcError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -398,7 +429,12 @@ where
         }
     };
 
-    let response = process_ipc_request(&request, &secret);
+    let response = match presenter.lock() {
+        Ok(mut guard) => process_ipc_request_with_presenter(&request, &secret, guard.as_mut()),
+        Err(_) => ApprovalIpcResponse::Rejected {
+            reason: "approval presenter lock poisoned".to_owned(),
+        },
+    };
     write_response(&mut writer, &response).await
 }
 
@@ -423,10 +459,23 @@ where
     Ok(())
 }
 
-/// Evaluates an [`ApprovalIpcRequest`] strictly through [`ApprovalPillMachine`].
+/// Evaluates an [`ApprovalIpcRequest`] strictly through [`ApprovalPillMachine`] using the
+/// default [`LiquidGlassApprovalPresenter`].
 pub fn process_ipc_request(
     request: &ApprovalIpcRequest,
     secret: &IpcSecretKey,
+) -> ApprovalIpcResponse {
+    let mut presenter = LiquidGlassApprovalPresenter::default();
+    process_ipc_request_with_presenter(request, secret, &mut presenter)
+}
+
+/// Evaluates an [`ApprovalIpcRequest`] through [`ApprovalPillMachine`] while presenting live
+/// Liquid Glass warning-pill frames through `presenter` and enforcing OS capture exclusion.
+#[allow(clippy::too_many_lines)]
+pub fn process_ipc_request_with_presenter(
+    request: &ApprovalIpcRequest,
+    secret: &IpcSecretKey,
+    presenter: &mut dyn ApprovalPresenter,
 ) -> ApprovalIpcResponse {
     if !secret.verify_token_hex(&request.auth_token) {
         return ApprovalIpcResponse::Rejected {
@@ -442,9 +491,34 @@ pub fn process_ipc_request(
         };
     }
 
+    let capture_exclusion = presenter.capture_exclusion();
+    if !capture_exclusion.is_enforced() {
+        return ApprovalIpcResponse::Rejected {
+            reason: ApprovalIpcError::CaptureExclusionMissing.to_string(),
+        };
+    }
+
+    let visual_style = ApprovalVisualStyle::default();
     let mut machine = ApprovalPillMachine::new(request.challenge.clone(), request.shown_at_ms);
     let mut blocked_attempts = Vec::new();
     let mut settled: Option<ApprovalAttestation> = None;
+    let mut rendered_frame_count = 0_usize;
+    let mut current_time_ms = request.shown_at_ms;
+
+    // Render initial warning-pill frame at `shown_at_ms` before any interaction is processed.
+    let initial_view = ApprovalPillViewModel::from_machine(
+        &request.challenge,
+        &machine,
+        current_time_ms,
+        capture_exclusion.clone(),
+        blocked_attempts.clone(),
+    );
+    if let Err(err) = presenter.present_pill(&initial_view, &visual_style) {
+        return ApprovalIpcResponse::Rejected {
+            reason: err.to_string(),
+        };
+    }
+    rendered_frame_count = rendered_frame_count.saturating_add(1);
 
     for event in &request.interactions {
         if settled.is_some() {
@@ -455,6 +529,7 @@ pub fn process_ipc_request(
                 machine.record_scroll_progress(reached_bottom);
             }
             PillInteraction::KeyPress { key, now_ms } => {
+                current_time_ms = current_time_ms.max(now_ms);
                 match machine.handle_key(key.into(), now_ms) {
                     Ok(Some(att)) => settled = Some(att),
                     Ok(None) => {}
@@ -462,31 +537,51 @@ pub fn process_ipc_request(
                 }
             }
             PillInteraction::ConfirmPress { now_ms } => {
+                current_time_ms = current_time_ms.max(now_ms);
                 if let Err(err) = machine.handle_confirm_press(now_ms) {
                     blocked_attempts.push(format_pill_error(&err));
                 }
             }
             PillInteraction::ConfirmRelease { now_ms } => {
+                current_time_ms = current_time_ms.max(now_ms);
                 match machine.handle_confirm_release(now_ms) {
                     Ok(att) => settled = Some(att),
                     Err(err) => blocked_attempts.push(format_pill_error(&err)),
                 }
             }
             PillInteraction::Tick { now_ms } => {
+                current_time_ms = current_time_ms.max(now_ms);
                 if let Some(att) = machine.tick(now_ms) {
                     settled = Some(att);
                 }
             }
         }
+
+        let updated_view = ApprovalPillViewModel::from_machine(
+            &request.challenge,
+            &machine,
+            current_time_ms,
+            capture_exclusion.clone(),
+            blocked_attempts.clone(),
+        );
+        if let Err(err) = presenter.present_pill(&updated_view, &visual_style) {
+            presenter.dismiss();
+            return ApprovalIpcResponse::Rejected {
+                reason: err.to_string(),
+            };
+        }
+        rendered_frame_count = rendered_frame_count.saturating_add(1);
     }
 
-    let visual_style = ApprovalVisualStyle::default();
     if let Some(attestation) = settled {
+        presenter.dismiss();
         let signature_hex = secret.sign_attestation(&attestation);
         ApprovalIpcResponse::Settled(SignedApprovalEnvelope {
             attestation,
             signature_hex,
             visual_style,
+            capture_exclusion,
+            rendered_frame_count,
             blocked_attempts,
         })
     } else {
@@ -607,7 +702,7 @@ pub fn verify_signed_envelope(
     toctou: &ToctouSnapshot,
     now_ms: u64,
 ) -> Result<ReviewApproval, ApprovalIpcError> {
-    if !envelope.visual_style.capture_excluded {
+    if !envelope.visual_style.capture_excluded || !envelope.capture_exclusion.is_enforced() {
         return Err(ApprovalIpcError::CaptureExclusionMissing);
     }
     if !constant_time_eq_nonce(&challenge.nonce, &envelope.attestation.nonce) {
@@ -1011,5 +1106,110 @@ mod tests {
             err3,
             ApprovalIpcError::Authority(ApprovalError::ToctouBoundsDrifted { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn ipc_presenter_enforces_capture_exclusion_and_rejects_unscrolled_and_stale_window() {
+        let secret = IpcSecretKey::generate().expect("key");
+        let authority = ApprovalAuthority::new();
+
+        // 1. Server with unverified capture-exclusion presenter MUST refuse the session.
+        let bad_presenter = Box::new(
+            LiquidGlassApprovalPresenter::default()
+                .with_capture_exclusion(ApprovalCaptureExclusion::unverified()),
+        );
+        let server_bad = ApprovalIpcServer::bind_ephemeral(secret.clone())
+            .await
+            .expect("bind")
+            .with_presenter(bad_presenter);
+        let addr_bad = server_bad.address().clone();
+        let t_bad = tokio::spawn(async move { server_bad.serve_one().await });
+        let client_bad = ApprovalIpcClient::new(addr_bad, secret.clone());
+        let short_challenge = sample_challenge("nonce-bad-cap", "Delete file", false, false);
+        let err_cap = client_bad
+            .request_and_verify(
+                &authority,
+                &short_challenge,
+                10_000,
+                vec![
+                    PillInteraction::ConfirmPress { now_ms: 10_500 },
+                    PillInteraction::ConfirmRelease { now_ms: 10_560 },
+                ],
+                &matching_toctou(),
+                10_600,
+            )
+            .await
+            .unwrap_err();
+        t_bad.await.expect("join").expect("serve_one");
+        assert!(matches!(err_cap, ApprovalIpcError::Rejected(_)));
+
+        // 2. Unscrolled long payload (> 160 chars) MUST remain blocked even after 350ms dwell.
+        let long_summary = "A".repeat(185);
+        let long_challenge = sample_challenge("nonce-long", &long_summary, false, false);
+        let req_unscrolled = ApprovalIpcRequest {
+            auth_token: secret.to_hex(),
+            challenge: long_challenge.clone(),
+            shown_at_ms: 10_000,
+            interactions: vec![
+                PillInteraction::ConfirmPress { now_ms: 10_500 },
+                PillInteraction::ConfirmRelease { now_ms: 10_560 },
+            ],
+        };
+        match process_ipc_request(&req_unscrolled, &secret) {
+            ApprovalIpcResponse::Pending {
+                blocked_attempts, ..
+            } => {
+                assert_eq!(blocked_attempts.len(), 2);
+                assert!(blocked_attempts[0].contains("scrolled"));
+            }
+            other => panic!("unscrolled long payload must NEVER approve: {other:?}"),
+        }
+
+        // 3. Envelope with unverified capture_exclusion metadata is rejected on verification.
+        let ok_req = ApprovalIpcRequest {
+            auth_token: secret.to_hex(),
+            challenge: short_challenge.clone(),
+            shown_at_ms: 10_000,
+            interactions: vec![
+                PillInteraction::ConfirmPress { now_ms: 10_500 },
+                PillInteraction::ConfirmRelease { now_ms: 10_560 },
+            ],
+        };
+        let ApprovalIpcResponse::Settled(mut env) = process_ipc_request(&ok_req, &secret) else {
+            panic!("expected settled envelope");
+        };
+        assert!(env.rendered_frame_count >= 3);
+        assert!(env.capture_exclusion.is_enforced());
+
+        // Stale TOCTOU window change rejected.
+        let mut stale_window = matching_toctou();
+        stale_window.current_window_id = "win-spoofed-overlay".to_owned();
+        assert!(matches!(
+            verify_signed_envelope(
+                &authority,
+                &secret,
+                &short_challenge,
+                &env,
+                &stale_window,
+                10_600
+            ),
+            Err(ApprovalIpcError::Authority(
+                ApprovalError::ToctouWindowChanged { .. }
+            ))
+        ));
+
+        // Tampered capture-exclusion flag rejected.
+        env.capture_exclusion = ApprovalCaptureExclusion::unverified();
+        assert_eq!(
+            verify_signed_envelope(
+                &authority,
+                &secret,
+                &short_challenge,
+                &env,
+                &matching_toctou(),
+                10_600
+            ),
+            Err(ApprovalIpcError::CaptureExclusionMissing)
+        );
     }
 }
