@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use symbiosis_protocol::{
@@ -9,6 +9,12 @@ use thiserror::Error;
 
 /// Maximum allowable target bounding-box edge drift (in pixels) during TOCTOU verification.
 pub const MAX_TOCTOU_BOUNDS_DRIFT_PX: u32 = 2;
+
+/// Maximum allowable age (in milliseconds) of a TOCTOU snapshot relative to verification time.
+pub const MAX_TOCTOU_AGE_MS: u64 = 500;
+
+/// Maximum number of consumed challenge nonces retained in memory before oldest entries are evicted.
+const MAX_CONSUMED_NONCES: usize = 8192;
 
 /// Private zero-sized seal making [`ReviewApproval`] impossible to construct outside this module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,12 +83,34 @@ pub enum ApprovalError {
     DigestMismatch,
     #[error("anti-clickjacking dwell too short: {actual_ms} ms < {required_ms} ms")]
     InsufficientDwell { actual_ms: u64, required_ms: u64 },
+    #[error(
+        "attestation decision timestamp {decided_at_ms} ms is invalid (earliest valid: {earliest_valid_ms} ms)"
+    )]
+    InvalidDecisionTimestamp {
+        decided_at_ms: u64,
+        earliest_valid_ms: u64,
+    },
     #[error("reviewer did not scroll overflowing details to bottom")]
     NotScrolledToEnd,
     #[error("missing physical press-release interaction")]
     MissingPhysicalPressRelease,
     #[error("required F8 hardware 2FA confirmation was not completed")]
     MissingF8TwoFactor,
+    #[error(
+        "TOCTOU snapshot captured at {captured_at_ms} ms predates challenge issuance at {issued_at_ms} ms"
+    )]
+    ToctouPredatesChallenge {
+        captured_at_ms: u64,
+        issued_at_ms: u64,
+    },
+    #[error(
+        "TOCTOU snapshot captured at {captured_at_ms} ms is stale at {now_ms} ms (max age {max_age_ms} ms)"
+    )]
+    ToctouStale {
+        captured_at_ms: u64,
+        now_ms: u64,
+        max_age_ms: u64,
+    },
     #[error("TOCTOU window changed from '{expected}' to '{actual}'")]
     ToctouWindowChanged { expected: String, actual: String },
     #[error("TOCTOU target bounds drifted by {drift_px} px (max {max_px} px)")]
@@ -99,7 +127,7 @@ pub struct ApprovalAuthority {
     min_dwell_ms: u64,
     max_pixel_diff_ratio: f32,
     max_bounds_drift_px: u32,
-    consumed_nonces: Arc<Mutex<HashSet<String>>>,
+    consumed_nonces: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for ApprovalAuthority {
@@ -114,7 +142,7 @@ impl ApprovalAuthority {
             min_dwell_ms: MIN_APPROVAL_DWELL_MS,
             max_pixel_diff_ratio: MAX_TOCTOU_PIXEL_DIFF_RATIO,
             max_bounds_drift_px: MAX_TOCTOU_BOUNDS_DRIFT_PX,
-            consumed_nonces: Arc::new(Mutex::new(HashSet::new())),
+            consumed_nonces: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -122,11 +150,38 @@ impl ApprovalAuthority {
     pub fn is_nonce_consumed(&self, nonce: &ChallengeNonce) -> bool {
         self.consumed_nonces
             .lock()
-            .map_or(true, |set| set.contains(nonce.as_str()))
+            .map_or(true, |map| map.contains_key(nonce.as_str()))
+    }
+
+    /// Returns the number of consumed nonces currently retained in memory.
+    pub fn consumed_nonce_count(&self) -> usize {
+        self.consumed_nonces.lock().map_or(0, |map| map.len())
+    }
+
+    /// Atomically consumes a challenge nonce upon explicit denial or timeout so the challenge
+    /// can never be replayed later to approve the same action.
+    pub fn deny_challenge(
+        &self,
+        challenge: &ApprovalChallenge,
+        now_ms: u64,
+    ) -> Result<(), ApprovalError> {
+        let mut used = self
+            .consumed_nonces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_consumed_nonces(&mut used, now_ms);
+        let nonce_key = challenge.nonce.as_str().to_owned();
+        if used.contains_key(&nonce_key) {
+            return Err(ApprovalError::NonceReplayed { nonce: nonce_key });
+        }
+        let expiry = challenge.expires_at_ms.max(now_ms);
+        used.insert(nonce_key, expiry);
+        Ok(())
     }
 
     /// Verifies every anti-clickjacking, cryptographic binding, and TOCTOU invariant before
     /// issuing a sealed [`ReviewApproval`].
+    #[allow(clippy::too_many_lines)]
     pub fn issue_approval(
         &self,
         challenge: &ApprovalChallenge,
@@ -158,6 +213,22 @@ impl ApprovalAuthority {
                 required_ms: self.min_dwell_ms,
             });
         }
+        let wall_dwell_ms = now_ms.saturating_sub(challenge.issued_at_ms);
+        if wall_dwell_ms < self.min_dwell_ms {
+            return Err(ApprovalError::InsufficientDwell {
+                actual_ms: wall_dwell_ms,
+                required_ms: self.min_dwell_ms,
+            });
+        }
+        let earliest_valid_ms = challenge.issued_at_ms.saturating_add(self.min_dwell_ms);
+        if attestation.decided_at_ms < earliest_valid_ms
+            || attestation.decided_at_ms > challenge.expires_at_ms
+        {
+            return Err(ApprovalError::InvalidDecisionTimestamp {
+                decided_at_ms: attestation.decided_at_ms,
+                earliest_valid_ms,
+            });
+        }
         if challenge.requires_scroll && !attestation.scrolled_to_end {
             return Err(ApprovalError::NotScrolledToEnd);
         }
@@ -166,6 +237,19 @@ impl ApprovalAuthority {
         }
         if challenge.require_f8_2fa && !attestation.f8_2fa_verified {
             return Err(ApprovalError::MissingF8TwoFactor);
+        }
+        if toctou.captured_at_ms < challenge.issued_at_ms {
+            return Err(ApprovalError::ToctouPredatesChallenge {
+                captured_at_ms: toctou.captured_at_ms,
+                issued_at_ms: challenge.issued_at_ms,
+            });
+        }
+        if now_ms.saturating_sub(toctou.captured_at_ms) > MAX_TOCTOU_AGE_MS {
+            return Err(ApprovalError::ToctouStale {
+                captured_at_ms: toctou.captured_at_ms,
+                now_ms,
+                max_age_ms: MAX_TOCTOU_AGE_MS,
+            });
         }
         if toctou.current_window_id != challenge.target_window_id {
             return Err(ApprovalError::ToctouWindowChanged {
@@ -198,11 +282,12 @@ impl ApprovalAuthority {
                 .consumed_nonces
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !used.insert(challenge.nonce.as_str().to_owned()) {
-                return Err(ApprovalError::NonceReplayed {
-                    nonce: challenge.nonce.as_str().to_owned(),
-                });
+            prune_consumed_nonces(&mut used, now_ms);
+            let nonce_key = challenge.nonce.as_str().to_owned();
+            if used.contains_key(&nonce_key) {
+                return Err(ApprovalError::NonceReplayed { nonce: nonce_key });
             }
+            used.insert(nonce_key, challenge.expires_at_ms.max(now_ms));
         }
 
         Ok(ReviewApproval {
@@ -212,6 +297,18 @@ impl ApprovalAuthority {
             nonce: challenge.nonce.clone(),
             approved_at_ms: attestation.decided_at_ms,
         })
+    }
+}
+
+fn prune_consumed_nonces(used: &mut HashMap<String, u64>, now_ms: u64) {
+    used.retain(|_, &mut expires_at| expires_at >= now_ms);
+    if used.len() >= MAX_CONSUMED_NONCES {
+        let mut entries: Vec<(String, u64)> = used.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        entries.sort_by_key(|(_, exp)| *exp);
+        let to_evict = used.len().saturating_sub(MAX_CONSUMED_NONCES - 1);
+        for (key, _) in entries.into_iter().take(to_evict) {
+            used.remove(&key);
+        }
     }
 }
 
@@ -339,5 +436,97 @@ mod tests {
                 .unwrap_err(),
             ApprovalError::MissingPhysicalPressRelease
         );
+    }
+
+    #[test]
+    fn enforces_wall_clock_dwell_monotone_decision_and_toctou_freshness() {
+        let authority = ApprovalAuthority::new();
+        let (challenge, mut attestation, mut toctou) = sample_triple();
+
+        // 1. Forged attestation.dwell_ms = 500 cannot bypass wall-clock dwell (now - issued < 350).
+        attestation.dwell_ms = 500;
+        let err_wall = authority
+            .issue_approval(&challenge, &attestation, &toctou, 10_200)
+            .unwrap_err();
+        assert_eq!(
+            err_wall,
+            ApprovalError::InsufficientDwell {
+                actual_ms: 200,
+                required_ms: 350,
+            }
+        );
+
+        // 2. Non-monotone decided_at_ms (< issued + 350) rejected.
+        attestation.decided_at_ms = 10_200;
+        let err_decided = authority
+            .issue_approval(&challenge, &attestation, &toctou, 10_550)
+            .unwrap_err();
+        assert_eq!(
+            err_decided,
+            ApprovalError::InvalidDecisionTimestamp {
+                decided_at_ms: 10_200,
+                earliest_valid_ms: 10_350,
+            }
+        );
+        attestation.decided_at_ms = 10_500;
+
+        // 3. TOCTOU snapshot predating challenge issuance rejected.
+        toctou.captured_at_ms = 9_999;
+        assert_eq!(
+            authority
+                .issue_approval(&challenge, &attestation, &toctou, 10_550)
+                .unwrap_err(),
+            ApprovalError::ToctouPredatesChallenge {
+                captured_at_ms: 9_999,
+                issued_at_ms: 10_000,
+            }
+        );
+
+        // 4. Stale TOCTOU snapshot (> 500 ms old relative to now_ms) rejected.
+        toctou.captured_at_ms = 10_000;
+        assert_eq!(
+            authority
+                .issue_approval(&challenge, &attestation, &toctou, 10_600)
+                .unwrap_err(),
+            ApprovalError::ToctouStale {
+                captured_at_ms: 10_000,
+                now_ms: 10_600,
+                max_age_ms: MAX_TOCTOU_AGE_MS,
+            }
+        );
+    }
+
+    #[test]
+    fn deny_challenge_consumes_nonce_and_expired_nonces_are_pruned() {
+        let authority = ApprovalAuthority::new();
+        let (challenge, attestation, toctou) = sample_triple();
+
+        authority
+            .deny_challenge(&challenge, 10_400)
+            .expect("first denial consumes nonce");
+        assert!(authority.is_nonce_consumed(&challenge.nonce));
+        assert_eq!(authority.consumed_nonce_count(), 1);
+
+        // Replaying the denied challenge to approve it later MUST fail with NonceReplayed.
+        assert_eq!(
+            authority
+                .issue_approval(&challenge, &attestation, &toctou, 10_550)
+                .unwrap_err(),
+            ApprovalError::NonceReplayed {
+                nonce: "nonce-fixed-1".to_owned(),
+            }
+        );
+
+        // Subsequent challenge after previous challenge expired prunes expired nonces.
+        let (mut next_challenge, _, _) = sample_triple();
+        next_challenge.nonce = ChallengeNonce::new("nonce-fixed-2");
+        next_challenge.issued_at_ms = 50_000;
+        next_challenge.expires_at_ms = 80_000;
+        authority
+            .deny_challenge(&next_challenge, 50_000)
+            .expect("second denial prunes expired first nonce");
+        assert_eq!(authority.consumed_nonce_count(), 1);
+        assert!(!authority.is_nonce_consumed(&challenge.nonce));
+        assert!(authority.is_nonce_consumed(&next_challenge.nonce));
     }
 }
