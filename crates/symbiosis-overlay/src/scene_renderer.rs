@@ -1,13 +1,14 @@
 //! Click-through spatial ink & annotation rasterizer (`Box`, `Circle`, Bezier `Arrow`,
 //! `Badge`, animated `Beacon` + ghost cursor, `AnswerCard`) with dual-stroke
-//! opposite-luminance contrast rims and the mandatory non-removable `'S'` anti-spoofing mark.
+//! opposite-luminance contrast rims, real UTF-8 glyph rasterization, and the mandatory
+//! viewport-clamped non-removable `'S'` anti-spoofing mark.
 
 use symbiosis_protocol::{Point, Rect, ThemeSpec};
 use tiny_skia::{
-    Color as SkColor, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect as SkRect,
-    Stroke, Transform,
+    Color as SkColor, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
+use crate::glyphs::{draw_text_line, draw_text_wrapped, measure_text_width};
 use crate::island_renderer::{
     IslandLayout, alpha_from_unit, build_rounded_rect_path, parse_hex_color, relative_luminance,
     render_dynamic_island_with_transform, sanitize_scale_factor, to_skia_color,
@@ -24,11 +25,14 @@ pub struct RenderedFrame {
 }
 
 impl RenderedFrame {
-    pub(crate) fn from_pixmap(pixmap: &Pixmap) -> Self {
+    /// Consumes `pixmap` without copying its backing pixel buffer (`pixmap.take()`).
+    pub(crate) fn from_pixmap(pixmap: Pixmap) -> Self {
+        let width = pixmap.width();
+        let height = pixmap.height();
         Self {
-            width: pixmap.width(),
-            height: pixmap.height(),
-            rgba_premul: pixmap.data().to_vec(),
+            width,
+            height,
+            rgba_premul: pixmap.take(),
         }
     }
 
@@ -54,12 +58,27 @@ impl RenderedFrame {
             .count()
     }
 
-    /// Returns `true` if any pixel inside `rect` has alpha >= `min_alpha`.
+    /// Returns `true` if any pixel inside `rect` (properly clipped to `[0..width) x [0..height)`)
+    /// has alpha >= `min_alpha`.
     pub fn region_has_ink(&self, rect: Rect, min_alpha: u8) -> bool {
-        let x0 = u32::try_from(rect.x.max(0)).unwrap_or(0).min(self.width);
-        let y0 = u32::try_from(rect.y.max(0)).unwrap_or(0).min(self.height);
-        let x1 = x0.saturating_add(rect.width).min(self.width);
-        let y1 = y0.saturating_add(rect.height).min(self.height);
+        let w_i64 = i64::from(self.width);
+        let h_i64 = i64::from(self.height);
+        let x0_i64 = i64::from(rect.x).clamp(0, w_i64);
+        let y0_i64 = i64::from(rect.y).clamp(0, h_i64);
+        let x1_i64 = i64::from(rect.x)
+            .saturating_add(i64::from(rect.width))
+            .clamp(0, w_i64);
+        let y1_i64 = i64::from(rect.y)
+            .saturating_add(i64::from(rect.height))
+            .clamp(0, h_i64);
+        if x1_i64 <= x0_i64 || y1_i64 <= y0_i64 {
+            return false;
+        }
+
+        let x0 = u32::try_from(x0_i64).unwrap_or(0);
+        let y0 = u32::try_from(y0_i64).unwrap_or(0);
+        let x1 = u32::try_from(x1_i64).unwrap_or(self.width);
+        let y1 = u32::try_from(y1_i64).unwrap_or(self.height);
 
         for y in y0..y1 {
             for x in x0..x1 {
@@ -72,6 +91,46 @@ impl RenderedFrame {
         }
         false
     }
+}
+
+/// Canonical bounding rectangle for a [`HudPrimitive::Badge`], shared identically between
+/// the rasterizer and [`crate::hit_test`].
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn badge_bounds(anchor: Point, text: &str) -> Rect {
+    let text_w = measure_text_width(text, 11.0).min(32.0 * 11.0 * 0.62);
+    let width = (text_w + 20.0).ceil().max(40.0) as u32;
+    Rect {
+        x: anchor.x,
+        y: anchor.y,
+        width,
+        height: 24,
+    }
+}
+
+/// Canonical cubic Bezier control points `(c1, c2)` for a [`HudPrimitive::Arrow`] from `from`
+/// to `to`, shared identically between the rasterizer and [`crate::hit_test`].
+#[allow(clippy::cast_precision_loss)]
+pub fn arrow_bezier_control_points(from: Point, to: Point) -> ((f32, f32), (f32, f32)) {
+    let x0 = from.x as f32;
+    let y0 = from.y as f32;
+    let x1 = to.x as f32;
+    let y1 = to.y as f32;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = dx.hypot(dy).max(1.0);
+    let bow = (len * 0.16).clamp(8.0, 42.0);
+    let nx = -dy / len;
+    let ny = dx / len;
+    let c1 = (x0 + dx * 0.33 + nx * bow, y0 + dy * 0.33 + ny * bow);
+    let c2 = (
+        x0 + dx * 0.67 + nx * bow * 0.6,
+        y0 + dy * 0.67 + ny * bow * 0.6,
+    );
+    (c1, c2)
 }
 
 /// Computes an opposite-luminance contrast halo color so strokes stay legible on both
@@ -133,7 +192,7 @@ pub fn render_hud_scene_hidpi(
         .ok_or_else(|| OverlayError::Backend("invalid viewport dimensions".to_owned()))?;
 
     if scene.primitives.is_empty() && scene.dynamic_island.is_none() {
-        return Ok(RenderedFrame::from_pixmap(&pixmap));
+        return Ok(RenderedFrame::from_pixmap(pixmap));
     }
 
     // 1. Render all spatial ink primitives.
@@ -147,14 +206,22 @@ pub fn render_hud_scene_hidpi(
         render_dynamic_island_with_transform(&mut pixmap, layout, island, &scene.theme, transform)?;
     }
 
-    // 3. Always render the mandatory non-removable `'S'` anti-spoofing mark on top.
+    // 3. Always render the mandatory non-removable `'S'` anti-spoofing mark clamped strictly
+    // inside the visible viewport so no scene can push it off-screen!
     let mark = scene
         .anti_spoofing_mark
         .as_ref()
         .ok_or(OverlayError::MissingAntiSpoofingMark)?;
-    render_anti_spoofing_mark(&mut pixmap, mark, &scene.theme, transform)?;
+    render_anti_spoofing_mark(
+        &mut pixmap,
+        mark,
+        logical_width,
+        logical_height,
+        &scene.theme,
+        transform,
+    )?;
 
-    Ok(RenderedFrame::from_pixmap(&pixmap))
+    Ok(RenderedFrame::from_pixmap(pixmap))
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -205,16 +272,16 @@ fn render_primitive(
             text: label,
             background,
         } => {
-            let badge_w = ((label.chars().count().clamp(2, 32) as f32) * 7.5 + 20.0).max(40.0);
-            let badge_h = 24.0;
-            let x = anchor.x as f32;
-            let y = anchor.y as f32;
+            let rect = badge_bounds(*anchor, label);
+            let badge_w = rect.width as f32;
+            let badge_h = rect.height as f32;
+            let x = rect.x as f32;
+            let y = rect.y as f32;
             if let Some(path) = build_rounded_rect_path(x, y, badge_w, badge_h, 12.0) {
                 let mut fill_paint = Paint::default();
                 fill_paint.set_color(to_skia_color(*background));
                 fill_paint.anti_alias = true;
                 pixmap.fill_path(&path, &fill_paint, FillRule::Winding, transform, None);
-                // Opposite-luminance outer rim.
                 let rim = opposite_luminance_rim(*background);
                 let mut rim_paint = Paint::default();
                 rim_paint.set_color(to_skia_color(rim));
@@ -229,17 +296,31 @@ fn render_primitive(
                     transform,
                     None,
                 );
-                // Legible contrasting text bar inside badge.
                 let fg = if relative_luminance(*background) > 0.5 {
-                    SkColor::from_rgba8(15, 23, 42, 230)
+                    Color {
+                        r: 15,
+                        g: 23,
+                        b: 42,
+                        a: 240,
+                    }
                 } else {
-                    SkColor::from_rgba8(248, 250, 252, 235)
+                    Color {
+                        r: 248,
+                        g: 250,
+                        b: 252,
+                        a: 245,
+                    }
                 };
-                if let Some(bar) = SkRect::from_xywh(x + 10.0, y + 10.0, badge_w - 20.0, 4.0) {
-                    let mut p = Paint::default();
-                    p.set_color(fg);
-                    pixmap.fill_rect(bar, &p, transform, None);
-                }
+                draw_text_line(
+                    pixmap,
+                    label,
+                    x + 10.0,
+                    y + 6.5,
+                    11.0,
+                    (badge_w - 20.0).max(8.0),
+                    fg,
+                    transform,
+                );
             }
         }
         HudPrimitive::Beacon {
@@ -254,7 +335,6 @@ fn render_primitive(
             let outer_r = base_r * (1.0 + phase * 1.15);
             let outer_alpha = alpha_from_unit((1.0 - phase) * 0.85);
 
-            // Expanding animated outer pulse ring with contrast rim.
             if let Some(outer_ring) = PathBuilder::from_circle(cx, cy, outer_r) {
                 let pulse_color = Color {
                     r: accent.r,
@@ -265,12 +345,10 @@ fn render_primitive(
                 stroke_with_contrast_rim(pixmap, &outer_ring, pulse_color, 2.5, transform);
             }
 
-            // Inner anchor ring.
             if let Some(inner_ring) = PathBuilder::from_circle(cx, cy, base_r * 0.65) {
                 stroke_with_contrast_rim(pixmap, &inner_ring, accent, 2.0, transform);
             }
 
-            // Ghost cursor pointer anchored at beacon center.
             render_ghost_cursor(pixmap, cx, cy, accent, transform);
         }
         HudPrimitive::AnswerCard {
@@ -283,13 +361,11 @@ fn render_primitive(
             let w = bounds.width as f32;
             let h = bounds.height as f32;
             if let Some(card_path) = build_rounded_rect_path(x, y, w, h, 16.0) {
-                // Liquid Glass translucent fill.
                 let mut fill_paint = Paint::default();
                 fill_paint.set_color(to_skia_color(surface));
                 fill_paint.anti_alias = true;
                 pixmap.fill_path(&card_path, &fill_paint, FillRule::Winding, transform, None);
 
-                // Dual-stroke contrast rim.
                 let border_color = Color {
                     r: accent.r,
                     g: accent.g,
@@ -298,32 +374,43 @@ fn render_primitive(
                 };
                 stroke_with_contrast_rim(pixmap, &card_path, border_color, 1.5, transform);
 
-                // Header accent bar + title/body ink bars.
                 if w > 36.0 && h > 36.0 {
-                    let title_w = ((title.len() as f32) * 5.2).min(w - 56.0).max(16.0);
-                    if let Some(title_rect) = SkRect::from_xywh(x + 14.0, y + 14.0, title_w, 6.0) {
-                        let mut tp = Paint::default();
-                        tp.set_color(to_skia_color(accent));
-                        pixmap.fill_rect(title_rect, &tp, transform, None);
-                    }
-                    let body_lines = (body.len() / 28).clamp(1, 3);
-                    for line in 0..body_lines {
-                        let ly = y + 30.0 + (line as f32) * 10.0;
-                        if ly + 4.0 < y + h - 8.0
-                            && let Some(body_rect) = SkRect::from_xywh(
-                                x + 14.0,
-                                ly,
-                                (w - 28.0) * (1.0 - (line as f32) * 0.14),
-                                4.0,
-                            )
-                        {
-                            let mut bp = Paint::default();
-                            bp.set_color(SkColor::from_rgba8(text.r, text.g, text.b, 185));
-                            pixmap.fill_rect(body_rect, &bp, transform, None);
-                        }
+                    // Readable title glyphs in accent color.
+                    draw_text_line(
+                        pixmap,
+                        title,
+                        x + 14.0,
+                        y + 11.0,
+                        12.0,
+                        (w - 48.0).max(16.0),
+                        accent,
+                        transform,
+                    );
+
+                    // Wrapped body glyphs inside remaining vertical card height.
+                    let avail_h = (h - 36.0).max(0.0);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let max_lines = ((avail_h / 14.0).floor() as usize).clamp(1, 5);
+                    if avail_h >= 10.0 {
+                        draw_text_wrapped(
+                            pixmap,
+                            body,
+                            x + 14.0,
+                            y + 30.0,
+                            10.0,
+                            14.0,
+                            (w - 28.0).max(16.0),
+                            max_lines,
+                            Color {
+                                r: text.r,
+                                g: text.g,
+                                b: text.b,
+                                a: 230,
+                            },
+                            transform,
+                        );
                     }
 
-                    // Hover `×` dismiss pill indicator in top-right corner.
                     render_dismiss_pill(pixmap, x + w - 18.0, y + 18.0, text, transform);
                 }
             }
@@ -377,17 +464,7 @@ fn render_bezier_arrow(
     let y0 = from.y as f32;
     let x1 = to.x as f32;
     let y1 = to.y as f32;
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let len = dx.hypot(dy).max(1.0);
-    // Gentle perpendicular bow for smooth spatial Bezier callout curve.
-    let bow = (len * 0.16).clamp(8.0, 42.0);
-    let nx = -dy / len;
-    let ny = dx / len;
-    let c1x = x0 + dx * 0.33 + nx * bow;
-    let c1y = y0 + dy * 0.33 + ny * bow;
-    let c2x = x0 + dx * 0.67 + nx * bow * 0.6;
-    let c2y = y0 + dy * 0.67 + ny * bow * 0.6;
+    let ((c1x, c1y), (c2x, c2y)) = arrow_bezier_control_points(from, to);
 
     let mut shaft = PathBuilder::new();
     shaft.move_to(x0, y0);
@@ -396,7 +473,6 @@ fn render_bezier_arrow(
         stroke_with_contrast_rim(pixmap, &shaft_path, stroke, 3.0, transform);
     }
 
-    // Arrowhead aligned with tangent at endpoint `(to - c2)`.
     let tx = x1 - c2x;
     let ty = y1 - c2y;
     let tlen = tx.hypot(ty).max(1.0);
@@ -478,18 +554,23 @@ fn render_dismiss_pill(pixmap: &mut Pixmap, cx: f32, cy: f32, fg: Color, transfo
     }
 }
 
-/// Renders the mandatory non-removable `'S'` anti-spoofing mark at `mark.corner_anchor`.
+/// Renders the mandatory non-removable `'S'` anti-spoofing mark and its label, clamped
+/// strictly inside `[8 .. logical_width - 32] x [8 .. logical_height - 32]`.
 #[allow(clippy::cast_precision_loss)]
 fn render_anti_spoofing_mark(
     pixmap: &mut Pixmap,
     mark: &AntiSpoofingMark,
+    logical_width: u32,
+    logical_height: u32,
     theme: &ThemeSpec,
     transform: Transform,
 ) -> Result<(), OverlayError> {
     let accent = parse_hex_color(&theme.accent_hex, mark.opacity_alpha)
         .ok_or(OverlayError::InvalidThemeSpec)?;
-    let x = mark.corner_anchor.x as f32;
-    let y = mark.corner_anchor.y as f32;
+    let max_x = (logical_width as f32 - 32.0).max(8.0);
+    let max_y = (logical_height as f32 - 32.0).max(8.0);
+    let x = (mark.corner_anchor.x as f32).clamp(8.0, max_x);
+    let y = (mark.corner_anchor.y as f32).clamp(8.0, max_y);
     let size = 24.0;
 
     // Translucent dark shield medallion with dual-stroke rim.
@@ -529,6 +610,39 @@ fn render_anti_spoofing_mark(
             transform,
             None,
         );
+    }
+
+    // Render readable anti-spoofing label pill beside the `'S'` medallion when room permits.
+    let label_x = x + size + 6.0;
+    let remaining_w = (logical_width as f32) - label_x - 8.0;
+    if remaining_w >= 36.0 {
+        let pill_w = (measure_text_width(&mark.label, 9.5) + 12.0).min(remaining_w);
+        if let Some(lbl_bg) = build_rounded_rect_path(label_x, y + 3.0, pill_w, 18.0, 6.0) {
+            let mut bg_paint = Paint::default();
+            bg_paint.set_color(SkColor::from_rgba8(
+                11,
+                15,
+                23,
+                mark.opacity_alpha.saturating_sub(20),
+            ));
+            bg_paint.anti_alias = true;
+            pixmap.fill_path(&lbl_bg, &bg_paint, FillRule::Winding, transform, None);
+            draw_text_line(
+                pixmap,
+                &mark.label,
+                label_x + 6.0,
+                y + 7.0,
+                9.5,
+                (pill_w - 12.0).max(8.0),
+                Color {
+                    r: 241,
+                    g: 245,
+                    b: 249,
+                    a: mark.opacity_alpha,
+                },
+                transform,
+            );
+        }
     }
 
     Ok(())
@@ -594,6 +708,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn renders_all_primitives_and_mandatory_s_anti_spoofing_mark() {
         let mut backend = SoftwareOverlayBackend::new(800, 600);
         let scene = HudScene::new(vec![
@@ -678,6 +793,17 @@ mod tests {
             150
         ));
 
+        // Negative off-screen query must NOT falsely inspect [0..50].
+        assert!(!frame.region_has_ink(
+            Rect {
+                x: -100,
+                y: 16,
+                width: 50,
+                height: 24,
+            },
+            1
+        ));
+
         // Box interior center must stay transparent (hollow click-through ink).
         assert_eq!(frame.pixel_at(170, 165), Some([0, 0, 0, 0]));
 
@@ -700,6 +826,99 @@ mod tests {
             },
             100
         ));
+    }
+
+    #[test]
+    fn clamps_oversized_anti_spoofing_anchor_and_rejects_negative_anchor() {
+        let mut scene = HudScene::new(vec![HudPrimitive::Beacon {
+            center: Point { x: 200, y: 150 },
+            radius: 16,
+            pulse_phase_ms: 100,
+        }]);
+        // Negative anchor rejected in validate()
+        scene.anti_spoofing_mark = Some(AntiSpoofingMark {
+            label: "SYMBIOSIS".to_owned(),
+            corner_anchor: Point { x: -500, y: -500 },
+            opacity_alpha: 255,
+        });
+        assert_eq!(scene.validate(), Err(OverlayError::MissingAntiSpoofingMark));
+
+        // Huge positive anchor clamped strictly inside visible 640x480 viewport
+        scene.anti_spoofing_mark = Some(AntiSpoofingMark {
+            label: "SYMBIOSIS".to_owned(),
+            corner_anchor: Point {
+                x: 99_999,
+                y: 99_999,
+            },
+            opacity_alpha: 255,
+        });
+        let frame = render_hud_scene(&scene, 640, 480).expect("clamped mark renders");
+        assert!(frame.region_has_ink(
+            Rect {
+                x: 608,
+                y: 448,
+                width: 32,
+                height: 32,
+            },
+            150
+        ));
+    }
+
+    #[test]
+    fn badge_and_answer_card_render_real_distinct_text_glyphs() {
+        let scene_a = HudScene::new(vec![
+            HudPrimitive::Badge {
+                anchor: Point { x: 80, y: 120 },
+                text: "Send".to_owned(),
+                background: Color {
+                    r: 16,
+                    g: 185,
+                    b: 129,
+                    a: 240,
+                },
+            },
+            HudPrimitive::AnswerCard {
+                bounds: Rect {
+                    x: 80,
+                    y: 200,
+                    width: 260,
+                    height: 100,
+                },
+                title: "Approve".to_owned(),
+                body: "Submit order #42".to_owned(),
+            },
+        ])
+        .with_dynamic_island(None);
+
+        let scene_b = HudScene::new(vec![
+            HudPrimitive::Badge {
+                anchor: Point { x: 80, y: 120 },
+                text: "Stop".to_owned(),
+                background: Color {
+                    r: 16,
+                    g: 185,
+                    b: 129,
+                    a: 240,
+                },
+            },
+            HudPrimitive::AnswerCard {
+                bounds: Rect {
+                    x: 80,
+                    y: 200,
+                    width: 260,
+                    height: 100,
+                },
+                title: "Decline".to_owned(),
+                body: "Cancel request!".to_owned(),
+            },
+        ])
+        .with_dynamic_island(None);
+
+        // Same lengths ("Send"/"Stop", "Approve"/"Decline"), so placeholder bars would be identical,
+        // whereas real glyph rasterization produces distinct pixel output!
+        let frame_a = render_hud_scene(&scene_a, 480, 360).expect("render a");
+        let frame_b = render_hud_scene(&scene_b, 480, 360).expect("render b");
+        assert_ne!(frame_a.rgba_premul, frame_b.rgba_premul);
     }
 
     #[test]

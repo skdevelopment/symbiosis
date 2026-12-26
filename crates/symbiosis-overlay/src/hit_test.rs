@@ -6,7 +6,7 @@
 
 use symbiosis_protocol::{Point, Rect};
 
-use crate::scene_renderer::RenderedFrame;
+use crate::scene_renderer::{RenderedFrame, arrow_bezier_control_points, badge_bounds};
 use crate::{HudPrimitive, HudScene};
 
 /// Explicit hover `×` dismiss pill region associated with a HUD primitive.
@@ -68,15 +68,6 @@ pub fn hit_test_click(
     point: Point,
     explicit_dismiss_pills: &[DismissPill],
 ) -> HitTarget {
-    if !scene.click_through {
-        // Even if a scene requests non-click-through, dismiss pills still take priority.
-        if let Some(pill) = find_dismiss_pill(point, explicit_dismiss_pills) {
-            return HitTarget::DismissPill {
-                primitive_index: pill.primitive_index,
-            };
-        }
-    }
-
     if let Some(pill) = find_dismiss_pill(point, explicit_dismiss_pills) {
         return HitTarget::DismissPill {
             primitive_index: pill.primitive_index,
@@ -161,24 +152,10 @@ pub fn is_on_hollow_stroke_band(primitive: &HudPrimitive, point: Point, toleranc
             (dist - f32::from(*radius)).abs() <= tol + 3.0
         }
         HudPrimitive::Arrow { from, to, .. } => {
-            distance_point_to_segment(
-                px,
-                py,
-                from.x as f32,
-                from.y as f32,
-                to.x as f32,
-                to.y as f32,
-            ) <= tol + 4.0
+            distance_point_to_bezier_arrow(px, py, *from, *to) <= tol + 4.0
         }
         HudPrimitive::Badge { anchor, text, .. } => {
-            let char_count = u32::try_from(text.chars().count().clamp(2, 32)).unwrap_or(32);
-            let width = char_count.saturating_mul(8).saturating_add(20).max(40);
-            let bounds = Rect {
-                x: anchor.x,
-                y: anchor.y,
-                width,
-                height: 24,
-            };
+            let bounds = badge_bounds(*anchor, text);
             is_on_rect_border(bounds, px, py, tol + 1.5)
         }
     }
@@ -204,6 +181,40 @@ fn is_on_rect_border(bounds: Rect, px: f32, py: f32, half_band: f32) -> bool {
         && py > top + half_band
         && py < bottom - half_band;
     !in_inner
+}
+
+/// Evaluates minimum Euclidean distance from `(px, py)` to the exact cubic Bezier curve
+/// rendered by `render_bezier_arrow` (16-segment polyline subdivision).
+#[allow(clippy::cast_precision_loss)]
+fn distance_point_to_bezier_arrow(px: f32, py: f32, from: Point, to: Point) -> f32 {
+    const SEGMENTS: usize = 16;
+    let x0 = from.x as f32;
+    let y0 = from.y as f32;
+    let x3 = to.x as f32;
+    let y3 = to.y as f32;
+    let ((x1, y1), (x2, y2)) = arrow_bezier_control_points(from, to);
+
+    let eval = |t: f32| -> (f32, f32) {
+        let u = 1.0 - t;
+        let uu = u * u;
+        let tt = t * t;
+        let bx = uu * u * x0 + 3.0 * uu * t * x1 + 3.0 * u * tt * x2 + tt * t * x3;
+        let by = uu * u * y0 + 3.0 * uu * t * y1 + 3.0 * u * tt * y2 + tt * t * y3;
+        (bx, by)
+    };
+
+    let mut min_dist = f32::INFINITY;
+    let mut prev = (x0, y0);
+    for i in 1..=SEGMENTS {
+        let t = (i as f32) / (SEGMENTS as f32);
+        let curr = eval(t);
+        let d = distance_point_to_segment(px, py, prev.0, prev.1, curr.0, curr.1);
+        if d < min_dist {
+            min_dist = d;
+        }
+        prev = curr;
+    }
+    min_dist
 }
 
 fn distance_point_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -322,5 +333,51 @@ mod tests {
             hit_test_click(&scene, Point { x: 502, y: 216 }, &[]),
             HitTarget::DismissPill { primitive_index: 0 }
         );
+    }
+
+    #[test]
+    fn bezier_arrow_and_badge_hit_test_match_rendered_geometry() {
+        let from = Point { x: 100, y: 200 };
+        let to = Point { x: 300, y: 200 };
+        let arrow = HudPrimitive::Arrow {
+            from,
+            to,
+            stroke: Color {
+                r: 245,
+                g: 158,
+                b: 11,
+                a: 255,
+            },
+        };
+        // Evaluate exact Bezier midpoint (t = 0.5) which bows significantly off the straight segment!
+        let ((c1x, c1y), (c2x, c2y)) = arrow_bezier_control_points(from, to);
+        #[allow(clippy::cast_possible_truncation)]
+        let mid = Point {
+            x: (0.125 * 100.0 + 0.375 * c1x + 0.375 * c2x + 0.125 * 300.0).round() as i32,
+            y: (0.125 * 200.0 + 0.375 * c1y + 0.375 * c2y + 0.125 * 200.0).round() as i32,
+        };
+        assert!(
+            (mid.y - 200).abs() >= 10,
+            "arrow should bow off straight line"
+        );
+        assert!(is_on_hollow_stroke_band(&arrow, mid, 3.0));
+
+        // Badge border matches shared badge_bounds() exact right edge.
+        let badge = HudPrimitive::Badge {
+            anchor: Point { x: 50, y: 80 },
+            text: "Confirm Action".to_owned(),
+            background: Color {
+                r: 16,
+                g: 185,
+                b: 129,
+                a: 240,
+            },
+        };
+        let bounds = badge_bounds(Point { x: 50, y: 80 }, "Confirm Action");
+        let right_edge = Point {
+            x: bounds.x + i32::try_from(bounds.width).unwrap_or(0),
+            y: bounds.y + 12,
+        };
+        assert!(is_on_hollow_stroke_band(&badge, right_edge, 2.0));
     }
 }

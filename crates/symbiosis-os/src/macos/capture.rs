@@ -1,5 +1,6 @@
-//! macOS 14+ `ScreenCaptureKit` / `CoreGraphics` capture driver with 64x40 Y-plane [`LumaGrid`],
-//! self-PID & password-manager window exclusion, and pre-JPEG `+4 px` password blackout.
+//! macOS `CoreGraphics` capture driver with 64x40 Y-plane [`LumaGrid`],
+//! self-PID & password-manager window exclusion (fail-closed!), Retina-scaled pre-JPEG
+//! `+4 px` password blackout, and masked JPEG encoding.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -9,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use symbiosis_protocol::{ControlNode, FrameSignature, Rect};
 
-use crate::imaging::{LumaGrid, blackout_bgra_rects, should_exclude_window};
+use crate::imaging::{LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg, should_exclude_window};
 use crate::macos::ffi::{
     self, CFArrayCreate, CFArrayGetCount, CFArrayGetValueAtIndex, CFDataGetBytePtr,
     CFDataGetLength, CFDictionaryGetValue, CG_NULL_WINDOW_ID,
@@ -137,7 +138,38 @@ pub fn enumerate_on_screen_windows() -> Vec<MacWindowInfo> {
     result
 }
 
-/// macOS screen capture engine excluding self-PID & password-manager windows.
+/// Scales logical AXUIElement blackout rectangles into physical Retina pixel coordinates
+/// relative to the captured display's logical origin.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn scale_logical_rects_to_backing_pixels(
+    rects: &[Rect],
+    display_origin_x: f64,
+    display_origin_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+) -> Vec<Rect> {
+    let sx = if scale_x.is_finite() && scale_x > 0.0 {
+        scale_x
+    } else {
+        1.0
+    };
+    let sy = if scale_y.is_finite() && scale_y > 0.0 {
+        scale_y
+    } else {
+        1.0
+    };
+    rects
+        .iter()
+        .map(|r| Rect {
+            x: ((f64::from(r.x) - display_origin_x) * sx).floor() as i32,
+            y: ((f64::from(r.y) - display_origin_y) * sy).floor() as i32,
+            width: ((f64::from(r.width) * sx).ceil().max(0.0)) as u32,
+            height: ((f64::from(r.height) * sy).ceil().max(0.0)) as u32,
+        })
+        .collect()
+}
+
+/// macOS screen capture engine excluding self-PID & password-manager windows fail-closed.
 pub struct MacOsCapture {
     sck_available: bool,
     epoch: AtomicU64,
@@ -163,14 +195,47 @@ impl MacOsCapture {
         self.sck_available
     }
 
+    /// Captures the main display excluding self-PID and vault windows.
+    ///
+    /// Security invariant (C7): NEVER falls back to unfiltered `CGDisplayCreateImage` when
+    /// excluded windows exist — fails closed with a solid black frame or explicit error so
+    /// password-manager vaults and Symbiosis's own windows can never leak in clear pixels!
     #[allow(unsafe_code)]
     fn grab_composite_bgra(
         allowed_window_ids: &[*const c_void],
-    ) -> Result<(u32, u32, usize, Vec<u8>), OsError> {
+        has_excluded_windows: bool,
+    ) -> Result<(u32, u32, usize, Vec<u8>, f64, f64, f64, f64), OsError> {
         // SAFETY: Captures composite `CGImageRef` excluding self-PID and vault windows; always released.
         unsafe {
             let main_display = CGMainDisplayID();
             let bounds = CGDisplayBounds(main_display);
+            let logical_w = bounds.size.width.max(1.0);
+            let logical_h = bounds.size.height.max(1.0);
+
+            if allowed_window_ids.is_empty() && has_excluded_windows {
+                // Every on-screen window is excluded (e.g. fullscreen 1Password/Bitwarden).
+                // Fail closed with a solid black BGRA buffer.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let w = logical_w.round().max(1.0) as u32;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let h = logical_h.round().max(1.0) as u32;
+                let stride = (w as usize).saturating_mul(4);
+                let mut black = vec![0u8; stride.saturating_mul(h as usize)];
+                for px in black.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                return Ok((
+                    w,
+                    h,
+                    stride,
+                    black,
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    1.0,
+                    1.0,
+                ));
+            }
+
             let image = if allowed_window_ids.is_empty() {
                 CGDisplayCreateImage(main_display)
             } else {
@@ -188,6 +253,12 @@ impl MacOsCapture {
                     i
                 };
                 if img.is_null() {
+                    if has_excluded_windows {
+                        return Err(OsError::Driver(
+                            "macOS filtered CGWindowListCreateImageFromArray failed while excluded vault windows are present; refusing unfiltered capture fallback"
+                                .to_owned(),
+                        ));
+                    }
                     CGDisplayCreateImage(main_display)
                 } else {
                     img
@@ -196,7 +267,7 @@ impl MacOsCapture {
 
             if image.is_null() {
                 return Err(OsError::Driver(
-                    "macOS ScreenCaptureKit/CoreGraphics returned null CGImage".to_owned(),
+                    "macOS CoreGraphics capture returned null CGImage".to_owned(),
                 ));
             }
 
@@ -223,14 +294,26 @@ impl MacOsCapture {
             } else {
                 std::slice::from_raw_parts(ptr_bytes, byte_len).to_vec()
             };
-            Ok((w, h, stride, buf))
+            let scale_x = f64::from(w) / logical_w;
+            let scale_y = f64::from(h) / logical_h;
+            Ok((
+                w,
+                h,
+                stride,
+                buf,
+                bounds.origin.x,
+                bounds.origin.y,
+                scale_x,
+                scale_y,
+            ))
         }
     }
 
-    /// Captures the main display excluding self-PID and password-manager windows, applies
-    /// `+4 px` password blackout to raw BGRA pixels, and downsamples via 64x40 [`LumaGrid`].
     #[allow(unsafe_code)]
-    pub fn capture(&self, controls: &[ControlNode]) -> Result<CapturedFrame, OsError> {
+    fn capture_masked_pixels(
+        &self,
+        controls: &[ControlNode],
+    ) -> Result<(u32, u32, usize, Vec<u8>, Vec<Rect>, String, String), OsError> {
         // SAFETY: `CGPreflightScreenCaptureAccess` checks TCC screen recording entitlement without prompting.
         let permitted = unsafe { CGPreflightScreenCaptureAccess() };
         if !permitted {
@@ -245,16 +328,53 @@ impl MacOsCapture {
             .iter()
             .find(|w| w.layer == 0 && w.owner_pid != self_pid && !w.owner_name.is_empty());
 
-        let allowed_window_ids: Vec<*const c_void> = windows
-            .iter()
-            .filter(|w| !should_exclude_window(w.owner_pid, self_pid, &w.owner_name, &w.title))
-            .map(|w| w.window_id as usize as *const c_void)
-            .collect();
+        let mut has_excluded_windows = false;
+        let mut allowed_window_ids: Vec<*const c_void> = Vec::with_capacity(windows.len());
+        for w in &windows {
+            if should_exclude_window(w.owner_pid, self_pid, &w.owner_name, &w.title) {
+                has_excluded_windows = true;
+            } else {
+                allowed_window_ids.push(w.window_id as usize as *const c_void);
+            }
+        }
 
-        let (width, height, stride, mut pixels) = Self::grab_composite_bgra(&allowed_window_ids)?;
+        let (width, height, stride, mut pixels, origin_x, origin_y, scale_x, scale_y) =
+            Self::grab_composite_bgra(&allowed_window_ids, has_excluded_windows)?;
 
-        let blackout_rects = password_blackout_rects(controls);
-        blackout_bgra_rects(&mut pixels, width, height, stride, &blackout_rects);
+        let logical_blackout = password_blackout_rects(controls);
+        let scaled_blackout = scale_logical_rects_to_backing_pixels(
+            &logical_blackout,
+            origin_x,
+            origin_y,
+            scale_x,
+            scale_y,
+        );
+        blackout_bgra_rects(&mut pixels, width, height, stride, &scaled_blackout);
+
+        let (active_window_id, active_app_name) = match active_win {
+            Some(w) => (
+                format!("cg:{}:pid:{}", w.window_id, w.owner_pid),
+                w.owner_name.clone(),
+            ),
+            None => ("cg:0".to_owned(), "macOS".to_owned()),
+        };
+
+        Ok((
+            width,
+            height,
+            stride,
+            pixels,
+            scaled_blackout,
+            active_window_id,
+            active_app_name,
+        ))
+    }
+
+    /// Captures the main display excluding self-PID and password-manager windows, applies
+    /// Retina-scaled `+4 px` password blackout to raw BGRA pixels, and downsamples via 64x40 [`LumaGrid`].
+    pub fn capture(&self, controls: &[ControlNode]) -> Result<CapturedFrame, OsError> {
+        let (width, height, stride, pixels, blackout_rects, active_window_id, active_app_name) =
+            self.capture_masked_pixels(controls)?;
         let grid = LumaGrid::from_bgra(&pixels, width, height, stride);
 
         let dirty_rects = {
@@ -271,11 +391,6 @@ impl MacOsCapture {
         };
 
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let (active_window_id, active_app_name) = match active_win {
-            Some(w) => (format!("cg:{}", w.window_id), w.owner_name.clone()),
-            None => ("cg:0".to_owned(), "macOS".to_owned()),
-        };
-
         Ok(CapturedFrame {
             signature: FrameSignature {
                 epoch,
@@ -289,6 +404,12 @@ impl MacOsCapture {
             active_window_id,
             active_app_name,
         })
+    }
+
+    /// Captures a password- and vault-blacked-out JPEG screenshot for multimodal planners.
+    pub fn capture_masked_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
+        let (width, height, stride, pixels, _, _, _) = self.capture_masked_pixels(controls)?;
+        encode_bgra_to_jpeg(&pixels, width, height, stride, 75)
     }
 }
 

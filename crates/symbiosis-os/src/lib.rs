@@ -28,12 +28,15 @@ pub use diagnostics::{
 pub use fake::FakeDesktop;
 pub use imaging::{
     HdrToSdrLut, LUMA_GRID_HEIGHT, LUMA_GRID_LEN, LUMA_GRID_WIDTH, LumaGrid, blackout_bgra_rects,
-    blackout_rgb_rects, blackout_rgba_rects, is_excluded_vault_window, should_exclude_window,
+    blackout_rgb_rects, blackout_rgba_rects, encode_bgra_to_jpeg, encode_rgb_to_jpeg,
+    is_excluded_vault_window, should_exclude_window,
 };
 pub use input_common::{
     DoubleEscapeDetector, DynamicXkbKeymapBuilder, HeldInputLedger, KeyChord, KeyModifier,
     LogicalKey, OwnedHeldInput, PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG,
-    SYMBIOSIS_EVENT_TAG_U64, SYMBIOSIS_EVENT_TAG_USIZE, parse_key_chord, unicode_to_x11_keysym,
+    SYMBIOSIS_EVENT_TAG_U64, SYMBIOSIS_EVENT_TAG_USIZE, ScrollDelta,
+    default_input_ledger_journal_path, parse_key_chord, parse_scroll_payload,
+    unicode_to_x11_keysym, us_qwerty_evdev_for_char,
 };
 pub use perception::{
     CaretFlickerDetector, MotionRing, PASSWORD_BLACKOUT_PAD_PX, password_blackout_rects,
@@ -107,6 +110,13 @@ pub enum OsError {
 #[async_trait]
 pub trait CaptureDriver: Send + Sync {
     async fn capture_frame(&self) -> Result<CapturedFrame, OsError>;
+
+    /// Captures a password- and vault-blacked-out JPEG screenshot for multimodal planners.
+    ///
+    /// Drivers that do not support screenshot encoding default to `Ok(None)`.
+    async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -119,6 +129,15 @@ pub trait InputDriver: Send + Sync {
     async fn execute(&self, action: &Action) -> Result<(), OsError>;
     async fn move_cursor(&self, point: Point) -> Result<(), OsError>;
     async fn release_all_owned_inputs(&self) -> Result<(), OsError>;
+
+    /// Releases a specific set of Symbiosis-owned keys and mouse buttons (for example,
+    /// orphaned inputs drained from a crash-recovery journal by `symbiosis-supervisor`).
+    async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        self.release_all_owned_inputs().await
+    }
 }
 
 #[async_trait]
@@ -155,6 +174,10 @@ impl CaptureDriver for NativeDesktopDriver {
     async fn capture_frame(&self) -> Result<CapturedFrame, OsError> {
         self.inner.capture_frame().await
     }
+
+    async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        self.inner.capture_masked_jpeg().await
+    }
 }
 
 #[async_trait]
@@ -176,6 +199,10 @@ impl InputDriver for NativeDesktopDriver {
 
     async fn release_all_owned_inputs(&self) -> Result<(), OsError> {
         self.inner.release_all_owned_inputs().await
+    }
+
+    async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
+        self.inner.release_specific_inputs(inputs).await
     }
 }
 

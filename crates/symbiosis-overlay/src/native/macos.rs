@@ -1,12 +1,13 @@
 //! macOS native transparent click-through `NSPanel` overlay surface via audited Objective-C
-//! runtime, `AppKit`, `QuartzCore`, and `CoreGraphics` FFI (zero external C/bindgen deps).
+//! runtime, `AppKit`, `QuartzCore`, `CoreGraphics`, and Grand Central Dispatch (`libSystem`).
 //!
-//! - Creates a borderless, non-activating `NSPanel` at `.screenSaver` window level (`1000`).
-//! - Configures `setOpaque:NO`, `setBackgroundColor:[NSColor clearColor]`,
-//!   `setIgnoresMouseEvents:YES` (for click-through ink canvas), and
-//!   `setSharingType:NSWindowSharingNone` when capture exclusion is requested.
-//! - Presents `tiny-skia` premultiplied RGBA8 frames directly onto the panel's `CALayer`
-//!   via `CGImageCreate` (`kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast`).
+//! Soundness invariants (C5):
+//! - Every `NSPanel` / `CALayer` mutation and `release` is dispatched strictly onto the AppKit
+//!   main queue (`dispatch_get_main_queue()` via `dispatch_sync_f`, or directly if already on
+//!   the main thread) wrapped in an `objc_autoreleasePoolPush`/`objc_autoreleasePoolPop` guard.
+//! - Calls `setReleasedWhenClosed:NO` on the panel so closing never double-releases.
+//! - Queries `backingScaleFactor`, renders with `render_hud_scene_hidpi`, and sets
+//!   `-[CALayer setContentsScale:]` for sharp Retina `HiDPI` presentation.
 
 #![allow(unsafe_code)]
 
@@ -15,7 +16,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use crate::native::NativeOverlayConfig;
-use crate::scene_renderer::render_hud_scene;
+use crate::scene_renderer::render_hud_scene_hidpi;
 use crate::{HudScene, OverlayBackend, OverlayError};
 
 type Id = *mut c_void;
@@ -25,6 +26,7 @@ type CFDataRef = *const c_void;
 type CGColorSpaceRef = *mut c_void;
 type CGDataProviderRef = *mut c_void;
 type CGImageRef = *mut c_void;
+type DispatchQueueRef = *mut c_void;
 
 const NS_WINDOW_STYLE_MASK_BORDERLESS: usize = 0;
 const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
@@ -68,6 +70,18 @@ unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend(obj: Id, sel: Sel) -> Id;
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+#[link(name = "System")]
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_sync_f(
+        queue: DispatchQueueRef,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -104,6 +118,24 @@ unsafe extern "C" {}
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
 
+struct AutoreleasePoolGuard(*mut c_void);
+
+impl AutoreleasePoolGuard {
+    fn push() -> Self {
+        // SAFETY: Pushes an Objective-C autorelease pool popped on drop.
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for AutoreleasePoolGuard {
+    fn drop(&mut self) {
+        // SAFETY: Pops the matching Objective-C autorelease pool.
+        unsafe {
+            objc_autoreleasePoolPop(self.0);
+        }
+    }
+}
+
 unsafe fn get_class(name: &CStr) -> Id {
     // SAFETY: `name` is a valid NUL-terminated C string literal.
     unsafe { objc_getClass(name.as_ptr()) }
@@ -130,6 +162,17 @@ unsafe fn msg_bool_ret(obj: Id, selector: Sel) -> bool {
     }
 }
 
+unsafe fn msg_f64_ret(obj: Id, selector: Sel) -> f64 {
+    // SAFETY: Transmutes `objc_msgSend` to non-variadic `fn(Id, Sel) -> f64` (arm64 & x86_64 safe).
+    unsafe {
+        let f = std::mem::transmute::<
+            unsafe extern "C" fn(Id, Sel) -> Id,
+            unsafe extern "C" fn(Id, Sel) -> f64,
+        >(objc_msgSend);
+        f(obj, selector)
+    }
+}
+
 unsafe fn msg_void(obj: Id, selector: Sel) {
     // SAFETY: Transmutes `objc_msgSend` to non-variadic `fn(Id, Sel)`.
     unsafe {
@@ -149,6 +192,17 @@ unsafe fn msg_void_bool(obj: Id, selector: Sel, value: bool) {
             unsafe extern "C" fn(Id, Sel, i8),
         >(objc_msgSend);
         f(obj, selector, i8::from(value));
+    }
+}
+
+unsafe fn msg_void_f64(obj: Id, selector: Sel, value: f64) {
+    // SAFETY: Transmutes `objc_msgSend` to non-variadic `fn(Id, Sel, f64)`.
+    unsafe {
+        let f = std::mem::transmute::<
+            unsafe extern "C" fn(Id, Sel) -> Id,
+            unsafe extern "C" fn(Id, Sel, f64),
+        >(objc_msgSend);
+        f(obj, selector, value);
     }
 }
 
@@ -210,138 +264,196 @@ unsafe fn init_panel_with_rect(
     }
 }
 
+/// Executes `f` strictly on the AppKit main thread inside an `@autoreleasepool`.
+///
+/// If already on the main thread, executes inline (avoiding `dispatch_sync` main-queue deadlock);
+/// otherwise dispatches synchronously to `dispatch_get_main_queue()`.
+fn on_main_thread_sync<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    struct Trampoline<F, R> {
+        func: Option<F>,
+        result: Option<R>,
+    }
+
+    extern "C" fn invoke<F: FnOnce() -> R, R>(ctx: *mut c_void) {
+        let _pool = AutoreleasePoolGuard::push();
+        // SAFETY: `ctx` points to our stack-pinned `Trampoline<F, R>` for the duration of `dispatch_sync_f`.
+        let slot = unsafe { &mut *ctx.cast::<Trampoline<F, R>>() };
+        if let Some(func) = slot.func.take() {
+            slot.result = Some(func());
+        }
+    }
+
+    let is_main = unsafe {
+        let ns_thread = get_class(c"NSThread");
+        !ns_thread.is_null() && msg_bool_ret(ns_thread, sel(c"isMainThread"))
+    };
+    if is_main {
+        let _pool = AutoreleasePoolGuard::push();
+        return f();
+    }
+
+    let mut trampoline = Trampoline {
+        func: Some(f),
+        result: None,
+    };
+    // SAFETY: `dispatch_sync_f` blocks until `invoke` returns, so `&mut trampoline` outlives execution.
+    unsafe {
+        let main_q = ptr::addr_of!(_dispatch_main_q).cast_mut();
+        dispatch_sync_f(
+            main_q,
+            ptr::addr_of_mut!(trampoline).cast::<c_void>(),
+            invoke::<F, R>,
+        );
+    }
+    trampoline
+        .result
+        .expect("main-queue dispatch trampoline completed without result")
+}
+
 struct MacOsInner {
-    panel: Id,
-    layer: Id,
+    panel: usize,
+    layer: usize,
     width: u32,
     height: u32,
     exclude_from_capture: bool,
 }
 
-// SAFETY: Access to `MacOsInner` pointers is serialized through `Mutex`.
-unsafe impl Send for MacOsInner {}
-
 impl Drop for MacOsInner {
     fn drop(&mut self) {
-        if !self.panel.is_null() {
-            // SAFETY: `self.panel` is an owned `NSPanel` returned by `alloc/init`.
-            unsafe {
-                msg_void_id(self.panel, sel(c"orderOut:"), ptr::null_mut());
-                msg_void(self.panel, sel(c"release"));
-            }
-            self.panel = ptr::null_mut();
+        let panel_raw = self.panel;
+        let layer_raw = self.layer;
+        self.panel = 0;
+        self.layer = 0;
+        if panel_raw != 0 {
+            on_main_thread_sync(move || {
+                // SAFETY: Runs on the AppKit main queue inside an autorelease pool; `panel_raw`
+                // is an owned `NSPanel` with `setReleasedWhenClosed:NO`, and `layer_raw` was retained.
+                unsafe {
+                    if layer_raw != 0 {
+                        msg_void_id(layer_raw as Id, sel(c"setContents:"), ptr::null_mut());
+                        msg_void(layer_raw as Id, sel(c"release"));
+                    }
+                    msg_void_id(panel_raw as Id, sel(c"orderOut:"), ptr::null_mut());
+                    msg_void(panel_raw as Id, sel(c"release"));
+                }
+            });
         }
     }
 }
 
 /// Real macOS `NSPanel` borderless non-activating click-through overlay backend.
+///
+/// Safe to hold and drive from async Tokio tasks: every `AppKit` / `CoreAnimation` operation
+/// marshals onto `dispatch_get_main_queue()` wrapped in an Objective-C autorelease pool.
 pub struct MacOsOverlayBackend {
     inner: Mutex<MacOsInner>,
 }
 
 impl MacOsOverlayBackend {
     /// Creates a borderless non-activating `NSPanel` at `.screenSaver` level with
-    /// `setOpaque:NO`, `clearColor`, `setIgnoresMouseEvents:YES`, and `CALayer` backing.
+    /// `setOpaque:NO`, `clearColor`, `setIgnoresMouseEvents:YES`, `setReleasedWhenClosed:NO`,
+    /// and `HiDPI` `CALayer` backing.
+    #[allow(clippy::too_many_lines)]
     pub fn new(config: &NativeOverlayConfig) -> Result<Self, OverlayError> {
         let width = config.viewport_width.max(64);
         let height = config.viewport_height.max(64);
+        let exclude_from_capture = config.exclude_from_capture;
 
-        // SAFETY: Queries `NSThread.isMainThread` and initializes AppKit `NSPanel` safely.
-        unsafe {
-            let ns_thread = get_class(c"NSThread");
-            if ns_thread.is_null() || !msg_bool_ret(ns_thread, sel(c"isMainThread")) {
-                return Err(OverlayError::Backend(
-                    "macOS NSPanel overlay must be created on the AppKit main thread".to_owned(),
-                ));
-            }
+        let (panel_raw, layer_raw) = on_main_thread_sync(move || {
+            // SAFETY: Executing on the AppKit main thread inside an Objective-C autorelease pool.
+            unsafe {
+                let ns_app_cls = get_class(c"NSApplication");
+                let ns_panel_cls = get_class(c"NSPanel");
+                let ns_color_cls = get_class(c"NSColor");
+                if ns_app_cls.is_null() || ns_panel_cls.is_null() || ns_color_cls.is_null() {
+                    return Err(OverlayError::Backend(
+                        "AppKit runtime classes unavailable in headless macOS environment"
+                            .to_owned(),
+                    ));
+                }
 
-            let ns_app_cls = get_class(c"NSApplication");
-            let ns_panel_cls = get_class(c"NSPanel");
-            let ns_color_cls = get_class(c"NSColor");
-            if ns_app_cls.is_null() || ns_panel_cls.is_null() || ns_color_cls.is_null() {
-                return Err(OverlayError::Backend(
-                    "AppKit runtime classes unavailable in headless macOS environment".to_owned(),
-                ));
-            }
+                let app = msg_id(ns_app_cls, sel(c"sharedApplication"));
+                if app.is_null() {
+                    return Err(OverlayError::Backend(
+                        "NSApplication sharedApplication returned nil".to_owned(),
+                    ));
+                }
 
-            let app = msg_id(ns_app_cls, sel(c"sharedApplication"));
-            if app.is_null() {
-                return Err(OverlayError::Backend(
-                    "NSApplication sharedApplication returned nil".to_owned(),
-                ));
-            }
+                let rect = NSRect {
+                    origin: NSPoint { x: 0.0, y: 0.0 },
+                    size: NSSize {
+                        width: f64::from(width),
+                        height: f64::from(height),
+                    },
+                };
 
-            let rect = NSRect {
-                origin: NSPoint { x: 0.0, y: 0.0 },
-                size: NSSize {
-                    width: f64::from(width),
-                    height: f64::from(height),
-                },
-            };
+                let alloc = msg_id(ns_panel_cls, sel(c"alloc"));
+                if alloc.is_null() {
+                    return Err(OverlayError::Backend("NSPanel alloc failed".to_owned()));
+                }
+                let panel = init_panel_with_rect(
+                    alloc,
+                    rect,
+                    NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL,
+                    NS_BACKING_STORE_BUFFERED,
+                    false,
+                );
+                if panel.is_null() {
+                    return Err(OverlayError::Backend("NSPanel init failed".to_owned()));
+                }
 
-            let alloc = msg_id(ns_panel_cls, sel(c"alloc"));
-            if alloc.is_null() {
-                return Err(OverlayError::Backend("NSPanel alloc failed".to_owned()));
-            }
-            let panel = init_panel_with_rect(
-                alloc,
-                rect,
-                NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL,
-                NS_BACKING_STORE_BUFFERED,
-                false,
-            );
-            if panel.is_null() {
-                return Err(OverlayError::Backend("NSPanel init failed".to_owned()));
-            }
-
-            msg_void_isize(panel, sel(c"setLevel:"), NS_SCREEN_SAVER_WINDOW_LEVEL);
-            msg_void_bool(panel, sel(c"setOpaque:"), false);
-            msg_void_bool(panel, sel(c"setHasShadow:"), false);
-            msg_void_bool(panel, sel(c"setIgnoresMouseEvents:"), true);
-            msg_void_usize(
-                panel,
-                sel(c"setCollectionBehavior:"),
-                NS_COLLECTION_BEHAVIOR_HUD,
-            );
-            msg_void_usize(
-                panel,
-                sel(c"setSharingType:"),
-                if config.exclude_from_capture {
-                    NS_WINDOW_SHARING_NONE
-                } else {
-                    NS_WINDOW_SHARING_READ_ONLY
-                },
-            );
-
-            let clear_color = msg_id(ns_color_cls, sel(c"clearColor"));
-            msg_void_id(panel, sel(c"setBackgroundColor:"), clear_color);
-
-            let content_view = msg_id(panel, sel(c"contentView"));
-            if content_view.is_null() {
-                msg_void(panel, sel(c"release"));
-                return Err(OverlayError::Backend(
-                    "NSPanel contentView returned nil".to_owned(),
-                ));
-            }
-            msg_void_bool(content_view, sel(c"setWantsLayer:"), true);
-            let layer = msg_id(content_view, sel(c"layer"));
-            if layer.is_null() {
-                msg_void(panel, sel(c"release"));
-                return Err(OverlayError::Backend(
-                    "NSPanel CALayer initialization failed".to_owned(),
-                ));
-            }
-
-            Ok(Self {
-                inner: Mutex::new(MacOsInner {
+                msg_void_bool(panel, sel(c"setReleasedWhenClosed:"), false);
+                msg_void_isize(panel, sel(c"setLevel:"), NS_SCREEN_SAVER_WINDOW_LEVEL);
+                msg_void_bool(panel, sel(c"setOpaque:"), false);
+                msg_void_bool(panel, sel(c"setHasShadow:"), false);
+                msg_void_bool(panel, sel(c"setIgnoresMouseEvents:"), true);
+                msg_void_usize(
                     panel,
-                    layer,
-                    width,
-                    height,
-                    exclude_from_capture: config.exclude_from_capture,
-                }),
-            })
-        }
+                    sel(c"setCollectionBehavior:"),
+                    NS_COLLECTION_BEHAVIOR_HUD,
+                );
+                msg_void_usize(
+                    panel,
+                    sel(c"setSharingType:"),
+                    if exclude_from_capture {
+                        NS_WINDOW_SHARING_NONE
+                    } else {
+                        NS_WINDOW_SHARING_READ_ONLY
+                    },
+                );
+
+                let clear_color = msg_id(ns_color_cls, sel(c"clearColor"));
+                msg_void_id(panel, sel(c"setBackgroundColor:"), clear_color);
+
+                let content_view = msg_id(panel, sel(c"contentView"));
+                if content_view.is_null() {
+                    msg_void(panel, sel(c"release"));
+                    return Err(OverlayError::Backend(
+                        "NSPanel contentView returned nil".to_owned(),
+                    ));
+                }
+                msg_void_bool(content_view, sel(c"setWantsLayer:"), true);
+                let layer = msg_id(content_view, sel(c"layer"));
+                if layer.is_null() {
+                    msg_void(panel, sel(c"release"));
+                    return Err(OverlayError::Backend(
+                        "NSPanel CALayer initialization failed".to_owned(),
+                    ));
+                }
+                let _ = msg_id(layer, sel(c"retain"));
+                Ok((panel as usize, layer as usize))
+            }
+        })?;
+
+        Ok(Self {
+            inner: Mutex::new(MacOsInner {
+                panel: panel_raw,
+                layer: layer_raw,
+                width,
+                height,
+                exclude_from_capture,
+            }),
+        })
     }
 
     /// Returns whether `NSWindowSharingNone` capture stealth is enabled on this panel.
@@ -356,12 +468,26 @@ impl OverlayBackend for MacOsOverlayBackend {
     }
 
     fn present(&mut self, scene: &HudScene) -> Result<(), OverlayError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| OverlayError::Backend("macOS overlay state poisoned".to_owned()))?;
-        let frame = render_hud_scene(scene, guard.width, guard.height)?;
+        let (panel_raw, layer_raw, width, height) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| OverlayError::Backend("macOS overlay state poisoned".to_owned()))?;
+            (guard.panel, guard.layer, guard.width, guard.height)
+        };
 
+        // Query Retina backingScaleFactor on the main thread so HiDPI rendering matches display.
+        let backing_scale = on_main_thread_sync(move || unsafe {
+            let scale = msg_f64_ret(panel_raw as Id, sel(c"backingScaleFactor"));
+            if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        });
+
+        #[allow(clippy::cast_possible_truncation)]
+        let frame = render_hud_scene_hidpi(scene, width, height, backing_scale as f32)?;
         let width_usize = usize::try_from(frame.width)
             .map_err(|_| OverlayError::Backend("frame width conversion failed".to_owned()))?;
         let height_usize = usize::try_from(frame.height)
@@ -372,15 +498,8 @@ impl OverlayBackend for MacOsOverlayBackend {
         let data_len = isize::try_from(frame.rgba_premul.len())
             .map_err(|_| OverlayError::Backend("frame byte length overflow".to_owned()))?;
 
-        // SAFETY: Creates a CoreGraphics `CGImage` backed by a copied `CFData`, assigns it to
-        // `CALayer.contents` (which retains it), and releases all CoreFoundation/CG handles.
-        unsafe {
-            msg_void_bool(
-                guard.panel,
-                sel(c"setIgnoresMouseEvents:"),
-                scene.click_through,
-            );
-
+        // Build CoreGraphics image on calling thread (CGImage is thread-safe), then commit on main queue.
+        let cg_image_raw: usize = unsafe {
             let cf_data = CFDataCreate(ptr::null(), frame.rgba_premul.as_ptr(), data_len);
             if cf_data.is_null() {
                 return Err(OverlayError::Backend("CFDataCreate failed".to_owned()));
@@ -399,7 +518,6 @@ impl OverlayBackend for MacOsOverlayBackend {
                     "CGColorSpaceCreateDeviceRGB failed".to_owned(),
                 ));
             }
-
             let cg_image = CGImageCreate(
                 width_usize,
                 height_usize,
@@ -415,29 +533,45 @@ impl OverlayBackend for MacOsOverlayBackend {
             );
             CGColorSpaceRelease(color_space);
             CGDataProviderRelease(provider);
-
             if cg_image.is_null() {
                 return Err(OverlayError::Backend("CGImageCreate failed".to_owned()));
             }
+            cg_image as usize
+        };
 
-            msg_void_id(guard.layer, sel(c"setContents:"), cg_image);
-            CGImageRelease(cg_image);
-            msg_void(guard.panel, sel(c"orderFrontRegardless"));
-        }
+        let click_through = scene.click_through;
+        on_main_thread_sync(move || {
+            // SAFETY: Executing on the AppKit main queue inside an autorelease pool.
+            unsafe {
+                let panel = panel_raw as Id;
+                let layer = layer_raw as Id;
+                let cg_image = cg_image_raw as CGImageRef;
+                msg_void_bool(panel, sel(c"setIgnoresMouseEvents:"), click_through);
+                msg_void_f64(layer, sel(c"setContentsScale:"), backing_scale);
+                msg_void_id(layer, sel(c"setContents:"), cg_image);
+                CGImageRelease(cg_image);
+                msg_void(panel, sel(c"orderFrontRegardless"));
+            }
+        });
 
         Ok(())
     }
 
     fn clear(&mut self) -> Result<(), OverlayError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| OverlayError::Backend("macOS overlay state poisoned".to_owned()))?;
-        // SAFETY: Clears layer contents and orders the NSPanel out.
-        unsafe {
-            msg_void_id(guard.layer, sel(c"setContents:"), ptr::null_mut());
-            msg_void_id(guard.panel, sel(c"orderOut:"), ptr::null_mut());
-        }
+        let (panel_raw, layer_raw) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| OverlayError::Backend("macOS overlay state poisoned".to_owned()))?;
+            (guard.panel, guard.layer)
+        };
+        on_main_thread_sync(move || {
+            // SAFETY: Executing on the AppKit main queue inside an autorelease pool.
+            unsafe {
+                msg_void_id(layer_raw as Id, sel(c"setContents:"), ptr::null_mut());
+                msg_void_id(panel_raw as Id, sel(c"orderOut:"), ptr::null_mut());
+            }
+        });
         Ok(())
     }
 }

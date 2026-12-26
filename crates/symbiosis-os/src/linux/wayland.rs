@@ -1,37 +1,51 @@
 //! First-class Linux Wayland capture, input, and preemption driver.
 //!
 //! - **Capture:**
-//!   - `xdg-desktop-portal` `ScreenCast` (`org.freedesktop.portal.ScreenCast`) via `zbus` with
-//!     persisted `restore_token` (`persist_mode = 2`, atomic `0600` storage).
-//!   - Native `wlr-screencopy` (`zwlr_screencopy_manager_v1` + `wl_shm`) for Hyprland / Sway / wlroots.
+//!   - Native `wlr-screencopy` (`zwlr_screencopy_manager_v1` + `wl_shm`) honoring exact
+//!     `wl_shm::Format` (`Xrgb8888`, `Argb8888`, `Xbgr8888`, `Abgr8888`, `Xrgb2101010`) and
+//!     `Flags::YInvert`, `wl_output::Mode::Current`, and multi-monitor `zxdg_output_manager_v1`
+//!     + Hyprland/Sway IPC bounds.
 //!   - `grim -t ppm -` fallback for wlroots compositors when screencopy SHM capture is unavailable.
-//!   - Pre-JPEG `+4 px` password blackout + 64x40 `LumaGrid` dirty-rect diffing.
+//!   - Real Hyprland/Sway active-window metadata, self-PID & password-manager vault exclusion,
+//!     global-offset AT-SPI2 `+4 px` password blackout, 64x40 box-averaged `LumaGrid`, and
+//!     masked JPEG encoding for planners.
+//!   - Explicit `OsError::Unsupported` on non-wlroots GNOME/KDE `ScreenCast` until `PipeWire` frame
+//!     reading is wired (never fabricates all-zero `LumaGrid` frames).
 //! - **Input (Foreground Primary!):**
-//!   - Native Wayland virtual pointer (`zwlr_virtual_pointer_v1`) and virtual keyboard
-//!     (`zwp_virtual_keyboard_v1`) with dynamic spare-keycode XKB v1 keymap builder for arbitrary
-//!     Unicode typing.
-//!   - `xdg-desktop-portal` `RemoteDesktop` (`org.freedesktop.portal.RemoteDesktop`) fallback for
-//!     GNOME / KDE / non-wlroots compositors.
-//!   - Press-time [`HeldInputLedger`] + `<5 ms` [`PriorityReleaseChannel`] releasing all
-//!     Symbiosis-owned held keys and mouse buttons.
+//!   - Persistent background Wayland input worker holding persistent `zwlr_virtual_pointer_v1`
+//!     and `zwp_virtual_keyboard_v1` (zero Tokio worker blocking), complete US QWERTY XKB keymap
+//!     via `memfd_create`, multi-monitor logical extent mapping, RAII modifier release, and
+//!     same-device emergency key/button release.
+//!   - `xdg-desktop-portal` `RemoteDesktop` fallback with race-free pre-subscribed `Response`
+//!     signals, separate restore tokens, cached `zbus::Connection`, full modifier chords, and
+//!     `HeldInputLedger` tracking.
+//! - **Preemption (`<5 ms`):**
+//!   - Live physical input monitor reading `/dev/input/event*` (excluding virtual/uinput devices)
+//!     plus Hyprland IPC cursor fallback, driving `MotionRing`, `DoubleEscapeDetector`, and
+//!     `PriorityReleaseChannel::trigger_release()`.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use symbiosis_protocol::{Action, ActionKind, ControlNode, FrameSignature, Point, Rect};
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool};
-use wayland_client::{Connection as WlConnection, Dispatch, QueueHandle};
+use wayland_client::{Connection as WlConnection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
@@ -44,10 +58,14 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::drivers::linux::wayland::capabilities as wayland_capabilities;
-use crate::imaging::{LumaGrid, blackout_bgra_rects, blackout_rgb_rects};
+use crate::imaging::{
+    LumaGrid, blackout_bgra_rects, blackout_rgb_rects, encode_bgra_to_jpeg, encode_rgb_to_jpeg,
+    should_exclude_window,
+};
 use crate::input_common::{
-    DynamicXkbKeymapBuilder, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
-    PriorityReleaseChannel, logical_key_to_x11_keysym, parse_key_chord, unicode_to_x11_keysym,
+    DoubleEscapeDetector, DynamicXkbKeymapBuilder, HeldInputLedger, KeyModifier, LogicalKey,
+    OwnedHeldInput, PriorityReleaseChannel, logical_key_to_x11_keysym, parse_key_chord,
+    parse_scroll_payload, unicode_to_x11_keysym, us_qwerty_evdev_for_char,
 };
 use crate::linux::atspi::AtSpiDriver;
 use crate::linux::{LinuxSessionInfo, WaylandCompositor};
@@ -67,6 +85,17 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
+/// Linux evdev constants for live hardware preemption monitoring.
+const EV_KEY: u16 = 0x01;
+const EV_REL: u16 = 0x02;
+const EV_ABS: u16 = 0x03;
+const KEY_ESC: u16 = 1;
+const REL_X: u16 = 0x00;
+const REL_Y: u16 = 0x01;
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+const BUS_VIRTUAL: u16 = 0x06;
+
 /// Persistent storage for `xdg-desktop-portal` `restore_token` (0600 permissions).
 #[derive(Debug, Clone)]
 pub struct PortalRestoreTokenStore {
@@ -75,15 +104,27 @@ pub struct PortalRestoreTokenStore {
 
 impl Default for PortalRestoreTokenStore {
     fn default() -> Self {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-            .unwrap_or_else(std::env::temp_dir);
-        Self::new(base.join("symbiosis").join("portal-restore-token"))
+        Self::default_with_filename("portal-restore-token")
     }
 }
 
 impl PortalRestoreTokenStore {
+    fn default_with_filename(name: &str) -> Self {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .unwrap_or_else(std::env::temp_dir);
+        Self::new(base.join("symbiosis").join(name))
+    }
+
+    pub fn default_screencast() -> Self {
+        Self::default_with_filename("portal-screencast-restore-token")
+    }
+
+    pub fn default_remote_desktop() -> Self {
+        Self::default_with_filename("portal-remote-desktop-restore-token")
+    }
+
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
@@ -104,7 +145,9 @@ impl PortalRestoreTokenStore {
                 ))
             })?;
         }
-        let tmp = self.path.with_extension("tmp");
+        let tmp = self
+            .path
+            .with_extension(format!("{}.tmp", std::process::id()));
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -131,23 +174,50 @@ pub struct PortalSessionHandles {
     pub screencast_session: Option<OwnedObjectPath>,
     pub screencast_node_id: Option<u32>,
     pub remote_desktop_session: Option<OwnedObjectPath>,
+    pub remote_desktop_stream_node: Option<u32>,
 }
 
-/// Async `zbus` client for `xdg-desktop-portal` `ScreenCast` + `RemoteDesktop`.
+/// Async `zbus` client for `xdg-desktop-portal` `ScreenCast` + `RemoteDesktop`
+/// with cached D-Bus connection, pre-subscribed `Response` signals, and separate restore tokens.
 #[derive(Debug)]
 pub struct XdgPortalClient {
-    token_store: PortalRestoreTokenStore,
-    state: tokio::sync::Mutex<PortalSessionHandles>,
+    screencast_tokens: PortalRestoreTokenStore,
+    remote_desktop_tokens: PortalRestoreTokenStore,
+    conn_cache: AsyncMutex<Option<zbus::Connection>>,
+    state: AsyncMutex<PortalSessionHandles>,
 }
 
 impl XdgPortalClient {
     pub fn new(token_store: PortalRestoreTokenStore) -> Self {
+        let rd_path = token_store
+            .path()
+            .with_file_name("portal-remote-desktop-restore-token");
         Self {
-            token_store,
-            state: tokio::sync::Mutex::new(PortalSessionHandles {
+            screencast_tokens: token_store,
+            remote_desktop_tokens: PortalRestoreTokenStore::new(rd_path),
+            conn_cache: AsyncMutex::new(None),
+            state: AsyncMutex::new(PortalSessionHandles {
                 screencast_session: None,
                 screencast_node_id: None,
                 remote_desktop_session: None,
+                remote_desktop_stream_node: None,
+            }),
+        }
+    }
+
+    pub fn with_separate_stores(
+        screencast_tokens: PortalRestoreTokenStore,
+        remote_desktop_tokens: PortalRestoreTokenStore,
+    ) -> Self {
+        Self {
+            screencast_tokens,
+            remote_desktop_tokens,
+            conn_cache: AsyncMutex::new(None),
+            state: AsyncMutex::new(PortalSessionHandles {
+                screencast_session: None,
+                screencast_node_id: None,
+                remote_desktop_session: None,
+                remote_desktop_stream_node: None,
             }),
         }
     }
@@ -156,10 +226,39 @@ impl XdgPortalClient {
         format!("{prefix}_{}", Uuid::new_v4().simple())
     }
 
-    async fn await_portal_response(
+    async fn session_connection(&self) -> Result<zbus::Connection, OsError> {
+        let mut guard = self.conn_cache.lock().await;
+        if let Some(conn) = guard.as_ref() {
+            return Ok(conn.clone());
+        }
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| OsError::Driver(format!("D-Bus session bus error: {e}")))?;
+        *guard = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// Computes the deterministic xdg-desktop-portal Request object path for `handle_token`
+    /// so callers can subscribe to `Response` BEFORE invoking the portal method (eliminating
+    /// the fast-response signal race).
+    fn predict_request_path(
+        conn: &zbus::Connection,
+        handle_token: &str,
+    ) -> Result<OwnedObjectPath, OsError> {
+        let unique = conn
+            .unique_name()
+            .ok_or_else(|| OsError::Driver("D-Bus connection missing unique_name".to_owned()))?;
+        let sender_part = unique.as_str().trim_start_matches(':').replace('.', "_");
+        let path_str =
+            format!("/org/freedesktop/portal/desktop/request/{sender_part}/{handle_token}");
+        OwnedObjectPath::try_from(path_str)
+            .map_err(|e| OsError::Driver(format!("invalid predicted portal request path: {e}")))
+    }
+
+    async fn subscribe_portal_response(
         conn: &zbus::Connection,
         request_path: &OwnedObjectPath,
-    ) -> Result<(u32, HashMap<String, OwnedValue>), OsError> {
+    ) -> Result<zbus::proxy::SignalStream<'static>, OsError> {
         let req_proxy = zbus::Proxy::new(
             conn,
             PORTAL_BUS,
@@ -168,12 +267,15 @@ impl XdgPortalClient {
         )
         .await
         .map_err(|e| OsError::Driver(format!("portal Request proxy error: {e}")))?;
-
-        let mut stream = req_proxy
+        req_proxy
             .receive_signal("Response")
             .await
-            .map_err(|e| OsError::Driver(format!("portal Response signal error: {e}")))?;
+            .map_err(|e| OsError::Driver(format!("portal Response signal error: {e}")))
+    }
 
+    async fn wait_for_portal_response(
+        mut stream: zbus::proxy::SignalStream<'static>,
+    ) -> Result<(u32, HashMap<String, OwnedValue>), OsError> {
         let msg = tokio::time::timeout(Duration::from_secs(15), stream.next())
             .await
             .map_err(|_| {
@@ -207,24 +309,24 @@ impl XdgPortalClient {
             }
         }
 
-        let conn = zbus::Connection::session()
-            .await
-            .map_err(|e| OsError::Driver(format!("D-Bus session bus error: {e}")))?;
+        let conn = self.session_connection().await?;
         let sc_proxy = zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_SCREENCAST_IFACE)
             .await
             .map_err(|e| OsError::Driver(format!("ScreenCast portal proxy error: {e}")))?;
 
-        // 1. CreateSession
-        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        // 1. CreateSession (pre-subscribe to predicted Request path BEFORE calling)
         let handle_tok = Self::fresh_token("symb_sc");
         let sess_tok = Self::fresh_token("symb_sc_sess");
+        let predicted = Self::predict_request_path(&conn, &handle_tok)?;
+        let resp_stream = Self::subscribe_portal_response(&conn, &predicted).await?;
+        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
         create_opts.insert("handle_token", Value::from(handle_tok.as_str()));
         create_opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
-        let req_path: OwnedObjectPath = sc_proxy
+        let _: OwnedObjectPath = sc_proxy
             .call("CreateSession", &(create_opts,))
             .await
             .map_err(|e| OsError::Driver(format!("ScreenCast CreateSession failed: {e}")))?;
-        let (_, create_res) = Self::await_portal_response(&conn, &req_path).await?;
+        let (_, create_res) = Self::wait_for_portal_response(resp_stream).await?;
 
         let session_str = create_res
             .get("session_handle")
@@ -235,40 +337,44 @@ impl XdgPortalClient {
         let session_path = OwnedObjectPath::try_from(session_str)
             .map_err(|e| OsError::Driver(format!("invalid portal session path: {e}")))?;
 
-        // 2. SelectSources (monitor + persisted restore_token)
-        let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        // 2. SelectSources
         let sel_tok = Self::fresh_token("symb_sel");
+        let sel_pred = Self::predict_request_path(&conn, &sel_tok)?;
+        let sel_stream = Self::subscribe_portal_response(&conn, &sel_pred).await?;
+        let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
         select_opts.insert("handle_token", Value::from(sel_tok.as_str()));
         select_opts.insert("types", Value::from(1u32)); // MONITOR
         select_opts.insert("multiple", Value::from(false));
         select_opts.insert("cursor_mode", Value::from(2u32)); // EMBEDDED
-        select_opts.insert("persist_mode", Value::from(2u32)); // Persist until explicitly revoked
-        let saved_restore = self.token_store.load();
+        select_opts.insert("persist_mode", Value::from(2u32));
+        let saved_restore = self.screencast_tokens.load();
         if let Some(ref tok) = saved_restore {
             select_opts.insert("restore_token", Value::from(tok.as_str()));
         }
-        let sel_req: OwnedObjectPath = sc_proxy
+        let _: OwnedObjectPath = sc_proxy
             .call("SelectSources", &(session_path.clone(), select_opts))
             .await
             .map_err(|e| OsError::Driver(format!("ScreenCast SelectSources failed: {e}")))?;
-        Self::await_portal_response(&conn, &sel_req).await?;
+        Self::wait_for_portal_response(sel_stream).await?;
 
         // 3. Start
-        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         let start_tok = Self::fresh_token("symb_start");
+        let start_pred = Self::predict_request_path(&conn, &start_tok)?;
+        let start_stream = Self::subscribe_portal_response(&conn, &start_pred).await?;
+        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         start_opts.insert("handle_token", Value::from(start_tok.as_str()));
-        let start_req: OwnedObjectPath = sc_proxy
+        let _: OwnedObjectPath = sc_proxy
             .call("Start", &(session_path.clone(), "", start_opts))
             .await
             .map_err(|e| OsError::Driver(format!("ScreenCast Start failed: {e}")))?;
-        let (_, start_results) = Self::await_portal_response(&conn, &start_req).await?;
+        let (_, start_results) = Self::wait_for_portal_response(start_stream).await?;
 
         if let Some(new_token) = start_results
             .get("restore_token")
             .and_then(|v| <&str>::try_from(v).ok())
             && !new_token.is_empty()
         {
-            let _ = self.token_store.save(new_token);
+            let _ = self.screencast_tokens.save(new_token);
         }
 
         let node_id = extract_pipewire_node_id(&start_results);
@@ -279,34 +385,36 @@ impl XdgPortalClient {
         Ok((session_path, node_id))
     }
 
-    /// Negotiates or reuses a `RemoteDesktop` portal session (keyboard + pointer) for
-    /// foreground control on GNOME / KDE / compositors without wlroots virtual input.
-    pub async fn ensure_remote_desktop_session(&self) -> Result<OwnedObjectPath, OsError> {
+    /// Negotiates or reuses a combined `RemoteDesktop` + `ScreenCast` portal session
+    /// so `NotifyPointerMotionAbsolute` receives a valid same-session `PipeWire` stream node ID.
+    pub async fn ensure_remote_desktop_session(
+        &self,
+    ) -> Result<(OwnedObjectPath, Option<u32>), OsError> {
         {
             let guard = self.state.lock().await;
             if let Some(session) = &guard.remote_desktop_session {
-                return Ok(session.clone());
+                return Ok((session.clone(), guard.remote_desktop_stream_node));
             }
         }
 
-        let conn = zbus::Connection::session()
-            .await
-            .map_err(|e| OsError::Driver(format!("D-Bus session bus error: {e}")))?;
+        let conn = self.session_connection().await?;
         let rd_proxy =
             zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_REMOTE_DESKTOP_IFACE)
                 .await
                 .map_err(|e| OsError::Driver(format!("RemoteDesktop portal proxy error: {e}")))?;
 
-        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
         let handle_tok = Self::fresh_token("symb_rd");
         let sess_tok = Self::fresh_token("symb_rd_sess");
+        let create_pred = Self::predict_request_path(&conn, &handle_tok)?;
+        let create_stream = Self::subscribe_portal_response(&conn, &create_pred).await?;
+        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
         create_opts.insert("handle_token", Value::from(handle_tok.as_str()));
         create_opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
-        let req_path: OwnedObjectPath = rd_proxy
+        let _: OwnedObjectPath = rd_proxy
             .call("CreateSession", &(create_opts,))
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop CreateSession failed: {e}")))?;
-        let (_, create_res) = Self::await_portal_response(&conn, &req_path).await?;
+        let (_, create_res) = Self::wait_for_portal_response(create_stream).await?;
         let session_str = create_res
             .get("session_handle")
             .and_then(|v| <&str>::try_from(v).ok())
@@ -317,70 +425,96 @@ impl XdgPortalClient {
             .map_err(|e| OsError::Driver(format!("invalid RemoteDesktop session path: {e}")))?;
 
         // SelectDevices: 1 (KEYBOARD) | 2 (POINTER) = 3
-        let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
         let dev_tok = Self::fresh_token("symb_dev");
+        let dev_pred = Self::predict_request_path(&conn, &dev_tok)?;
+        let dev_stream = Self::subscribe_portal_response(&conn, &dev_pred).await?;
+        let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
         dev_opts.insert("handle_token", Value::from(dev_tok.as_str()));
         dev_opts.insert("types", Value::from(3u32));
         dev_opts.insert("persist_mode", Value::from(2u32));
-        let saved_restore = self.token_store.load();
+        let saved_restore = self.remote_desktop_tokens.load();
         if let Some(ref tok) = saved_restore {
             dev_opts.insert("restore_token", Value::from(tok.as_str()));
         }
-        let dev_req: OwnedObjectPath = rd_proxy
+        let _: OwnedObjectPath = rd_proxy
             .call("SelectDevices", &(session_path.clone(), dev_opts))
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop SelectDevices failed: {e}")))?;
-        Self::await_portal_response(&conn, &dev_req).await?;
+        Self::wait_for_portal_response(dev_stream).await?;
 
-        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        // Combine ScreenCast.SelectSources on the SAME RemoteDesktop session so
+        // NotifyPointerMotionAbsolute receives a valid stream_node ID.
+        if let Ok(sc_proxy) =
+            zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_SCREENCAST_IFACE).await
+        {
+            let sc_sel_tok = Self::fresh_token("symb_rd_sc");
+            if let Ok(sc_pred) = Self::predict_request_path(&conn, &sc_sel_tok)
+                && let Ok(sc_stream) = Self::subscribe_portal_response(&conn, &sc_pred).await
+            {
+                let mut sc_opts: HashMap<&str, Value<'_>> = HashMap::new();
+                sc_opts.insert("handle_token", Value::from(sc_sel_tok.as_str()));
+                sc_opts.insert("types", Value::from(1u32));
+                sc_opts.insert("multiple", Value::from(false));
+                if sc_proxy
+                    .call::<_, _, OwnedObjectPath>(
+                        "SelectSources",
+                        &(session_path.clone(), sc_opts),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let _ = Self::wait_for_portal_response(sc_stream).await;
+                }
+            }
+        }
+
         let start_tok = Self::fresh_token("symb_rd_start");
+        let start_pred = Self::predict_request_path(&conn, &start_tok)?;
+        let start_stream = Self::subscribe_portal_response(&conn, &start_pred).await?;
+        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         start_opts.insert("handle_token", Value::from(start_tok.as_str()));
-        let start_req: OwnedObjectPath = rd_proxy
+        let _: OwnedObjectPath = rd_proxy
             .call("Start", &(session_path.clone(), "", start_opts))
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop Start failed: {e}")))?;
-        let (_, start_results) = Self::await_portal_response(&conn, &start_req).await?;
+        let (_, start_results) = Self::wait_for_portal_response(start_stream).await?;
         if let Some(new_token) = start_results
             .get("restore_token")
             .and_then(|v| <&str>::try_from(v).ok())
             && !new_token.is_empty()
         {
-            let _ = self.token_store.save(new_token);
+            let _ = self.remote_desktop_tokens.save(new_token);
         }
 
+        let stream_node = extract_pipewire_node_id(&start_results);
         let mut guard = self.state.lock().await;
         guard.remote_desktop_session = Some(session_path.clone());
-        Ok(session_path)
+        guard.remote_desktop_stream_node = stream_node;
+        Ok((session_path, stream_node))
     }
 
-    pub async fn notify_pointer_motion_absolute(
-        &self,
-        stream_node: u32,
-        x: f64,
-        y: f64,
-    ) -> Result<(), OsError> {
-        let session = self.ensure_remote_desktop_session().await?;
-        let conn = zbus::Connection::session()
-            .await
-            .map_err(|e| OsError::Driver(format!("D-Bus session bus error: {e}")))?;
+    pub async fn notify_pointer_motion_absolute(&self, x: f64, y: f64) -> Result<(), OsError> {
+        let (session, stream_node) = self.ensure_remote_desktop_session().await?;
+        let node = stream_node.ok_or_else(|| {
+            OsError::Driver(
+                "RemoteDesktop portal session has no ScreenCast stream_node for absolute pointer motion"
+                    .to_owned(),
+            )
+        })?;
+        let conn = self.session_connection().await?;
         let proxy = zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_REMOTE_DESKTOP_IFACE)
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop proxy error: {e}")))?;
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
         proxy
-            .call::<_, _, ()>(
-                "NotifyPointerMotionAbsolute",
-                &(session, empty, stream_node, x, y),
-            )
+            .call::<_, _, ()>("NotifyPointerMotionAbsolute", &(session, empty, node, x, y))
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop pointer motion failed: {e}")))
     }
 
     pub async fn notify_pointer_button(&self, button: i32, pressed: bool) -> Result<(), OsError> {
-        let session = self.ensure_remote_desktop_session().await?;
-        let conn = zbus::Connection::session()
-            .await
-            .map_err(|e| OsError::Driver(format!("D-Bus session bus error: {e}")))?;
+        let (session, _) = self.ensure_remote_desktop_session().await?;
+        let conn = self.session_connection().await?;
         let proxy = zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_REMOTE_DESKTOP_IFACE)
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop proxy error: {e}")))?;
@@ -393,10 +527,8 @@ impl XdgPortalClient {
     }
 
     pub async fn notify_pointer_axis(&self, dx: f64, dy: f64) -> Result<(), OsError> {
-        let session = self.ensure_remote_desktop_session().await?;
-        let conn = zbus::Connection::session()
-            .await
-            .map_err(|e| OsError::Driver(format!("D-Bus session bus error: {e}")))?;
+        let (session, _) = self.ensure_remote_desktop_session().await?;
+        let conn = self.session_connection().await?;
         let proxy = zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_REMOTE_DESKTOP_IFACE)
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop proxy error: {e}")))?;
@@ -408,10 +540,8 @@ impl XdgPortalClient {
     }
 
     pub async fn notify_keyboard_keysym(&self, keysym: i32, pressed: bool) -> Result<(), OsError> {
-        let session = self.ensure_remote_desktop_session().await?;
-        let conn = zbus::Connection::session()
-            .await
-            .map_err(|e| OsError::Driver(format!("D-Bus session bus error: {e}")))?;
+        let (session, _) = self.ensure_remote_desktop_session().await?;
+        let conn = self.session_connection().await?;
         let proxy = zbus::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, PORTAL_REMOTE_DESKTOP_IFACE)
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop proxy error: {e}")))?;
@@ -422,12 +552,421 @@ impl XdgPortalClient {
             .await
             .map_err(|e| OsError::Driver(format!("RemoteDesktop keyboard keysym failed: {e}")))
     }
+
+    pub async fn has_active_remote_desktop_session(&self) -> bool {
+        self.state.lock().await.remote_desktop_session.is_some()
+    }
 }
 
 fn extract_pipewire_node_id(results: &HashMap<String, OwnedValue>) -> Option<u32> {
     let streams = results.get("streams")?;
     let vec_val: Vec<(u32, HashMap<String, OwnedValue>)> = streams.clone().try_into().ok()?;
     vec_val.first().map(|(node_id, _)| *node_id)
+}
+
+/// Multi-monitor logical desktop layout bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DesktopExtents {
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+}
+
+impl Default for DesktopExtents {
+    fn default() -> Self {
+        Self {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+/// Compositor window/client snapshot queried from Hyprland or Sway IPC.
+#[derive(Debug, Clone, Default)]
+struct CompositorSnapshot {
+    active_window_id: Option<String>,
+    active_app_name: Option<String>,
+    active_window_bounds: Option<Rect>,
+    excluded_rects: Vec<Rect>,
+    extents: Option<DesktopExtents>,
+}
+
+fn hyprland_socket_path() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let path = PathBuf::from(runtime)
+        .join("hypr")
+        .join(sig)
+        .join(".socket.sock");
+    path.exists().then_some(path)
+}
+
+fn hyprland_ipc_request(command: &str) -> Option<String> {
+    let path = hyprland_socket_path()?;
+    let mut stream = UnixStream::connect(path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    stream.write_all(command.as_bytes()).ok()?;
+    let mut out = String::new();
+    stream.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+fn query_hyprland_cursor_pos() -> Option<Point> {
+    let raw = hyprland_ipc_request("j/cursorpos")?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    #[allow(clippy::cast_possible_truncation)]
+    let x = val.get("x")?.as_i64()? as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let y = val.get("y")?.as_i64()? as i32;
+    Some(Point { x, y })
+}
+
+#[allow(clippy::too_many_lines)]
+fn query_hyprland_snapshot() -> CompositorSnapshot {
+    let mut snap = CompositorSnapshot::default();
+    let self_pid = std::process::id();
+
+    let mut active_workspace_id: Option<i64> = None;
+    if let Some(raw) = hyprland_ipc_request("j/activewindow")
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if let Some(addr) = val.get("address").and_then(serde_json::Value::as_str)
+            && !addr.is_empty()
+        {
+            snap.active_window_id = Some(format!("hypr:{addr}"));
+        }
+        if let Some(cls) = val
+            .get("class")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| val.get("initialClass").and_then(serde_json::Value::as_str))
+        {
+            snap.active_app_name = Some(cls.to_owned());
+        }
+        active_workspace_id = val
+            .get("workspace")
+            .and_then(|w| w.get("id"))
+            .and_then(serde_json::Value::as_i64);
+        if let (Some(at), Some(size)) = (
+            val.get("at").and_then(serde_json::Value::as_array),
+            val.get("size").and_then(serde_json::Value::as_array),
+        ) && at.len() >= 2
+            && size.len() >= 2
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rect = Rect {
+                x: at[0].as_i64().unwrap_or(0) as i32,
+                y: at[1].as_i64().unwrap_or(0) as i32,
+                width: size[0].as_i64().unwrap_or(0).max(0) as u32,
+                height: size[1].as_i64().unwrap_or(0).max(0) as u32,
+            };
+            if rect.width > 0 && rect.height > 0 {
+                snap.active_window_bounds = Some(rect);
+            }
+        }
+    }
+
+    if let Some(raw) = hyprland_ipc_request("j/monitors")
+        && let Ok(monitors) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    {
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for m in monitors {
+            #[allow(clippy::cast_possible_truncation)]
+            let x = m.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let y = m.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+            let raw_w = m
+                .get("width")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1920.0);
+            let raw_h = m
+                .get("height")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1080.0);
+            let scale = m
+                .get("scale")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|&s| s > 0.0)
+                .unwrap_or(1.0);
+            let transform = m
+                .get("transform")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let (phys_w, phys_h) = if transform % 2 == 1 {
+                (raw_h, raw_w)
+            } else {
+                (raw_w, raw_h)
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let log_w = (phys_w / scale).round().max(1.0) as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let log_h = (phys_h / scale).round().max(1.0) as i32;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x.saturating_add(log_w));
+            max_y = max_y.max(y.saturating_add(log_h));
+        }
+        if min_x < max_x && min_y < max_y {
+            snap.extents = Some(DesktopExtents {
+                origin_x: min_x,
+                origin_y: min_y,
+                width: u32::try_from(max_x - min_x).unwrap_or(1920),
+                height: u32::try_from(max_y - min_y).unwrap_or(1080),
+            });
+        }
+    }
+
+    if let Some(raw) = hyprland_ipc_request("j/clients")
+        && let Ok(clients) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    {
+        for c in clients {
+            let mapped = c
+                .get("mapped")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let hidden = c
+                .get("hidden")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !mapped || hidden {
+                continue;
+            }
+            if let Some(active_ws) = active_workspace_id
+                && let Some(ws) = c
+                    .get("workspace")
+                    .and_then(|w| w.get("id"))
+                    .and_then(serde_json::Value::as_i64)
+                && ws != active_ws
+            {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let pid = c
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let class = c
+                .get("class")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let title = c
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if should_exclude_window(pid, self_pid, class, title)
+                && let (Some(at), Some(size)) = (
+                    c.get("at").and_then(serde_json::Value::as_array),
+                    c.get("size").and_then(serde_json::Value::as_array),
+                )
+                && at.len() >= 2
+                && size.len() >= 2
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let rect = Rect {
+                    x: at[0].as_i64().unwrap_or(0) as i32,
+                    y: at[1].as_i64().unwrap_or(0) as i32,
+                    width: size[0].as_i64().unwrap_or(0).max(0) as u32,
+                    height: size[1].as_i64().unwrap_or(0).max(0) as u32,
+                };
+                if rect.width > 0 && rect.height > 0 {
+                    snap.excluded_rects.push(rect);
+                }
+            }
+        }
+    }
+
+    snap
+}
+
+fn sway_ipc_request(msg_type: u32, payload: &str) -> Option<String> {
+    let sock = std::env::var_os("SWAYSOCK")?;
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let payload_bytes = payload.as_bytes();
+    let len = u32::try_from(payload_bytes.len()).ok()?;
+    let mut header = Vec::with_capacity(14 + payload_bytes.len());
+    header.extend_from_slice(b"i3-ipc");
+    header.extend_from_slice(&len.to_ne_bytes());
+    header.extend_from_slice(&msg_type.to_ne_bytes());
+    header.extend_from_slice(payload_bytes);
+    stream.write_all(&header).ok()?;
+
+    let mut resp_hdr = [0u8; 14];
+    stream.read_exact(&mut resp_hdr).ok()?;
+    if &resp_hdr[..6] != b"i3-ipc" {
+        return None;
+    }
+    let resp_len =
+        u32::from_ne_bytes([resp_hdr[6], resp_hdr[7], resp_hdr[8], resp_hdr[9]]) as usize;
+    if resp_len > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut body = vec![0u8; resp_len];
+    stream.read_exact(&mut body).ok()?;
+    String::from_utf8(body).ok()
+}
+
+fn collect_sway_nodes(node: &serde_json::Value, self_pid: u32, snap: &mut CompositorSnapshot) {
+    let focused = node
+        .get("focused")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let visible = node
+        .get("visible")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let app_id = node
+        .get("app_id")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            node.get("window_properties")
+                .and_then(|wp| wp.get("class"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or("");
+    let title = node
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    #[allow(clippy::cast_possible_truncation)]
+    let pid = node
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+
+    let rect = node.get("rect").map(|r| {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Rect {
+            x: r.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32,
+            y: r.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32,
+            width: r
+                .get("width")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u32,
+            height: r
+                .get("height")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u32,
+        }
+    });
+
+    if focused && !app_id.is_empty() {
+        let id = node
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        snap.active_window_id = Some(format!("sway:{id}"));
+        snap.active_app_name = Some(app_id.to_owned());
+        if let Some(r) = rect
+            && r.width > 0
+            && r.height > 0
+        {
+            snap.active_window_bounds = Some(r);
+        }
+    }
+
+    if visible
+        && (!app_id.is_empty() || pid != 0)
+        && should_exclude_window(pid, self_pid, app_id, title)
+        && let Some(r) = rect
+        && r.width > 0
+        && r.height > 0
+    {
+        snap.excluded_rects.push(r);
+    }
+
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+            for child in children {
+                collect_sway_nodes(child, self_pid, snap);
+            }
+        }
+    }
+}
+
+fn query_sway_snapshot() -> CompositorSnapshot {
+    let mut snap = CompositorSnapshot::default();
+    let self_pid = std::process::id();
+    // Sway IPC message type 4 = GET_TREE
+    if let Some(raw) = sway_ipc_request(4, "")
+        && let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        collect_sway_nodes(&root, self_pid, &mut snap);
+        if let Some(r) = root.get("rect") {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let w = r
+                .get("width")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let h = r
+                .get("height")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u32;
+            #[allow(clippy::cast_possible_truncation)]
+            let x = r.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let y = r.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+            if w > 0 && h > 0 {
+                snap.extents = Some(DesktopExtents {
+                    origin_x: x,
+                    origin_y: y,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+    }
+    snap
+}
+
+fn query_compositor_snapshot(compositor: WaylandCompositor) -> CompositorSnapshot {
+    match compositor {
+        WaylandCompositor::Hyprland => query_hyprland_snapshot(),
+        WaylandCompositor::Sway => query_sway_snapshot(),
+        _ => CompositorSnapshot::default(),
+    }
+}
+
+/// Offsets a Wayland AT-SPI2 rect by the active window's global `(x, y)` origin when AT-SPI2
+/// reported window-relative coordinates (the common case on Wayland-native GTK/Qt/Electron apps).
+pub fn translate_wayland_atspi_rect(rect: Rect, active_window_bounds: Option<Rect>) -> Rect {
+    let Some(win) = active_window_bounds else {
+        return rect;
+    };
+    if win.x == 0 && win.y == 0 {
+        return rect;
+    }
+    let win_right = win
+        .x
+        .saturating_add(i32::try_from(win.width).unwrap_or(i32::MAX));
+    let win_bottom = win
+        .y
+        .saturating_add(i32::try_from(win.height).unwrap_or(i32::MAX));
+    let already_inside_global =
+        rect.x >= win.x && rect.y >= win.y && rect.x < win_right && rect.y < win_bottom;
+    if already_inside_global {
+        rect
+    } else {
+        Rect {
+            x: rect.x.saturating_add(win.x),
+            y: rect.y.saturating_add(win.y),
+            width: rect.width,
+            height: rect.height,
+        }
+    }
 }
 
 /// Raw captured RGB/BGRA image from `wlr-screencopy` or `grim`.
@@ -439,20 +978,75 @@ struct RawWaylandFrame {
     pixels: Vec<u8>,
 }
 
-/// Wayland registry state binding wlroots screencopy + virtual pointer + virtual keyboard.
+/// Per-output geometry tracked via `wl_output` + `zxdg_output_v1`.
+#[derive(Debug, Default, Clone)]
+struct OutputGeometry {
+    phys_width: u32,
+    phys_height: u32,
+    logical_x: Option<i32>,
+    logical_y: Option<i32>,
+    logical_w: Option<u32>,
+    logical_h: Option<u32>,
+}
+
+/// Wayland registry state binding wlroots screencopy + virtual pointer + virtual keyboard + outputs.
 #[derive(Default)]
 struct WlrRegistryState {
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
-    output: Option<wl_output::WlOutput>,
-    output_width: u32,
-    output_height: u32,
+    xdg_output_mgr: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    outputs: Vec<wl_output::WlOutput>,
+    output_geoms: Vec<OutputGeometry>,
+    xdg_outputs: Vec<zxdg_output_v1::ZxdgOutputV1>,
     screencopy_mgr: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
     virtual_pointer_mgr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
     virtual_keyboard_mgr: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
-    frame_buffer_info: Option<(u32, u32, u32)>, // (width, height, stride)
+    frame_buffer_info: Option<(wl_shm::Format, u32, u32, u32)>, // (format, width, height, stride)
+    frame_y_invert: bool,
     frame_ready: bool,
     frame_failed: bool,
+}
+
+impl WlrRegistryState {
+    fn logical_desktop_extents(&self) -> Option<DesktopExtents> {
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for g in &self.output_geoms {
+            let x = g.logical_x.unwrap_or(0);
+            let y = g.logical_y.unwrap_or(0);
+            let w = g.logical_w.unwrap_or(g.phys_width);
+            let h = g.logical_h.unwrap_or(g.phys_height);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x.saturating_add(i32::try_from(w).unwrap_or(0)));
+            max_y = max_y.max(y.saturating_add(i32::try_from(h).unwrap_or(0)));
+        }
+        if min_x < max_x && min_y < max_y {
+            Some(DesktopExtents {
+                origin_x: min_x,
+                origin_y: min_y,
+                width: u32::try_from(max_x - min_x).unwrap_or(1920),
+                height: u32::try_from(max_y - min_y).unwrap_or(1080),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn bind_xdg_outputs(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(mgr) = self.xdg_output_mgr.clone() {
+            while self.xdg_outputs.len() < self.outputs.len() {
+                let idx = self.xdg_outputs.len();
+                let xout = mgr.get_xdg_output(&self.outputs[idx], qh, idx);
+                self.xdg_outputs.push(xout);
+            }
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WlrRegistryState {
@@ -479,13 +1073,24 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlrRegistryState {
                     state.seat =
                         Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(5), qh, ()));
                 }
-                "wl_output" if state.output.is_none() => {
-                    state.output = Some(registry.bind::<wl_output::WlOutput, _, _>(
-                        name,
-                        version.min(3),
-                        qh,
-                        (),
-                    ));
+                "wl_output" => {
+                    let idx = state.outputs.len();
+                    let out =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(3), qh, idx);
+                    state.outputs.push(out);
+                    state.output_geoms.push(OutputGeometry::default());
+                    state.bind_xdg_outputs(qh);
+                }
+                "zxdg_output_manager_v1" => {
+                    state.xdg_output_mgr = Some(
+                        registry.bind::<zxdg_output_manager_v1::ZxdgOutputManagerV1, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ),
+                    );
+                    state.bind_xdg_outputs(qh);
                 }
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_mgr = Some(
@@ -571,18 +1176,68 @@ impl Dispatch<wl_seat::WlSeat, ()> for WlrRegistryState {
     }
 }
 
-impl Dispatch<wl_output::WlOutput, ()> for WlrRegistryState {
+impl Dispatch<wl_output::WlOutput, usize> for WlrRegistryState {
     fn event(
         state: &mut Self,
         _: &wl_output::WlOutput,
         event: wl_output::Event,
+        &idx: &usize,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Mode {
+            flags,
+            width,
+            height,
+            ..
+        } = event
+        {
+            // Honor wl_output::Mode::Current so non-current modes never overwrite active dimensions.
+            let is_current = match flags {
+                WEnum::Value(mode_flags) => mode_flags.contains(wl_output::Mode::Current),
+                WEnum::Unknown(bits) => (bits & 0x1) != 0,
+            };
+            if is_current && let Some(geom) = state.output_geoms.get_mut(idx) {
+                geom.phys_width = u32::try_from(width).unwrap_or(1920);
+                geom.phys_height = u32::try_from(height).unwrap_or(1080);
+            }
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for WlrRegistryState {
+    fn event(
+        _: &mut Self,
+        _: &zxdg_output_manager_v1::ZxdgOutputManagerV1,
+        _: zxdg_output_manager_v1::Event,
         (): &(),
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Mode { width, height, .. } = event {
-            state.output_width = u32::try_from(width).unwrap_or(1920);
-            state.output_height = u32::try_from(height).unwrap_or(1080);
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for WlrRegistryState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        &idx: &usize,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(geom) = state.output_geoms.get_mut(idx) {
+            match event {
+                zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                    geom.logical_x = Some(x);
+                    geom.logical_y = Some(y);
+                }
+                zxdg_output_v1::Event::LogicalSize { width, height } => {
+                    geom.logical_w = u32::try_from(width).ok();
+                    geom.logical_h = u32::try_from(height).ok();
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -610,12 +1265,22 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlrRegist
     ) {
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
+                format: WEnum::Value(fmt),
                 width,
                 height,
                 stride,
-                ..
             } => {
-                state.frame_buffer_info = Some((width, height, stride));
+                // Prefer standard 32-bit formats we know how to normalize.
+                if state.frame_buffer_info.is_none() || is_supported_shm_format(fmt) {
+                    state.frame_buffer_info = Some((fmt, width, height, stride));
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                let y_inv = match flags {
+                    WEnum::Value(f) => f.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
+                    WEnum::Unknown(bits) => (bits & 0x1) != 0,
+                };
+                state.frame_y_invert = y_inv;
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
                 state.frame_ready = true;
@@ -680,6 +1345,111 @@ impl Dispatch<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, ()> for WlrRegistry
     }
 }
 
+fn is_supported_shm_format(fmt: wl_shm::Format) -> bool {
+    matches!(
+        fmt,
+        wl_shm::Format::Xrgb8888
+            | wl_shm::Format::Argb8888
+            | wl_shm::Format::Xbgr8888
+            | wl_shm::Format::Abgr8888
+            | wl_shm::Format::Xrgb2101010
+            | wl_shm::Format::Argb2101010
+            | wl_shm::Format::Xbgr2101010
+            | wl_shm::Format::Abgr2101010
+    )
+}
+
+/// Normalizes a `wlr-screencopy` SHM pixel buffer into canonical top-down BGRA8 (`[B, G, R, 255]`).
+pub fn normalize_shm_pixels_to_bgra8(
+    pixels: &mut [u8],
+    format: wl_shm::Format,
+    width: u32,
+    height: u32,
+    stride: usize,
+    y_invert: bool,
+) -> Result<(), OsError> {
+    let width_px = width as usize;
+    let height_px = height as usize;
+    let row_bytes = width_px.saturating_mul(4);
+    if stride < row_bytes || pixels.len() < stride.saturating_mul(height_px) {
+        return Err(OsError::Driver(
+            "invalid wlr-screencopy SHM buffer dimensions".to_owned(),
+        ));
+    }
+
+    match format {
+        wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => {
+            // On little-endian Linux, XRGB8888 / ARGB8888 memory order is [B, G, R, X/A].
+            for y in 0..height_px {
+                let row = &mut pixels[y * stride..y * stride + row_bytes];
+                for px in row.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+        wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
+            // Little-endian memory order is [R, G, B, X/A]; swap R and B into BGRA8.
+            for y in 0..height_px {
+                let row = &mut pixels[y * stride..y * stride + row_bytes];
+                for px in row.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+            }
+        }
+        wl_shm::Format::Xrgb2101010 | wl_shm::Format::Argb2101010 => {
+            // 32-bit packed: bits [29:20]=R, [19:10]=G, [9:0]=B.
+            for y in 0..height_px {
+                let row = &mut pixels[y * stride..y * stride + row_bytes];
+                for px in row.chunks_exact_mut(4) {
+                    let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let blue = ((word & 0x3FF) >> 2) as u8;
+                    let green = (((word >> 10) & 0x3FF) >> 2) as u8;
+                    let red = (((word >> 20) & 0x3FF) >> 2) as u8;
+                    px[0] = blue;
+                    px[1] = green;
+                    px[2] = red;
+                    px[3] = 255;
+                }
+            }
+        }
+        wl_shm::Format::Xbgr2101010 | wl_shm::Format::Abgr2101010 => {
+            // 32-bit packed: bits [29:20]=B, [19:10]=G, [9:0]=R.
+            for y in 0..height_px {
+                let row = &mut pixels[y * stride..y * stride + row_bytes];
+                for px in row.chunks_exact_mut(4) {
+                    let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let red = ((word & 0x3FF) >> 2) as u8;
+                    let green = (((word >> 10) & 0x3FF) >> 2) as u8;
+                    let blue = (((word >> 20) & 0x3FF) >> 2) as u8;
+                    px[0] = blue;
+                    px[1] = green;
+                    px[2] = red;
+                    px[3] = 255;
+                }
+            }
+        }
+        other => {
+            return Err(OsError::Unsupported(format!(
+                "unsupported wlr-screencopy wl_shm format: {other:?}"
+            )));
+        }
+    }
+
+    if y_invert && height_px > 1 {
+        let mut row_tmp = vec![0u8; stride];
+        for y in 0..(height_px / 2) {
+            let top_off = y * stride;
+            let bot_off = (height_px - 1 - y) * stride;
+            row_tmp.copy_from_slice(&pixels[top_off..top_off + stride]);
+            pixels.copy_within(bot_off..bot_off + stride, top_off);
+            pixels[bot_off..bot_off + stride].copy_from_slice(&row_tmp);
+        }
+    }
+
+    Ok(())
+}
+
 /// Parses a binary PPM (`P6`) frame produced by `grim -t ppm -`.
 pub fn parse_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>), OsError> {
     let mut cursor = 0usize;
@@ -707,7 +1477,6 @@ pub fn parse_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>), OsError> {
             "invalid PPM P6 header from grim capture".to_owned(),
         ));
     }
-    // Single whitespace separator after maxval before binary RGB payload
     if cursor < data.len() && data[cursor].is_ascii_whitespace() {
         cursor += 1;
     }
@@ -728,6 +1497,46 @@ pub fn parse_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>), OsError> {
     Ok((width, height, data[cursor..cursor + expected].to_vec()))
 }
 
+/// Creates an anonymous in-memory file via `memfd_create` (with `$XDG_RUNTIME_DIR` unlinked fallback,
+/// never leaving files in `/tmp`).
+#[allow(unsafe_code)]
+fn create_memfd_file(name: &str, size: usize) -> Result<File, OsError> {
+    if let Ok(cname) = CString::new(name) {
+        // SAFETY: `cname` is a valid NUL-terminated C string; `MFD_CLOEXEC` creates a private
+        // anonymous in-memory file descriptor owned by this process.
+        let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly created valid file descriptor.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let file = File::from(owned);
+            file.set_len(size as u64)
+                .map_err(|e| OsError::Driver(format!("memfd set_len failed: {e}")))?;
+            return Ok(file);
+        }
+    }
+
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!(
+        "symbiosis-{name}-{}-{}.bin",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| OsError::Driver(format!("failed creating shm fallback file: {e}")))?;
+    let _ = fs::remove_file(&path);
+    file.set_len(size as u64)
+        .map_err(|e| OsError::Driver(format!("failed sizing shm fallback file: {e}")))?;
+    Ok(file)
+}
+
 fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
     let conn = WlConnection::connect_to_env()
         .map_err(|e| OsError::Driver(format!("Wayland connection failed: {e}")))?;
@@ -739,10 +1548,12 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
     event_queue
         .roundtrip(&mut state)
         .map_err(|e| OsError::Driver(format!("Wayland registry roundtrip failed: {e}")))?;
+    // Second roundtrip to receive wl_output::Mode + zxdg_output events.
+    let _ = event_queue.roundtrip(&mut state);
 
     let (Some(shm), Some(output), Some(mgr)) = (
         state.shm.clone(),
-        state.output.clone(),
+        state.outputs.first().cloned(),
         state.screencopy_mgr.clone(),
     ) else {
         return Err(OsError::Unsupported(
@@ -755,26 +1566,18 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
         OsError::Driver(format!("wlr-screencopy buffer info roundtrip failed: {e}"))
     })?;
 
-    let (width, height, stride) = state.frame_buffer_info.ok_or_else(|| {
+    let (format, width, height, stride) = state.frame_buffer_info.ok_or_else(|| {
         OsError::Driver("wlr-screencopy did not receive buffer geometry".to_owned())
     })?;
+    if !is_supported_shm_format(format) {
+        frame.destroy();
+        return Err(OsError::Unsupported(format!(
+            "unsupported wlr-screencopy wl_shm format: {format:?}"
+        )));
+    }
+
     let byte_len = (stride as usize).saturating_mul(height as usize);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "symbiosis-wl-shm-{}-{}.bin",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    ));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)
-        .map_err(|e| OsError::Driver(format!("failed to create wl_shm backing file: {e}")))?;
-    let _ = fs::remove_file(&tmp_path);
-    file.set_len(byte_len as u64)
-        .map_err(|e| OsError::Driver(format!("failed to size wl_shm backing file: {e}")))?;
+    let file = create_memfd_file("wl-screencopy", byte_len)?;
 
     let pool_size = i32::try_from(byte_len)
         .map_err(|_| OsError::Driver("wl_shm buffer exceeds i32 size".to_owned()))?;
@@ -784,7 +1587,7 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
         i32::try_from(width).unwrap_or(1),
         i32::try_from(height).unwrap_or(1),
         i32::try_from(stride).unwrap_or(4),
-        wl_shm::Format::Xrgb8888,
+        format,
         &qh,
         (),
     );
@@ -798,6 +1601,7 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
             break;
         }
     }
+
     buffer.destroy();
     pool.destroy();
     frame.destroy();
@@ -814,6 +1618,15 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
         .seek(SeekFrom::Start(0))
         .and_then(|_| reader.read_exact(&mut pixels))
         .map_err(|e| OsError::Driver(format!("failed reading wl_shm captured pixels: {e}")))?;
+
+    normalize_shm_pixels_to_bgra8(
+        &mut pixels,
+        format,
+        width,
+        height,
+        stride as usize,
+        state.frame_y_invert,
+    )?;
 
     Ok(RawWaylandFrame {
         width,
@@ -852,6 +1665,15 @@ fn evdev_for_modifier(m: KeyModifier) -> (u32, &'static str) {
         KeyModifier::Shift => (42, "Shift_L"),
         KeyModifier::Alt => (56, "Alt_L"),
         KeyModifier::Meta => (125, "Super_L"),
+    }
+}
+
+fn keysym_for_modifier(m: KeyModifier) -> i32 {
+    match m {
+        KeyModifier::Control => 0xFFE3,
+        KeyModifier::Shift => 0xFFE1,
+        KeyModifier::Alt => 0xFFE9,
+        KeyModifier::Meta => 0xFFEB,
     }
 }
 
@@ -900,29 +1722,862 @@ fn upload_xkb_keymap(
     vkbd: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
     keymap_text: &str,
 ) -> Result<(), OsError> {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "symbiosis-xkb-{}-{}.xkb",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    ));
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)
-        .map_err(|e| OsError::Driver(format!("failed creating XKB keymap fd: {e}")))?;
-    let _ = fs::remove_file(&tmp_path);
     let mut bytes = keymap_text.as_bytes().to_vec();
     bytes.push(0); // NUL terminator required by libxkbcommon keymap protocol
+    let mut file = create_memfd_file("xkb-keymap", bytes.len())?;
     file.write_all(&bytes)
-        .map_err(|e| OsError::Driver(format!("failed writing XKB keymap fd: {e}")))?;
+        .map_err(|e| OsError::Driver(format!("failed writing XKB keymap memfd: {e}")))?;
     let size = u32::try_from(bytes.len())
         .map_err(|_| OsError::Driver("XKB keymap exceeds u32 size".to_owned()))?;
     // format = 1 => WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
     vkbd.keymap(1, file.as_fd(), size);
     Ok(())
+}
+
+/// Commands executed on the persistent Wayland virtual input worker thread so Tokio worker
+/// threads never block and emergency key/button releases hit the exact same virtual devices.
+enum WlrInputCommand {
+    MovePointer {
+        point: Point,
+        extents: DesktopExtents,
+        reply: tokio::sync::oneshot::Sender<Result<(), OsError>>,
+    },
+    Click {
+        point: Point,
+        extents: DesktopExtents,
+        button: u32,
+        double: bool,
+        reply: tokio::sync::oneshot::Sender<Result<(), OsError>>,
+    },
+    Scroll {
+        dx: f64,
+        dy: f64,
+        discrete_x: i32,
+        discrete_y: i32,
+        reply: tokio::sync::oneshot::Sender<Result<(), OsError>>,
+    },
+    TypeText {
+        text: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), OsError>>,
+    },
+    KeyChord {
+        spec: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), OsError>>,
+    },
+    ReleaseInputs {
+        inputs: Vec<OwnedHeldInput>,
+        reply: tokio::sync::oneshot::Sender<Result<(), OsError>>,
+    },
+    Shutdown,
+}
+
+/// Persistent background Wayland worker thread owning long-lived `zwlr_virtual_pointer_v1`
+/// and `zwp_virtual_keyboard_v1` protocol objects.
+struct PersistentWlrInputWorker {
+    tx: Mutex<Option<std_mpsc::Sender<WlrInputCommand>>>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl PersistentWlrInputWorker {
+    fn spawn(
+        ledger: Arc<HeldInputLedger>,
+        release_channel: Arc<PriorityReleaseChannel>,
+        last_synthetic_cursor: Arc<Mutex<Option<(Point, Instant)>>>,
+    ) -> Self {
+        let (tx, rx) = std_mpsc::channel::<WlrInputCommand>();
+        let handle = std::thread::Builder::new()
+            .name("symbiosis-wlr-input".to_owned())
+            .spawn(move || {
+                wlr_input_worker_loop(&rx, &ledger, &release_channel, &last_synthetic_cursor);
+            })
+            .ok();
+        Self {
+            tx: Mutex::new(Some(tx)),
+            join_handle: Mutex::new(handle),
+        }
+    }
+
+    async fn send_command(
+        &self,
+        make_cmd: impl FnOnce(tokio::sync::oneshot::Sender<Result<(), OsError>>) -> WlrInputCommand,
+    ) -> Result<(), OsError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let cmd = make_cmd(reply_tx);
+        {
+            let guard = self
+                .tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(sender) = guard.as_ref() else {
+                return Err(OsError::Driver("Wayland input worker shut down".to_owned()));
+            };
+            sender.send(cmd).map_err(|_| {
+                OsError::Driver("Wayland input worker thread disconnected".to_owned())
+            })?;
+        }
+        reply_rx
+            .await
+            .map_err(|_| OsError::Driver("Wayland input worker dropped reply".to_owned()))?
+    }
+}
+
+impl Drop for PersistentWlrInputWorker {
+    fn drop(&mut self) {
+        if let Some(sender) = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = sender.send(WlrInputCommand::Shutdown);
+        }
+        if let Some(handle) = self
+            .join_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct PersistentWlrDevices {
+    _conn: WlConnection,
+    eq: wayland_client::EventQueue<WlrRegistryState>,
+    state: WlrRegistryState,
+    vp: Option<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>,
+    vkbd: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    xkb_builder: DynamicXkbKeymapBuilder,
+    uploaded_gen: Option<u64>,
+}
+
+impl PersistentWlrDevices {
+    fn connect() -> Result<Self, OsError> {
+        let conn = WlConnection::connect_to_env()
+            .map_err(|e| OsError::Driver(format!("Wayland connect failed: {e}")))?;
+        let mut eq = conn.new_event_queue::<WlrRegistryState>();
+        let qh = eq.handle();
+        let _ = conn.display().get_registry(&qh, ());
+        let mut state = WlrRegistryState::default();
+        eq.roundtrip(&mut state)
+            .map_err(|e| OsError::Driver(format!("Wayland roundtrip failed: {e}")))?;
+
+        let vp = state
+            .virtual_pointer_mgr
+            .as_ref()
+            .map(|mgr| mgr.create_virtual_pointer(state.seat.as_ref(), &qh, ()));
+        let vkbd = match (state.virtual_keyboard_mgr.as_ref(), state.seat.as_ref()) {
+            (Some(mgr), Some(seat)) => Some(mgr.create_virtual_keyboard(seat, &qh, ())),
+            _ => None,
+        };
+
+        let xkb_builder = DynamicXkbKeymapBuilder::new();
+        let mut uploaded_gen = None;
+        if let Some(ref kbd) = vkbd {
+            let km = xkb_builder.render_xkb_v1_keymap();
+            if upload_xkb_keymap(kbd, &km).is_ok() {
+                let _ = eq.roundtrip(&mut state);
+                uploaded_gen = Some(xkb_builder.generation());
+            }
+        }
+
+        Ok(Self {
+            _conn: conn,
+            eq,
+            state,
+            vp,
+            vkbd,
+            xkb_builder,
+            uploaded_gen,
+        })
+    }
+
+    fn ensure_keymap_current(&mut self) -> Result<(), OsError> {
+        let Some(ref kbd) = self.vkbd else {
+            return Err(OsError::Unsupported(
+                "zwp_virtual_keyboard_manager_v1 unavailable".to_owned(),
+            ));
+        };
+        let keymap_gen = self.xkb_builder.generation();
+        if self.uploaded_gen != Some(keymap_gen) {
+            let km = self.xkb_builder.render_xkb_v1_keymap();
+            upload_xkb_keymap(kbd, &km)?;
+            let _ = self.eq.roundtrip(&mut self.state);
+            self.uploaded_gen = Some(keymap_gen);
+        }
+        Ok(())
+    }
+
+    fn move_pointer(
+        &mut self,
+        point: Point,
+        extents: DesktopExtents,
+        last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
+    ) -> Result<(), OsError> {
+        let Some(ref vp) = self.vp else {
+            return Err(OsError::Unsupported(
+                "zwlr_virtual_pointer_manager_v1 unavailable".to_owned(),
+            ));
+        };
+        *last_synthetic_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((point, Instant::now()));
+        let w = extents.width.max(1);
+        let h = extents.height.max(1);
+        let rel_x = point.x.saturating_sub(extents.origin_x).max(0);
+        let rel_y = point.y.saturating_sub(extents.origin_y).max(0);
+        let x = u32::try_from(rel_x).unwrap_or(0).min(w);
+        let y = u32::try_from(rel_y).unwrap_or(0).min(h);
+        vp.motion_absolute(now_ms_u32(), x, y, w, h);
+        vp.frame();
+        self.eq
+            .roundtrip(&mut self.state)
+            .map_err(|e| OsError::Driver(format!("virtual pointer move failed: {e}")))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn click(
+        &mut self,
+        point: Point,
+        extents: DesktopExtents,
+        button: u32,
+        double: bool,
+        ledger: &HeldInputLedger,
+        release_channel: &PriorityReleaseChannel,
+        last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
+    ) -> Result<(), OsError> {
+        self.move_pointer(point, extents, last_synthetic_cursor)?;
+        let Some(ref vp) = self.vp else {
+            return Err(OsError::Unsupported(
+                "zwlr_virtual_pointer_manager_v1 unavailable".to_owned(),
+            ));
+        };
+        let btn_id = match button {
+            BTN_RIGHT => 3u8,
+            BTN_MIDDLE => 2u8,
+            _ => 1u8,
+        };
+        let clicks = if double { 2 } else { 1 };
+        for i in 0..clicks {
+            if release_channel.is_cancelled() {
+                break;
+            }
+            ledger.record_button_down(btn_id);
+            vp.button(
+                now_ms_u32(),
+                button,
+                wayland_client::protocol::wl_pointer::ButtonState::Pressed,
+            );
+            vp.frame();
+            let _ = self.eq.roundtrip(&mut self.state);
+            vp.button(
+                now_ms_u32(),
+                button,
+                wayland_client::protocol::wl_pointer::ButtonState::Released,
+            );
+            vp.frame();
+            ledger.record_button_up(btn_id);
+            let _ = self.eq.roundtrip(&mut self.state);
+            if i + 1 < clicks {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        Ok(())
+    }
+
+    fn scroll(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        discrete_x: i32,
+        discrete_y: i32,
+    ) -> Result<(), OsError> {
+        use wayland_client::protocol::wl_pointer::{Axis, AxisSource};
+        let Some(ref vp) = self.vp else {
+            return Err(OsError::Unsupported(
+                "zwlr_virtual_pointer_manager_v1 unavailable".to_owned(),
+            ));
+        };
+        let ts = now_ms_u32();
+        vp.axis_source(AxisSource::Wheel);
+        if dy.abs() > f64::EPSILON || discrete_y != 0 {
+            if discrete_y != 0 {
+                vp.axis_discrete(ts, Axis::VerticalScroll, dy, discrete_y);
+            } else {
+                vp.axis(ts, Axis::VerticalScroll, dy);
+            }
+        }
+        if dx.abs() > f64::EPSILON || discrete_x != 0 {
+            if discrete_x != 0 {
+                vp.axis_discrete(ts, Axis::HorizontalScroll, dx, discrete_x);
+            } else {
+                vp.axis(ts, Axis::HorizontalScroll, dx);
+            }
+        }
+        vp.frame();
+        self.eq
+            .roundtrip(&mut self.state)
+            .map_err(|e| OsError::Driver(format!("virtual pointer scroll failed: {e}")))?;
+        Ok(())
+    }
+
+    fn type_text(
+        &mut self,
+        text: &str,
+        ledger: &HeldInputLedger,
+        release_channel: &PriorityReleaseChannel,
+    ) -> Result<(), OsError> {
+        self.ensure_keymap_current()?;
+
+        for ch in text.chars() {
+            if release_channel.is_cancelled() {
+                break;
+            }
+            if let Some((evdev, needs_shift)) = us_qwerty_evdev_for_char(ch) {
+                let Some(ref kbd) = self.vkbd else {
+                    return Err(OsError::Unsupported(
+                        "zwp_virtual_keyboard_manager_v1 unavailable".to_owned(),
+                    ));
+                };
+                if needs_shift {
+                    let (sh_ev, sh_lbl) = evdev_for_modifier(KeyModifier::Shift);
+                    ledger.record_key_down(sh_ev, sh_lbl);
+                    kbd.key(now_ms_u32(), sh_ev, 1);
+                    kbd.modifiers(modifier_xkb_mask(KeyModifier::Shift), 0, 0, 0);
+                }
+                let label = format!("U{:04X}", u32::from(ch));
+                ledger.record_key_down(evdev, label.clone());
+                kbd.key(now_ms_u32(), evdev, 1);
+                let _ = self.eq.roundtrip(&mut self.state);
+                kbd.key(now_ms_u32(), evdev, 0);
+                ledger.record_key_up(evdev, &label);
+                if needs_shift {
+                    let (sh_ev, sh_lbl) = evdev_for_modifier(KeyModifier::Shift);
+                    kbd.key(now_ms_u32(), sh_ev, 0);
+                    kbd.modifiers(0, 0, 0, 0);
+                    ledger.record_key_up(sh_ev, sh_lbl);
+                }
+                let _ = self.eq.roundtrip(&mut self.state);
+            } else {
+                // Non-ASCII Unicode character: allocate rotating spare slot and re-upload keymap if dirty.
+                let (_xkb, evdev, dirty) = self.xkb_builder.allocate_unicode_keycode(ch);
+                if dirty {
+                    self.ensure_keymap_current()?;
+                }
+                let Some(ref kbd) = self.vkbd else {
+                    return Err(OsError::Unsupported(
+                        "zwp_virtual_keyboard_manager_v1 unavailable".to_owned(),
+                    ));
+                };
+                let label = format!("U{:04X}", u32::from(ch));
+                ledger.record_key_down(evdev, label.clone());
+                kbd.key(now_ms_u32(), evdev, 1);
+                let _ = self.eq.roundtrip(&mut self.state);
+                kbd.key(now_ms_u32(), evdev, 0);
+                ledger.record_key_up(evdev, &label);
+                let _ = self.eq.roundtrip(&mut self.state);
+            }
+        }
+        Ok(())
+    }
+
+    fn key_chord(
+        &mut self,
+        chord_spec: &str,
+        ledger: &HeldInputLedger,
+        release_channel: &PriorityReleaseChannel,
+    ) -> Result<(), OsError> {
+        let chord = parse_key_chord(chord_spec)?;
+        if release_channel.is_cancelled() {
+            return Err(OsError::Driver(
+                "input sequence preempted by priority release".to_owned(),
+            ));
+        }
+
+        // Resolve primary key BEFORE pressing any modifiers so invalid chords never leak held keys.
+        let mut effective_mods = chord.modifiers.clone();
+        let (primary_evdev, primary_label) = if let Some((ev, lbl)) =
+            evdev_for_logical_key(&chord.key)
+        {
+            (ev, lbl.to_owned())
+        } else if let LogicalKey::Char(ch) = chord.key {
+            if ch.is_ascii_alphabetic() {
+                // In chords like "Ctrl+C", send Control_L + lowercase 'c' unless Shift was explicitly requested.
+                let lower = ch.to_ascii_lowercase();
+                let (ev, _) = us_qwerty_evdev_for_char(lower)
+                    .ok_or_else(|| OsError::Driver(format!("unmapped ASCII chord char '{ch}'")))?;
+                (ev, lower.to_string())
+            } else if let Some((ev, needs_shift)) = us_qwerty_evdev_for_char(ch) {
+                if needs_shift && !effective_mods.contains(&KeyModifier::Shift) {
+                    effective_mods.push(KeyModifier::Shift);
+                }
+                (ev, ch.to_string())
+            } else {
+                let (_xkb, ev, _) = self.xkb_builder.allocate_unicode_keycode(ch);
+                (ev, ch.to_string())
+            }
+        } else {
+            return Err(OsError::Driver(format!(
+                "unsupported logical key in Wayland chord '{chord_spec}'"
+            )));
+        };
+
+        self.ensure_keymap_current()?;
+        let Some(ref kbd) = self.vkbd else {
+            return Err(OsError::Unsupported(
+                "zwp_virtual_keyboard_manager_v1 unavailable".to_owned(),
+            ));
+        };
+
+        let mut depressed_mods = 0u32;
+        let mut held_mods = Vec::new();
+        for &m in &effective_mods {
+            if release_channel.is_cancelled() {
+                break;
+            }
+            let (ev, lbl) = evdev_for_modifier(m);
+            depressed_mods |= modifier_xkb_mask(m);
+            ledger.record_key_down(ev, lbl);
+            kbd.key(now_ms_u32(), ev, 1);
+            held_mods.push((ev, lbl));
+        }
+
+        if !release_channel.is_cancelled() {
+            kbd.modifiers(depressed_mods, 0, 0, 0);
+            let _ = self.eq.roundtrip(&mut self.state);
+
+            ledger.record_key_down(primary_evdev, primary_label.clone());
+            kbd.key(now_ms_u32(), primary_evdev, 1);
+            let _ = self.eq.roundtrip(&mut self.state);
+            kbd.key(now_ms_u32(), primary_evdev, 0);
+            ledger.record_key_up(primary_evdev, &primary_label);
+        }
+
+        // Always release every modifier pressed in reverse order.
+        for (ev, lbl) in held_mods.into_iter().rev() {
+            kbd.key(now_ms_u32(), ev, 0);
+            ledger.record_key_up(ev, lbl);
+        }
+        kbd.modifiers(0, 0, 0, 0);
+        let _ = self.eq.roundtrip(&mut self.state);
+        Ok(())
+    }
+
+    fn release_inputs(&mut self, inputs: &[OwnedHeldInput]) {
+        if inputs.is_empty() {
+            return;
+        }
+        if let Some(ref kbd) = self.vkbd {
+            let mut any_key = false;
+            for item in inputs {
+                if let OwnedHeldInput::Key { scancode, .. } = item {
+                    kbd.key(now_ms_u32(), *scancode, 0);
+                    any_key = true;
+                }
+            }
+            if any_key {
+                kbd.modifiers(0, 0, 0, 0);
+            }
+        }
+        if let Some(ref vp) = self.vp {
+            let mut any_btn = false;
+            for item in inputs {
+                if let OwnedHeldInput::MouseButton { button } = item {
+                    let code = match button {
+                        2 => BTN_MIDDLE,
+                        3 => BTN_RIGHT,
+                        _ => BTN_LEFT,
+                    };
+                    vp.button(
+                        now_ms_u32(),
+                        code,
+                        wayland_client::protocol::wl_pointer::ButtonState::Released,
+                    );
+                    any_btn = true;
+                }
+            }
+            if any_btn {
+                vp.frame();
+            }
+        }
+        let _ = self.eq.roundtrip(&mut self.state);
+    }
+}
+
+impl Drop for PersistentWlrDevices {
+    fn drop(&mut self) {
+        if let Some(vkbd) = self.vkbd.take() {
+            vkbd.destroy();
+        }
+        if let Some(vp) = self.vp.take() {
+            vp.destroy();
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn wlr_input_worker_loop(
+    rx: &std_mpsc::Receiver<WlrInputCommand>,
+    ledger: &Arc<HeldInputLedger>,
+    release_channel: &Arc<PriorityReleaseChannel>,
+    last_synthetic_cursor: &Arc<Mutex<Option<(Point, Instant)>>>,
+) {
+    let mut devices: Option<PersistentWlrDevices> = None;
+
+    while let Ok(cmd) = rx.recv() {
+        if matches!(cmd, WlrInputCommand::Shutdown) {
+            break;
+        }
+
+        if devices.is_none()
+            && let Ok(dev) = PersistentWlrDevices::connect()
+        {
+            devices = Some(dev);
+        }
+
+        match cmd {
+            WlrInputCommand::MovePointer {
+                point,
+                extents,
+                reply,
+            } => {
+                let res = match devices.as_mut() {
+                    Some(dev) => dev.move_pointer(point, extents, last_synthetic_cursor),
+                    None => Err(OsError::Unsupported(
+                        "Wayland virtual pointer unavailable".to_owned(),
+                    )),
+                };
+                if matches!(res, Err(OsError::Driver(_))) {
+                    devices = None;
+                }
+                let _ = reply.send(res);
+            }
+            WlrInputCommand::Click {
+                point,
+                extents,
+                button,
+                double,
+                reply,
+            } => {
+                let res = match devices.as_mut() {
+                    Some(dev) => dev.click(
+                        point,
+                        extents,
+                        button,
+                        double,
+                        ledger,
+                        release_channel,
+                        last_synthetic_cursor,
+                    ),
+                    None => Err(OsError::Unsupported(
+                        "Wayland virtual pointer unavailable".to_owned(),
+                    )),
+                };
+                if matches!(res, Err(OsError::Driver(_))) {
+                    devices = None;
+                }
+                let _ = reply.send(res);
+            }
+            WlrInputCommand::Scroll {
+                dx,
+                dy,
+                discrete_x,
+                discrete_y,
+                reply,
+            } => {
+                let res = match devices.as_mut() {
+                    Some(dev) => dev.scroll(dx, dy, discrete_x, discrete_y),
+                    None => Err(OsError::Unsupported(
+                        "Wayland virtual pointer unavailable".to_owned(),
+                    )),
+                };
+                if matches!(res, Err(OsError::Driver(_))) {
+                    devices = None;
+                }
+                let _ = reply.send(res);
+            }
+            WlrInputCommand::TypeText { text, reply } => {
+                let res = match devices.as_mut() {
+                    Some(dev) => dev.type_text(&text, ledger, release_channel),
+                    None => Err(OsError::Unsupported(
+                        "Wayland virtual keyboard unavailable".to_owned(),
+                    )),
+                };
+                if matches!(res, Err(OsError::Driver(_))) {
+                    devices = None;
+                }
+                let _ = reply.send(res);
+            }
+            WlrInputCommand::KeyChord { spec, reply } => {
+                let res = match devices.as_mut() {
+                    Some(dev) => dev.key_chord(&spec, ledger, release_channel),
+                    None => Err(OsError::Unsupported(
+                        "Wayland virtual keyboard unavailable".to_owned(),
+                    )),
+                };
+                if matches!(res, Err(OsError::Driver(_))) {
+                    devices = None;
+                }
+                let _ = reply.send(res);
+            }
+            WlrInputCommand::ReleaseInputs { inputs, reply } => {
+                if let Some(dev) = devices.as_mut() {
+                    dev.release_inputs(&inputs);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            WlrInputCommand::Shutdown => break,
+        }
+    }
+}
+
+/// Linux `struct input_event` layout on 64-bit / 32-bit Linux matching `libc::timeval`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxInputEvent {
+    tv_sec: libc::time_t,
+    tv_usec: libc::suseconds_t,
+    ev_type: u16,
+    code: u16,
+    value: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct EvdevInputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+/// Checks whether an evdev device name or bus type belongs to a virtual/injected device that
+/// must be excluded from physical preemption monitoring.
+pub fn is_virtual_evdev_device(bustype: u16, name: &str) -> bool {
+    if bustype == BUS_VIRTUAL {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("virtual")
+        || lower.contains("uinput")
+        || lower.contains("ydotool")
+        || lower.contains("symbiosis")
+        || lower.contains("wlr")
+        || lower.contains("xdotool")
+}
+
+#[allow(unsafe_code)]
+fn open_physical_evdev_devices() -> Vec<File> {
+    // ioctl request numbers for EVIOCGID and EVIOCGNAME(256) on Linux.
+    // _IOR('E', 0x02, struct input_id) = 0x8008_4502
+    // _IOR('E', 0x06, 256) = 0x8100_4506
+    const EVIOCGID: libc::c_ulong = 0x8008_4502;
+    const EVIOCGNAME_256: libc::c_ulong = 0x8100_4506;
+
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir("/dev/input") else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("event") {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(entry.path())
+        else {
+            continue;
+        };
+
+        let mut id = EvdevInputId::default();
+        let mut dev_name = [0u8; 256];
+        // SAFETY: `file` is a valid evdev fd; `id` and `dev_name` match EVIOCGID/EVIOCGNAME sizes.
+        unsafe {
+            let _ = libc::ioctl(file.as_raw_fd(), EVIOCGID as _, &raw mut id);
+            let _ = libc::ioctl(file.as_raw_fd(), EVIOCGNAME_256 as _, dev_name.as_mut_ptr());
+        }
+        let end = dev_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(dev_name.len());
+        let name_utf8 = String::from_utf8_lossy(&dev_name[..end]);
+        if is_virtual_evdev_device(id.bustype, &name_utf8) {
+            continue;
+        }
+        files.push(file);
+    }
+    files
+}
+
+/// Spawns a live Wayland physical preemption monitor:
+/// 1. Reads `/dev/input/event*` (excluding virtual/uinput devices) via `poll()` for `<5 ms`
+///    hardware mouse takeover (`MotionRing`) and `Esc x2` (`DoubleEscapeDetector`).
+/// 2. Falls back to Hyprland IPC `j/cursorpos` polling when `/dev/input` is not readable
+///    (filtering out synthetic pointer moves).
+#[allow(unsafe_code, clippy::too_many_lines)]
+fn spawn_wayland_preemption_thread(
+    compositor: WaylandCompositor,
+    motion_ring: Arc<Mutex<MotionRing>>,
+    double_escape: Arc<Mutex<DoubleEscapeDetector>>,
+    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
+    release_channel: Arc<PriorityReleaseChannel>,
+    last_synthetic_cursor: Arc<Mutex<Option<(Point, Instant)>>>,
+    stop_flag: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("symbiosis-wl-preempt".to_owned())
+        .spawn(move || {
+            let mut evdev_files = open_physical_evdev_devices();
+            if !evdev_files.is_empty() {
+                let mut cursor_x = 0i32;
+                let mut cursor_y = 0i32;
+                let mut pollfds: Vec<libc::pollfd> = evdev_files
+                    .iter()
+                    .map(|f| libc::pollfd {
+                        fd: f.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    })
+                    .collect();
+
+                let mut ev_buf = [0u8; std::mem::size_of::<LinuxInputEvent>() * 16];
+                while !stop_flag.load(Ordering::Relaxed) {
+                    // SAFETY: `pollfds` points to valid open fds for the duration of `poll`.
+                    let rc = unsafe {
+                        libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 50)
+                    };
+                    if rc <= 0 {
+                        continue;
+                    }
+                    for (idx, pfd) in pollfds.iter_mut().enumerate() {
+                        if (pfd.revents & libc::POLLIN) == 0 {
+                            continue;
+                        }
+                        pfd.revents = 0;
+                        let Ok(n) = evdev_files[idx].read(&mut ev_buf) else {
+                            continue;
+                        };
+                        let ev_size = std::mem::size_of::<LinuxInputEvent>();
+                        let count = n / ev_size;
+                        let mut moved = false;
+                        for i in 0..count {
+                            // SAFETY: `ev_buf` contains `count` kernel-written `LinuxInputEvent`s.
+                            let ev = unsafe {
+                                std::ptr::read_unaligned(
+                                    ev_buf.as_ptr().add(i * ev_size).cast::<LinuxInputEvent>(),
+                                )
+                            };
+                            match ev.ev_type {
+                                EV_REL => match ev.code {
+                                    REL_X => {
+                                        cursor_x = cursor_x.saturating_add(ev.value);
+                                        moved = true;
+                                    }
+                                    REL_Y => {
+                                        cursor_y = cursor_y.saturating_add(ev.value);
+                                        moved = true;
+                                    }
+                                    _ => {}
+                                },
+                                EV_ABS => match ev.code {
+                                    ABS_X => {
+                                        cursor_x = ev.value;
+                                        moved = true;
+                                    }
+                                    ABS_Y => {
+                                        cursor_y = ev.value;
+                                        moved = true;
+                                    }
+                                    _ => {}
+                                },
+                                EV_KEY if ev.code == KEY_ESC && ev.value == 1 => {
+                                    let mut det = double_escape
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Some(sig) = det.record_escape_at(Instant::now()) {
+                                        *pending_preemption
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                            Some(sig);
+                                        release_channel.trigger_release();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if moved {
+                            let pt = Point {
+                                x: cursor_x,
+                                y: cursor_y,
+                            };
+                            let mut ring = motion_ring
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(displacement_px) = ring.record_physical(pt, unix_now_ms()) {
+                                *pending_preemption
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(PreemptionSignal::PhysicalMouseTakeover {
+                                        displacement_px,
+                                        latency_us: 1_000,
+                                    });
+                                release_channel.trigger_release();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Fallback: when /dev/input/event* is not readable, poll Hyprland cursor position
+            // over the compositor socket so physical mouse takeover still fires live on Hyprland.
+            if compositor == WaylandCompositor::Hyprland && hyprland_socket_path().is_some() {
+                let mut last_seen: Option<Point> = None;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if let Some(pt) = query_hyprland_cursor_pos() {
+                        if last_seen != Some(pt) {
+                            last_seen = Some(pt);
+                            let is_synthetic = {
+                                let guard = last_synthetic_cursor
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.is_some_and(|(s_pt, ts)| {
+                                    ts.elapsed() < Duration::from_millis(120)
+                                        && s_pt.x.abs_diff(pt.x) <= 6
+                                        && s_pt.y.abs_diff(pt.y) <= 6
+                                })
+                            };
+                            if !is_synthetic {
+                                let mut ring = motion_ring
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(displacement_px) =
+                                    ring.record_physical(pt, unix_now_ms())
+                                {
+                                    *pending_preemption
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(PreemptionSignal::PhysicalMouseTakeover {
+                                            displacement_px,
+                                            latency_us: 4_000,
+                                        });
+                                    release_channel.trigger_release();
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        })
+        .ok()
 }
 
 /// Input backend preference selected for a Wayland compositor.
@@ -950,37 +2605,11 @@ pub const fn select_wayland_input_strategy(compositor: WaylandCompositor) -> Way
     }
 }
 
-/// Parses a Symbiosis `ActionKind::Scroll` payload (e.g. `"down:3"`, `"up:10"`, `"left:2"`,
-/// `"right:4"`, or numeric pixel delta) into `(dx, dy, discrete_x, discrete_y)` using Wayland
-/// axis conventions (positive `dy` scrolls down, positive `dx` scrolls right).
+/// Parses a Symbiosis `ActionKind::Scroll` payload using the canonical cross-OS parser
+/// (`dy > 0` = down, `dx > 0` = right).
 pub fn parse_wayland_scroll_delta(payload: Option<&str>) -> (f64, f64, i32, i32) {
-    const PIXELS_PER_TICK: f64 = 15.0;
-
-    let Some(raw) = payload.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (0.0, 3.0 * PIXELS_PER_TICK, 0, 3);
-    };
-
-    if let Ok(numeric) = raw.parse::<f64>() {
-        #[allow(clippy::cast_possible_truncation)]
-        let discrete = (numeric / PIXELS_PER_TICK).round() as i32;
-        return (0.0, numeric, 0, discrete);
-    }
-
-    let lower = raw.to_ascii_lowercase();
-    let (dir, ticks_opt) = match lower.split_once(':') {
-        Some((d, n)) => (d.trim(), n.trim().parse::<i32>().ok()),
-        None => (lower.as_str(), None),
-    };
-    let ticks = ticks_opt.unwrap_or(3).clamp(1, 200);
-    let magnitude = f64::from(ticks) * PIXELS_PER_TICK;
-
-    match dir {
-        "down" => (0.0, magnitude, 0, ticks),
-        "up" => (0.0, -magnitude, 0, -ticks),
-        "right" => (magnitude, 0.0, ticks, 0),
-        "left" => (-magnitude, 0.0, -ticks, 0),
-        _ => (0.0, 3.0 * PIXELS_PER_TICK, 0, 3),
-    }
+    let s = parse_scroll_payload(payload);
+    (s.dx, s.dy, s.ticks_x, s.ticks_y)
 }
 
 /// First-class Linux Wayland [`DesktopDriver`].
@@ -991,28 +2620,36 @@ pub struct WaylandDesktopDriver {
     atspi: AtSpiDriver,
     epoch: AtomicU64,
     last_grid: Mutex<Option<LumaGrid>>,
-    screen_size: Mutex<(u32, u32)>,
-    xkb_builder: Mutex<DynamicXkbKeymapBuilder>,
-    ledger: HeldInputLedger,
-    release_channel: PriorityReleaseChannel,
-    motion_ring: Mutex<MotionRing>,
-    pending_preemption: Mutex<Option<PreemptionSignal>>,
+    desktop_extents: Mutex<DesktopExtents>,
+    ledger: Arc<HeldInputLedger>,
+    release_channel: Arc<PriorityReleaseChannel>,
+    wlr_worker: PersistentWlrInputWorker,
+    motion_ring: Arc<Mutex<MotionRing>>,
+    double_escape: Arc<Mutex<DoubleEscapeDetector>>,
+    last_synthetic_cursor: Arc<Mutex<Option<(Point, Instant)>>>,
+    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
+    preempt_stop: Arc<AtomicBool>,
+    preempt_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl WaylandDesktopDriver {
-    /// Connects to the active Wayland session and validates compositor connectivity.
+    /// Connects to the active Wayland session, discovers multi-monitor logical extents,
+    /// starts the persistent virtual-input worker, and spawns live hardware preemption monitoring.
     pub fn connect(
         compositor: WaylandCompositor,
         session: LinuxSessionInfo,
     ) -> Result<Self, OsError> {
-        let mut screen_size = (1920u32, 1080u32);
+        let mut extents = DesktopExtents::default();
         if let Ok(conn) = WlConnection::connect_to_env() {
             let mut eq = conn.new_event_queue::<WlrRegistryState>();
             let qh = eq.handle();
             let _ = conn.display().get_registry(&qh, ());
             let mut st = WlrRegistryState::default();
-            if eq.roundtrip(&mut st).is_ok() && st.output_width > 0 && st.output_height > 0 {
-                screen_size = (st.output_width, st.output_height);
+            if eq.roundtrip(&mut st).is_ok() {
+                let _ = eq.roundtrip(&mut st);
+                if let Some(ex) = st.logical_desktop_extents() {
+                    extents = ex;
+                }
             }
         } else if session.wayland_display.is_none() {
             return Err(OsError::Driver(
@@ -1021,19 +2658,54 @@ impl WaylandDesktopDriver {
             ));
         }
 
+        if let Some(ipc_extents) = query_compositor_snapshot(compositor).extents {
+            extents = ipc_extents;
+        }
+
+        let ledger = Arc::new(HeldInputLedger::with_default_journal());
+        let release_channel = Arc::new(PriorityReleaseChannel::new());
+        let motion_ring = Arc::new(Mutex::new(MotionRing::new(16, 200, 48)));
+        let double_escape = Arc::new(Mutex::new(DoubleEscapeDetector::default()));
+        let last_synthetic_cursor = Arc::new(Mutex::new(None));
+        let pending_preemption = Arc::new(Mutex::new(None));
+        let preempt_stop = Arc::new(AtomicBool::new(false));
+
+        let wlr_worker = PersistentWlrInputWorker::spawn(
+            Arc::clone(&ledger),
+            Arc::clone(&release_channel),
+            Arc::clone(&last_synthetic_cursor),
+        );
+
+        let preempt_thread = spawn_wayland_preemption_thread(
+            compositor,
+            Arc::clone(&motion_ring),
+            Arc::clone(&double_escape),
+            Arc::clone(&pending_preemption),
+            Arc::clone(&release_channel),
+            Arc::clone(&last_synthetic_cursor),
+            Arc::clone(&preempt_stop),
+        );
+
         Ok(Self {
             compositor,
             session,
-            portal: XdgPortalClient::new(PortalRestoreTokenStore::default()),
+            portal: XdgPortalClient::with_separate_stores(
+                PortalRestoreTokenStore::default_screencast(),
+                PortalRestoreTokenStore::default_remote_desktop(),
+            ),
             atspi: AtSpiDriver::new(),
             epoch: AtomicU64::new(0),
             last_grid: Mutex::new(None),
-            screen_size: Mutex::new(screen_size),
-            xkb_builder: Mutex::new(DynamicXkbKeymapBuilder::new()),
-            ledger: HeldInputLedger::in_memory(),
-            release_channel: PriorityReleaseChannel::new(),
-            motion_ring: Mutex::new(MotionRing::new(16, 200, 48)),
-            pending_preemption: Mutex::new(None),
+            desktop_extents: Mutex::new(extents),
+            ledger,
+            release_channel,
+            wlr_worker,
+            motion_ring,
+            double_escape,
+            last_synthetic_cursor,
+            pending_preemption,
+            preempt_stop,
+            preempt_thread: Mutex::new(preempt_thread),
         })
     }
 
@@ -1064,306 +2736,110 @@ impl WaylandDesktopDriver {
         }
     }
 
-    fn execute_wlr_virtual_pointer_move(&self, point: Point) -> Result<(), OsError> {
-        let conn = WlConnection::connect_to_env()
-            .map_err(|e| OsError::Driver(format!("Wayland connect failed: {e}")))?;
-        let mut eq = conn.new_event_queue::<WlrRegistryState>();
-        let qh = eq.handle();
-        let _ = conn.display().get_registry(&qh, ());
-        let mut st = WlrRegistryState::default();
-        eq.roundtrip(&mut st)
-            .map_err(|e| OsError::Driver(format!("Wayland roundtrip failed: {e}")))?;
-
-        let mgr = st.virtual_pointer_mgr.clone().ok_or_else(|| {
-            OsError::Unsupported("zwlr_virtual_pointer_manager_v1 unavailable".to_owned())
-        })?;
-        let (w, h) = *self
-            .screen_size
+    /// Feeds a physical Escape key press into the Wayland `Esc x2` detector.
+    pub fn record_physical_escape(&self, now: Instant) {
+        let mut det = self
+            .double_escape
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let vp = mgr.create_virtual_pointer(st.seat.as_ref(), &qh, ());
-        let x = u32::try_from(point.x.max(0)).unwrap_or(0).min(w.max(1));
-        let y = u32::try_from(point.y.max(0)).unwrap_or(0).min(h.max(1));
-        vp.motion_absolute(now_ms_u32(), x, y, w.max(1), h.max(1));
-        vp.frame();
-        eq.roundtrip(&mut st)
-            .map_err(|e| OsError::Driver(format!("virtual pointer move failed: {e}")))?;
-        vp.destroy();
-        Ok(())
+        if let Some(sig) = det.record_escape_at(now) {
+            *self
+                .pending_preemption
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig);
+            self.release_channel.trigger_release();
+        }
     }
 
-    fn execute_wlr_virtual_click(
+    fn current_extents(&self) -> DesktopExtents {
+        *self
+            .desktop_extents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn capture_masked_raw_frame(
         &self,
-        point: Point,
-        button: u32,
-        double: bool,
-    ) -> Result<(), OsError> {
-        let conn = WlConnection::connect_to_env()
-            .map_err(|e| OsError::Driver(format!("Wayland connect failed: {e}")))?;
-        let mut eq = conn.new_event_queue::<WlrRegistryState>();
-        let qh = eq.handle();
-        let _ = conn.display().get_registry(&qh, ());
-        let mut st = WlrRegistryState::default();
-        eq.roundtrip(&mut st)
-            .map_err(|e| OsError::Driver(format!("Wayland roundtrip failed: {e}")))?;
+    ) -> Result<
+        (
+            RawWaylandFrame,
+            Vec<Rect>,
+            CompositorSnapshot,
+            Vec<ControlNode>,
+        ),
+        OsError,
+    > {
+        let compositor = self.compositor;
+        let controls = self.atspi.focused_controls().await.unwrap_or_default();
 
-        let mgr = st.virtual_pointer_mgr.clone().ok_or_else(|| {
-            OsError::Unsupported("zwlr_virtual_pointer_manager_v1 unavailable".to_owned())
-        })?;
-        let (w, h) = *self
-            .screen_size
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let vp = mgr.create_virtual_pointer(st.seat.as_ref(), &qh, ());
-        let x = u32::try_from(point.x.max(0)).unwrap_or(0).min(w.max(1));
-        let y = u32::try_from(point.y.max(0)).unwrap_or(0).min(h.max(1));
-        vp.motion_absolute(now_ms_u32(), x, y, w.max(1), h.max(1));
-        vp.frame();
-
-        let btn_id = match button {
-            BTN_RIGHT => 3u8,
-            BTN_MIDDLE => 2u8,
-            _ => 1u8,
-        };
-        let clicks = if double { 2 } else { 1 };
-        for _ in 0..clicks {
-            if self.release_channel.is_cancelled() {
-                break;
-            }
-            self.ledger.record_button_down(btn_id);
-            vp.button(
-                now_ms_u32(),
-                button,
-                wayland_client::protocol::wl_pointer::ButtonState::Pressed,
-            );
-            vp.frame();
-            let _ = eq.roundtrip(&mut st);
-            vp.button(
-                now_ms_u32(),
-                button,
-                wayland_client::protocol::wl_pointer::ButtonState::Released,
-            );
-            vp.frame();
-            self.ledger.record_button_up(btn_id);
-            let _ = eq.roundtrip(&mut st);
-        }
-        vp.destroy();
-        Ok(())
-    }
-
-    fn execute_wlr_virtual_scroll(
-        dx: f64,
-        dy: f64,
-        discrete_x: i32,
-        discrete_y: i32,
-    ) -> Result<(), OsError> {
-        use wayland_client::protocol::wl_pointer::{Axis, AxisSource};
-
-        let conn = WlConnection::connect_to_env()
-            .map_err(|e| OsError::Driver(format!("Wayland connect failed: {e}")))?;
-        let mut eq = conn.new_event_queue::<WlrRegistryState>();
-        let qh = eq.handle();
-        let _ = conn.display().get_registry(&qh, ());
-        let mut st = WlrRegistryState::default();
-        eq.roundtrip(&mut st)
-            .map_err(|e| OsError::Driver(format!("Wayland roundtrip failed: {e}")))?;
-
-        let mgr = st.virtual_pointer_mgr.clone().ok_or_else(|| {
-            OsError::Unsupported("zwlr_virtual_pointer_manager_v1 unavailable".to_owned())
-        })?;
-        let vp = mgr.create_virtual_pointer(st.seat.as_ref(), &qh, ());
-        let ts = now_ms_u32();
-        vp.axis_source(AxisSource::Wheel);
-        if dy.abs() > f64::EPSILON || discrete_y != 0 {
-            if discrete_y != 0 {
-                vp.axis_discrete(ts, Axis::VerticalScroll, dy, discrete_y);
-            } else {
-                vp.axis(ts, Axis::VerticalScroll, dy);
-            }
-        }
-        if dx.abs() > f64::EPSILON || discrete_x != 0 {
-            if discrete_x != 0 {
-                vp.axis_discrete(ts, Axis::HorizontalScroll, dx, discrete_x);
-            } else {
-                vp.axis(ts, Axis::HorizontalScroll, dx);
-            }
-        }
-        vp.frame();
-        eq.roundtrip(&mut st)
-            .map_err(|e| OsError::Driver(format!("virtual pointer scroll failed: {e}")))?;
-        vp.destroy();
-        Ok(())
-    }
-
-    fn execute_wlr_virtual_text(&self, text: &str) -> Result<(), OsError> {
-        let conn = WlConnection::connect_to_env()
-            .map_err(|e| OsError::Driver(format!("Wayland connect failed: {e}")))?;
-        let mut eq = conn.new_event_queue::<WlrRegistryState>();
-        let qh = eq.handle();
-        let _ = conn.display().get_registry(&qh, ());
-        let mut st = WlrRegistryState::default();
-        eq.roundtrip(&mut st)
-            .map_err(|e| OsError::Driver(format!("Wayland roundtrip failed: {e}")))?;
-
-        let (Some(mgr), Some(seat)) = (st.virtual_keyboard_mgr.clone(), st.seat.clone()) else {
+        if !compositor.is_wlroots() {
             return Err(OsError::Unsupported(
-                "zwp_virtual_keyboard_manager_v1 unavailable".to_owned(),
+                "xdg-desktop-portal ScreenCast PipeWire frame reader is not implemented on non-wlroots Wayland compositors"
+                    .to_owned(),
             ));
-        };
-        let vkbd = mgr.create_virtual_keyboard(&seat, &qh, ());
-        let mut uploaded_gen = None;
-
-        for ch in text.chars() {
-            if self.release_channel.is_cancelled() {
-                break;
-            }
-            let (evdev, keymap_to_upload) = {
-                let mut builder = self
-                    .xkb_builder
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (_xkb, evdev, dirty) = builder.allocate_unicode_keycode(ch);
-                let keymap_gen = builder.generation();
-                let upload = if dirty || uploaded_gen != Some(keymap_gen) {
-                    uploaded_gen = Some(keymap_gen);
-                    Some(builder.render_xkb_v1_keymap())
-                } else {
-                    None
-                };
-                (evdev, upload)
-            };
-            if let Some(keymap) = keymap_to_upload {
-                upload_xkb_keymap(&vkbd, &keymap)?;
-                let _ = eq.roundtrip(&mut st);
-            }
-            let label = format!("U{:04X}", u32::from(ch));
-            self.ledger.record_key_down(evdev, label.clone());
-            vkbd.key(now_ms_u32(), evdev, 1);
-            let _ = eq.roundtrip(&mut st);
-            vkbd.key(now_ms_u32(), evdev, 0);
-            self.ledger.record_key_up(evdev, &label);
-            let _ = eq.roundtrip(&mut st);
         }
 
-        vkbd.destroy();
-        Ok(())
-    }
+        let (mut raw, snap) = tokio::task::spawn_blocking(move || {
+            let snap = query_compositor_snapshot(compositor);
+            let frame = capture_via_wlr_screencopy().or_else(|_| capture_via_grim())?;
+            Ok::<_, OsError>((frame, snap))
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("Wayland capture task panicked: {e}")))??;
 
-    fn execute_wlr_virtual_chord(&self, chord_spec: &str) -> Result<(), OsError> {
-        let chord = parse_key_chord(chord_spec)?;
-        let conn = WlConnection::connect_to_env()
-            .map_err(|e| OsError::Driver(format!("Wayland connect failed: {e}")))?;
-        let mut eq = conn.new_event_queue::<WlrRegistryState>();
-        let qh = eq.handle();
-        let _ = conn.display().get_registry(&qh, ());
-        let mut st = WlrRegistryState::default();
-        eq.roundtrip(&mut st)
-            .map_err(|e| OsError::Driver(format!("Wayland roundtrip failed: {e}")))?;
+        let origin_x = snap.extents.map_or(0, |e| e.origin_x);
+        let origin_y = snap.extents.map_or(0, |e| e.origin_y);
 
-        let (Some(mgr), Some(seat)) = (st.virtual_keyboard_mgr.clone(), st.seat.clone()) else {
-            return Err(OsError::Unsupported(
-                "zwp_virtual_keyboard_manager_v1 unavailable".to_owned(),
-            ));
-        };
-        let vkbd = mgr.create_virtual_keyboard(&seat, &qh, ());
+        // Translate window-local AT-SPI2 password rects into desktop global coordinates,
+        // then rebase to capture frame origin.
+        let mut blackout_rects: Vec<Rect> = password_blackout_rects(&controls)
+            .into_iter()
+            .map(|r| translate_wayland_atspi_rect(r, snap.active_window_bounds))
+            .map(|r| Rect {
+                x: r.x.saturating_sub(origin_x),
+                y: r.y.saturating_sub(origin_y),
+                width: r.width,
+                height: r.height,
+            })
+            .collect();
 
-        let (primary_evdev, primary_label, keymap) =
-            if let Some((ev, lbl)) = evdev_for_logical_key(&chord.key) {
-                let km = self
-                    .xkb_builder
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .render_xkb_v1_keymap();
-                (ev, lbl.to_owned(), km)
-            } else if let LogicalKey::Char(ch) = chord.key {
-                let mut builder = self
-                    .xkb_builder
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (_xkb, ev, _) = builder.allocate_unicode_keycode(ch);
-                (ev, ch.to_string(), builder.render_xkb_v1_keymap())
-            } else {
-                return Err(OsError::Driver(format!(
-                    "unsupported logical key in Wayland chord '{chord_spec}'"
-                )));
-            };
-
-        upload_xkb_keymap(&vkbd, &keymap)?;
-        let _ = eq.roundtrip(&mut st);
-
-        let mut depressed_mods = 0u32;
-        for &m in &chord.modifiers {
-            let (ev, lbl) = evdev_for_modifier(m);
-            depressed_mods |= modifier_xkb_mask(m);
-            self.ledger.record_key_down(ev, lbl);
-            vkbd.key(now_ms_u32(), ev, 1);
+        // Add self-PID and password-manager vault window exclusion blackout rectangles.
+        for excluded in &snap.excluded_rects {
+            blackout_rects.push(Rect {
+                x: excluded.x.saturating_sub(origin_x),
+                y: excluded.y.saturating_sub(origin_y),
+                width: excluded.width,
+                height: excluded.height,
+            });
         }
-        vkbd.modifiers(depressed_mods, 0, 0, 0);
-        let _ = eq.roundtrip(&mut st);
 
-        self.ledger
-            .record_key_down(primary_evdev, primary_label.clone());
-        vkbd.key(now_ms_u32(), primary_evdev, 1);
-        let _ = eq.roundtrip(&mut st);
-        vkbd.key(now_ms_u32(), primary_evdev, 0);
-        self.ledger.record_key_up(primary_evdev, &primary_label);
+        if raw.is_rgb3 {
+            blackout_rgb_rects(&mut raw.pixels, raw.width, raw.height, &blackout_rects);
+        } else {
+            blackout_bgra_rects(
+                &mut raw.pixels,
+                raw.width,
+                raw.height,
+                raw.stride,
+                &blackout_rects,
+            );
+        }
 
-        for &m in chord.modifiers.iter().rev() {
-            let (ev, lbl) = evdev_for_modifier(m);
-            vkbd.key(now_ms_u32(), ev, 0);
-            self.ledger.record_key_up(ev, lbl);
+        if let Some(ex) = snap.extents {
+            *self
+                .desktop_extents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ex;
+        } else {
+            let mut ex = self
+                .desktop_extents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ex.width = raw.width;
+            ex.height = raw.height;
         }
-        vkbd.modifiers(0, 0, 0, 0);
-        let _ = eq.roundtrip(&mut st);
-        vkbd.destroy();
-        Ok(())
-    }
 
-    fn release_wlr_inputs(inputs: &[OwnedHeldInput]) {
-        if inputs.is_empty() {
-            return;
-        }
-        let Ok(conn) = WlConnection::connect_to_env() else {
-            return;
-        };
-        let mut eq = conn.new_event_queue::<WlrRegistryState>();
-        let qh = eq.handle();
-        let _ = conn.display().get_registry(&qh, ());
-        let mut st = WlrRegistryState::default();
-        if eq.roundtrip(&mut st).is_err() {
-            return;
-        }
-        if let (Some(kmgr), Some(seat)) = (st.virtual_keyboard_mgr.clone(), st.seat.clone()) {
-            let vkbd = kmgr.create_virtual_keyboard(&seat, &qh, ());
-            for item in inputs {
-                if let OwnedHeldInput::Key { scancode, .. } = item {
-                    vkbd.key(now_ms_u32(), *scancode, 0);
-                }
-            }
-            vkbd.modifiers(0, 0, 0, 0);
-            let _ = eq.roundtrip(&mut st);
-            vkbd.destroy();
-        }
-        if let Some(pmgr) = st.virtual_pointer_mgr.clone() {
-            let vp = pmgr.create_virtual_pointer(st.seat.as_ref(), &qh, ());
-            for item in inputs {
-                if let OwnedHeldInput::MouseButton { button } = item {
-                    let code = match button {
-                        2 => BTN_MIDDLE,
-                        3 => BTN_RIGHT,
-                        _ => BTN_LEFT,
-                    };
-                    vp.button(
-                        now_ms_u32(),
-                        code,
-                        wayland_client::protocol::wl_pointer::ButtonState::Released,
-                    );
-                    vp.frame();
-                }
-            }
-            let _ = eq.roundtrip(&mut st);
-            vp.destroy();
-        }
+        Ok((raw, blackout_rects, snap, controls))
     }
 
     async fn execute_portal_click(
@@ -1372,23 +2848,35 @@ impl WaylandDesktopDriver {
         button: u32,
         double: bool,
     ) -> Result<(), OsError> {
-        let (_, node_id) = self
-            .portal
-            .ensure_screencast_session()
-            .await
-            .unwrap_or_else(|_| (OwnedObjectPath::default(), None));
+        *self
+            .last_synthetic_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((point, Instant::now()));
         self.portal
-            .notify_pointer_motion_absolute(
-                node_id.unwrap_or(0),
-                f64::from(point.x),
-                f64::from(point.y),
-            )
+            .notify_pointer_motion_absolute(f64::from(point.x), f64::from(point.y))
             .await?;
         let portal_btn = i32::try_from(button).unwrap_or(0x110);
+        let btn_id = match button {
+            BTN_RIGHT => 3u8,
+            BTN_MIDDLE => 2u8,
+            _ => 1u8,
+        };
         let clicks = if double { 2 } else { 1 };
-        for _ in 0..clicks {
-            self.portal.notify_pointer_button(portal_btn, true).await?;
-            self.portal.notify_pointer_button(portal_btn, false).await?;
+        for i in 0..clicks {
+            if self.release_channel.is_cancelled() {
+                break;
+            }
+            self.ledger.record_button_down(btn_id);
+            let press_res = self.portal.notify_pointer_button(portal_btn, true).await;
+            let rel_res = self.portal.notify_pointer_button(portal_btn, false).await;
+            self.ledger.record_button_up(btn_id);
+            press_res?;
+            rel_res?;
+            if i + 1 < clicks {
+                self.release_channel
+                    .cancellable_sleep(Duration::from_millis(40))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -1398,73 +2886,200 @@ impl WaylandDesktopDriver {
             if self.release_channel.is_cancelled() {
                 break;
             }
-            let keysym = i32::try_from(unicode_to_x11_keysym(ch)).unwrap_or(0);
-            self.portal.notify_keyboard_keysym(keysym, true).await?;
-            self.portal.notify_keyboard_keysym(keysym, false).await?;
+            let ks_u32 = unicode_to_x11_keysym(ch);
+            let keysym = i32::try_from(ks_u32).unwrap_or(0);
+            let label = format!("U{:04X}", u32::from(ch));
+            self.ledger.record_key_down(ks_u32, label.clone());
+            let press_res = self.portal.notify_keyboard_keysym(keysym, true).await;
+            let rel_res = self.portal.notify_keyboard_keysym(keysym, false).await;
+            self.ledger.record_key_up(ks_u32, &label);
+            press_res?;
+            rel_res?;
         }
         Ok(())
     }
 
     async fn execute_portal_chord(&self, spec: &str) -> Result<(), OsError> {
         let chord = parse_key_chord(spec)?;
-        let ks = i32::try_from(logical_key_to_x11_keysym(&chord.key)).unwrap_or(0);
-        self.portal.notify_keyboard_keysym(ks, true).await?;
-        self.portal.notify_keyboard_keysym(ks, false).await?;
-        Ok(())
+        let primary_ks_u32 = match chord.key {
+            LogicalKey::Char(ch) if ch.is_ascii_alphabetic() => {
+                unicode_to_x11_keysym(ch.to_ascii_lowercase())
+            }
+            ref other => logical_key_to_x11_keysym(other),
+        };
+        let primary_ks = i32::try_from(primary_ks_u32).unwrap_or(0);
+
+        let mut held_mods = Vec::new();
+        let mut first_err: Option<OsError> = None;
+
+        for &m in &chord.modifiers {
+            if self.release_channel.is_cancelled() {
+                break;
+            }
+            let ks = keysym_for_modifier(m);
+            let ks_u32 = u32::try_from(ks).unwrap_or(0);
+            let (_, lbl) = evdev_for_modifier(m);
+            self.ledger.record_key_down(ks_u32, lbl);
+            if let Err(err) = self.portal.notify_keyboard_keysym(ks, true).await {
+                self.ledger.record_key_up(ks_u32, lbl);
+                first_err = Some(err);
+                break;
+            }
+            held_mods.push((ks, ks_u32, lbl));
+        }
+
+        if first_err.is_none() && !self.release_channel.is_cancelled() {
+            self.ledger.record_key_down(primary_ks_u32, spec);
+            if let Err(err) = self.portal.notify_keyboard_keysym(primary_ks, true).await {
+                first_err = Some(err);
+            }
+            let _ = self.portal.notify_keyboard_keysym(primary_ks, false).await;
+            self.ledger.record_key_up(primary_ks_u32, spec);
+        }
+
+        for (ks, ks_u32, lbl) in held_mods.into_iter().rev() {
+            let _ = self.portal.notify_keyboard_keysym(ks, false).await;
+            self.ledger.record_key_up(ks_u32, lbl);
+        }
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    async fn release_portal_inputs(&self, inputs: &[OwnedHeldInput]) {
+        if inputs.is_empty() || !self.portal.has_active_remote_desktop_session().await {
+            return;
+        }
+        for item in inputs {
+            match item {
+                OwnedHeldInput::Key { scancode, .. } => {
+                    if let Ok(ks) = i32::try_from(*scancode) {
+                        let _ = self.portal.notify_keyboard_keysym(ks, false).await;
+                    }
+                }
+                OwnedHeldInput::MouseButton { button } => {
+                    let code = match button {
+                        2 => BTN_MIDDLE,
+                        3 => BTN_RIGHT,
+                        _ => BTN_LEFT,
+                    };
+                    if let Ok(b) = i32::try_from(code) {
+                        let _ = self.portal.notify_pointer_button(b, false).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn focus_window(&self, action: &Action) -> Result<(), OsError> {
+        let app = action
+            .target
+            .as_ref()
+            .map(|t| t.app_name.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                action
+                    .payload
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| {
+                OsError::Driver("FocusWindow requires target app_name or payload".to_owned())
+            })?
+            .to_owned();
+        let window_id = action
+            .target
+            .as_ref()
+            .map(|t| t.window_id.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let compositor = self.compositor;
+
+        tokio::task::spawn_blocking(move || match compositor {
+            WaylandCompositor::Hyprland => {
+                if let Some(addr) = window_id.as_deref().and_then(|id| id.strip_prefix("hypr:")) {
+                    let cmd = format!("dispatch focuswindow address:{addr}");
+                    if hyprland_ipc_request(&cmd).is_some() {
+                        return Ok(());
+                    }
+                }
+                let sanitized: String = app
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+                    .collect();
+                if sanitized.is_empty() {
+                    return Err(OsError::Driver("invalid window focus target".to_owned()));
+                }
+                let cmd = format!("dispatch focuswindow class:^(?i){sanitized}$");
+                if let Some(resp) = hyprland_ipc_request(&cmd)
+                    && resp.trim().eq_ignore_ascii_case("ok")
+                {
+                    return Ok(());
+                }
+                let title_cmd = format!("dispatch focuswindow title:^(?i).*{sanitized}.*$");
+                if let Some(resp) = hyprland_ipc_request(&title_cmd)
+                    && resp.trim().eq_ignore_ascii_case("ok")
+                {
+                    return Ok(());
+                }
+                Err(OsError::Driver(format!(
+                    "Hyprland could not focus window matching '{sanitized}'"
+                )))
+            }
+            WaylandCompositor::Sway => {
+                let sanitized: String = app
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .collect();
+                if sanitized.is_empty() {
+                    return Err(OsError::Driver(
+                        "invalid Sway window focus target".to_owned(),
+                    ));
+                }
+                let cmd = format!("[app_id=\"(?i){sanitized}\"] focus");
+                if sway_ipc_request(0, &cmd).is_some() {
+                    Ok(())
+                } else {
+                    Err(OsError::Driver(format!(
+                        "Sway IPC could not focus '{sanitized}'"
+                    )))
+                }
+            }
+            _ => Err(OsError::Unsupported(format!(
+                "FocusWindow is not supported on Wayland compositor {compositor:?}"
+            ))),
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("FocusWindow task panicked: {e}")))?
+    }
+}
+
+impl Drop for WaylandDesktopDriver {
+    fn drop(&mut self) {
+        self.preempt_stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self
+            .preempt_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
 #[async_trait]
 impl CaptureDriver for WaylandDesktopDriver {
     async fn capture_frame(&self) -> Result<CapturedFrame, OsError> {
-        let controls = self.atspi.focused_controls().await.unwrap_or_default();
-        let blackout_rects: Vec<Rect> = password_blackout_rects(&controls);
+        let (raw, blackout_rects, snap, controls) = self.capture_masked_raw_frame().await?;
 
-        // Try wlroots screencopy -> grim fallback -> Portal ScreenCast negotiation.
-        let raw_opt = if self.compositor.is_wlroots() {
-            tokio::task::spawn_blocking(|| {
-                capture_via_wlr_screencopy().or_else(|_| capture_via_grim())
-            })
-            .await
-            .map_err(|e| OsError::Driver(format!("Wayland capture task panicked: {e}")))?
-            .ok()
+        let grid = if raw.is_rgb3 {
+            LumaGrid::from_rgb(&raw.pixels, raw.width, raw.height)
         } else {
-            None
+            LumaGrid::from_bgra(&raw.pixels, raw.width, raw.height, raw.stride)
         };
-
-        let (width, height, grid) = if let Some(mut raw) = raw_opt {
-            if raw.is_rgb3 {
-                blackout_rgb_rects(&mut raw.pixels, raw.width, raw.height, &blackout_rects);
-                let grid = LumaGrid::from_rgb(&raw.pixels, raw.width, raw.height);
-                (raw.width, raw.height, grid)
-            } else {
-                blackout_bgra_rects(
-                    &mut raw.pixels,
-                    raw.width,
-                    raw.height,
-                    raw.stride,
-                    &blackout_rects,
-                );
-                let grid = LumaGrid::from_bgra(&raw.pixels, raw.width, raw.height, raw.stride);
-                (raw.width, raw.height, grid)
-            }
-        } else {
-            // Negotiate xdg-desktop-portal ScreenCast with persisted restore_token.
-            let (_sess, _node_id) = self.portal.ensure_screencast_session().await?;
-            let (w, h) = *self
-                .screen_size
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (w, h, LumaGrid::default())
-        };
-
-        {
-            let mut sz = self
-                .screen_size
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *sz = (width, height);
-        }
 
         let dirty_rects = {
             let mut prev_guard = self
@@ -1473,30 +3088,48 @@ impl CaptureDriver for WaylandDesktopDriver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dirty = prev_guard
                 .as_ref()
-                .map(|prev| grid.dirty_rects(prev, width, height, 6))
+                .map(|prev| grid.dirty_rects(prev, raw.width, raw.height, 6))
                 .unwrap_or_default();
             *prev_guard = Some(grid.clone());
             dirty
         };
 
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let active_window_id = controls
-            .first()
-            .map_or_else(|| "wayland-active".to_owned(), |c| c.window_id.clone());
+        let active_window_id = snap
+            .active_window_id
+            .or_else(|| controls.first().map(|c| c.window_id.clone()))
+            .unwrap_or_else(|| "wayland-active".to_owned());
+        let active_app_name = snap
+            .active_app_name
+            .unwrap_or_else(|| format!("{:?}", self.compositor));
 
         Ok(CapturedFrame {
             signature: FrameSignature {
                 epoch,
-                width,
-                height,
+                width: raw.width,
+                height: raw.height,
                 pixel_hash: grid.sha256_hex(),
                 dirty_rects,
                 captured_at_ms: unix_now_ms(),
             },
             blackout_rects,
             active_window_id,
-            active_app_name: format!("{:?}", self.compositor),
+            active_app_name,
         })
+    }
+
+    async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        let (raw, _, _, _) = self.capture_masked_raw_frame().await?;
+        let jpeg = tokio::task::spawn_blocking(move || {
+            if raw.is_rgb3 {
+                encode_rgb_to_jpeg(&raw.pixels, raw.width, raw.height, 75)
+            } else {
+                encode_bgra_to_jpeg(&raw.pixels, raw.width, raw.height, raw.stride, 75)
+            }
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("JPEG encode task panicked: {e}")))??;
+        Ok(Some(jpeg))
     }
 }
 
@@ -1530,19 +3163,36 @@ impl InputDriver for WaylandDesktopDriver {
 
         match action.kind {
             ActionKind::Click | ActionKind::DoubleClick | ActionKind::RightClick => {
-                let point = action
+                let bounds = action
                     .target
                     .as_ref()
                     .and_then(|t| t.bounds)
-                    .map_or(Point { x: 0, y: 0 }, Rect::center);
+                    .ok_or_else(|| {
+                        OsError::Driver(format!(
+                            "Wayland {:?} action requires grounded target bounds",
+                            action.kind
+                        ))
+                    })?;
+                let point = bounds.center();
                 let button = if action.kind == ActionKind::RightClick {
                     BTN_RIGHT
                 } else {
                     BTN_LEFT
                 };
                 let double = action.kind == ActionKind::DoubleClick;
+                let extents = self.current_extents();
                 if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
-                    match self.execute_wlr_virtual_click(point, button, double) {
+                    match self
+                        .wlr_worker
+                        .send_command(|reply| WlrInputCommand::Click {
+                            point,
+                            extents,
+                            button,
+                            double,
+                            reply,
+                        })
+                        .await
+                    {
                         Ok(()) => return Ok(()),
                         Err(OsError::Unsupported(wlr_msg)) => {
                             return self
@@ -1559,13 +3209,70 @@ impl InputDriver for WaylandDesktopDriver {
                 }
                 self.execute_portal_click(point, button, double).await
             }
+            ActionKind::Send | ActionKind::Delete | ActionKind::Pay => {
+                if let Some(bounds) = action.target.as_ref().and_then(|t| t.bounds) {
+                    let point = bounds.center();
+                    let extents = self.current_extents();
+                    if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
+                        match self
+                            .wlr_worker
+                            .send_command(|reply| WlrInputCommand::Click {
+                                point,
+                                extents,
+                                button: BTN_LEFT,
+                                double: false,
+                                reply,
+                            })
+                            .await
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(OsError::Unsupported(_)) => {
+                                return self.execute_portal_click(point, BTN_LEFT, false).await;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    return self.execute_portal_click(point, BTN_LEFT, false).await;
+                }
+                if let Some(payload) = action.payload.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let spec = payload.to_owned();
+                    if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
+                        match self
+                            .wlr_worker
+                            .send_command(|reply| WlrInputCommand::KeyChord {
+                                spec: spec.clone(),
+                                reply,
+                            })
+                            .await
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(OsError::Unsupported(_)) => {
+                                return self.execute_portal_chord(&spec).await;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    return self.execute_portal_chord(&spec).await;
+                }
+                Err(OsError::Driver(format!(
+                    "grounded {:?} action requires target bounds or key-chord payload",
+                    action.kind
+                )))
+            }
             ActionKind::TypeText => {
-                let text = action.payload.as_deref().unwrap_or("");
+                let text = action.payload.as_deref().unwrap_or("").to_owned();
                 if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
-                    match self.execute_wlr_virtual_text(text) {
+                    match self
+                        .wlr_worker
+                        .send_command(|reply| WlrInputCommand::TypeText {
+                            text: text.clone(),
+                            reply,
+                        })
+                        .await
+                    {
                         Ok(()) => return Ok(()),
                         Err(OsError::Unsupported(wlr_msg)) => {
-                            return self.execute_portal_text(text).await.map_err(|portal_err| {
+                            return self.execute_portal_text(&text).await.map_err(|portal_err| {
                                 OsError::Driver(format!(
                                     "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
                                 ))
@@ -1574,15 +3281,22 @@ impl InputDriver for WaylandDesktopDriver {
                         Err(err) => return Err(err),
                     }
                 }
-                self.execute_portal_text(text).await
+                self.execute_portal_text(&text).await
             }
             ActionKind::KeyChord => {
-                let spec = action.payload.as_deref().unwrap_or("");
+                let spec = action.payload.as_deref().unwrap_or("").to_owned();
                 if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
-                    match self.execute_wlr_virtual_chord(spec) {
+                    match self
+                        .wlr_worker
+                        .send_command(|reply| WlrInputCommand::KeyChord {
+                            spec: spec.clone(),
+                            reply,
+                        })
+                        .await
+                    {
                         Ok(()) => return Ok(()),
                         Err(OsError::Unsupported(wlr_msg)) => {
-                            return self.execute_portal_chord(spec).await.map_err(|portal_err| {
+                            return self.execute_portal_chord(&spec).await.map_err(|portal_err| {
                                 OsError::Driver(format!(
                                     "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
                                 ))
@@ -1591,16 +3305,25 @@ impl InputDriver for WaylandDesktopDriver {
                         Err(err) => return Err(err),
                     }
                 }
-                self.execute_portal_chord(spec).await
+                self.execute_portal_chord(&spec).await
             }
             ActionKind::Scroll => {
-                let (dx, dy, discrete_x, discrete_y) =
-                    parse_wayland_scroll_delta(action.payload.as_deref());
+                let s = parse_scroll_payload(action.payload.as_deref());
                 if strategy == WaylandInputStrategy::WlrVirtualInputFirst {
-                    match Self::execute_wlr_virtual_scroll(dx, dy, discrete_x, discrete_y) {
+                    match self
+                        .wlr_worker
+                        .send_command(|reply| WlrInputCommand::Scroll {
+                            dx: s.dx,
+                            dy: s.dy,
+                            discrete_x: s.ticks_x,
+                            discrete_y: s.ticks_y,
+                            reply,
+                        })
+                        .await
+                    {
                         Ok(()) => return Ok(()),
                         Err(OsError::Unsupported(wlr_msg)) => {
-                            return self.portal.notify_pointer_axis(dx, dy).await.map_err(
+                            return self.portal.notify_pointer_axis(s.dx, s.dy).await.map_err(
                                 |portal_err| {
                                     OsError::Driver(format!(
                                         "{wlr_msg}; RemoteDesktop fallback also failed: {portal_err}"
@@ -1611,9 +3334,10 @@ impl InputDriver for WaylandDesktopDriver {
                         Err(err) => return Err(err),
                     }
                 }
-                self.portal.notify_pointer_axis(dx, dy).await
+                self.portal.notify_pointer_axis(s.dx, s.dy).await
             }
-            ActionKind::Observe | ActionKind::FocusWindow => Ok(()),
+            ActionKind::FocusWindow => self.focus_window(action).await,
+            ActionKind::Observe => Ok(()),
             other => Err(OsError::Unsupported(format!(
                 "action kind {other:?} is not a Wayland input operation"
             ))),
@@ -1621,15 +3345,24 @@ impl InputDriver for WaylandDesktopDriver {
     }
 
     async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
+        let extents = self.current_extents();
         if select_wayland_input_strategy(self.compositor)
             == WaylandInputStrategy::WlrVirtualInputFirst
         {
-            match self.execute_wlr_virtual_pointer_move(point) {
+            match self
+                .wlr_worker
+                .send_command(|reply| WlrInputCommand::MovePointer {
+                    point,
+                    extents,
+                    reply,
+                })
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(OsError::Unsupported(wlr_msg)) => {
                     return self
                         .portal
-                        .notify_pointer_motion_absolute(0, f64::from(point.x), f64::from(point.y))
+                        .notify_pointer_motion_absolute(f64::from(point.x), f64::from(point.y))
                         .await
                         .map_err(|portal_err| {
                             OsError::Driver(format!(
@@ -1641,15 +3374,29 @@ impl InputDriver for WaylandDesktopDriver {
             }
         }
         self.portal
-            .notify_pointer_motion_absolute(0, f64::from(point.x), f64::from(point.y))
-            .await?;
-        Ok(())
+            .notify_pointer_motion_absolute(f64::from(point.x), f64::from(point.y))
+            .await
     }
 
     async fn release_all_owned_inputs(&self) -> Result<(), OsError> {
         self.release_channel.trigger_release();
         let drained = self.ledger.drain_all();
-        Self::release_wlr_inputs(&drained);
+        self.release_specific_inputs(&drained).await
+    }
+
+    async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let owned = inputs.to_vec();
+        let _ = self
+            .wlr_worker
+            .send_command(|reply| WlrInputCommand::ReleaseInputs {
+                inputs: owned,
+                reply,
+            })
+            .await;
+        self.release_portal_inputs(inputs).await;
         Ok(())
     }
 }
@@ -1751,5 +3498,54 @@ mod tests {
             (0.0, -120.0, 0, -8)
         );
         assert_eq!(parse_wayland_scroll_delta(None), (0.0, 45.0, 0, 3));
+    }
+
+    #[test]
+    fn normalizes_wl_shm_formats_and_y_invert_correctly() {
+        // Xbgr8888 (R=10, G=20, B=30) -> BGRA8 (B=30, G=20, R=10, A=255) + YInvert flips rows
+        let mut buf = vec![
+            10, 20, 30, 0, // row 0: RGB=(10,20,30)
+            40, 50, 60, 0, // row 1: RGB=(40,50,60)
+        ];
+        normalize_shm_pixels_to_bgra8(&mut buf, wl_shm::Format::Xbgr8888, 1, 2, 4, true)
+            .expect("normalize Xbgr8888 + YInvert");
+        assert_eq!(&buf[0..4], &[60, 50, 40, 255]);
+        assert_eq!(&buf[4..8], &[30, 20, 10, 255]);
+
+        // Xrgb2101010: R=1023, G=512, B=0
+        let word: u32 = (1023 << 20) | (512 << 10);
+        let mut buf10 = word.to_le_bytes().to_vec();
+        normalize_shm_pixels_to_bgra8(&mut buf10, wl_shm::Format::Xrgb2101010, 1, 1, 4, false)
+            .expect("normalize Xrgb2101010");
+        assert_eq!(buf10, vec![0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn offsets_window_local_atspi_rects_and_filters_virtual_evdev_devices() {
+        let win = Rect {
+            x: 500,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+        let local = Rect {
+            x: 40,
+            y: 60,
+            width: 150,
+            height: 30,
+        };
+        assert_eq!(
+            translate_wayland_atspi_rect(local, Some(win)),
+            Rect {
+                x: 540,
+                y: 260,
+                width: 150,
+                height: 30,
+            }
+        );
+
+        assert!(is_virtual_evdev_device(BUS_VIRTUAL, "Any Device"));
+        assert!(is_virtual_evdev_device(0x03, "ydotool virtual device"));
+        assert!(!is_virtual_evdev_device(0x03, "Logitech MX Master 3S"));
     }
 }

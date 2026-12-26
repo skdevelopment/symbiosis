@@ -4,8 +4,11 @@
 //! - Pre-JPEG `IsPassword` (+4 px) BGRA/RGBA blackout painter
 //! - Self-PID & password-manager vault window exclusion matcher
 
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use sha2::{Digest, Sha256};
 use symbiosis_protocol::{DirtyRect, Rect};
+
+use crate::OsError;
 
 /// Fixed horizontal resolution of the fast Y-plane comparison grid.
 pub const LUMA_GRID_WIDTH: usize = 64;
@@ -93,7 +96,8 @@ impl LumaGrid {
         Self::from_packed_4ch(pixels, width, height, stride_bytes, 0, 1, 2)
     }
 
-    /// Downsamples a packed RGB8 pixel buffer (e.g. `grim` PPM output) into a 64x40 Y-plane grid.
+    /// Downsamples a packed RGB8 pixel buffer (e.g. `grim` PPM output) into a 64x40 Y-plane grid
+    /// using 4x4 box-averaging per cell so small UI/TOCTOU edits do not slip between sample points.
     pub fn from_rgb(pixels: &[u8], width: u32, height: u32) -> Self {
         let mut cells = [0u8; LUMA_GRID_LEN];
         let w = width as usize;
@@ -103,22 +107,40 @@ impl LumaGrid {
         }
         let stride = w * 3;
         for gy in 0..LUMA_GRID_HEIGHT {
-            let sy = (gy * h + h / 2) / LUMA_GRID_HEIGHT;
-            let sy = sy.min(h - 1);
-            let row_off = sy * stride;
+            let y0 = (gy * h) / LUMA_GRID_HEIGHT;
+            let y1 = (((gy + 1) * h) / LUMA_GRID_HEIGHT).max(y0 + 1).min(h);
+            let cell_h = y1 - y0;
+            let row_samples = cell_h.min(4);
             for gx in 0..LUMA_GRID_WIDTH {
-                let sx = (gx * w + w / 2) / LUMA_GRID_WIDTH;
-                let sx = sx.min(w - 1);
-                let off = row_off + sx * 3;
-                cells[gy * LUMA_GRID_WIDTH + gx] =
-                    bt709_luma(pixels[off], pixels[off + 1], pixels[off + 2]);
+                let x0 = (gx * w) / LUMA_GRID_WIDTH;
+                let x1 = (((gx + 1) * w) / LUMA_GRID_WIDTH).max(x0 + 1).min(w);
+                let cell_w = x1 - x0;
+                let col_samples = cell_w.min(4);
+
+                let mut sum = 0u32;
+                let mut count = 0u32;
+                for iy in 0..row_samples {
+                    let sy = (y0 + ((2 * iy + 1) * cell_h) / (2 * row_samples)).min(h - 1);
+                    let row_off = sy * stride;
+                    for ix in 0..col_samples {
+                        let sx = (x0 + ((2 * ix + 1) * cell_w) / (2 * col_samples)).min(w - 1);
+                        let off = row_off + sx * 3;
+                        sum += u32::from(bt709_luma(pixels[off], pixels[off + 1], pixels[off + 2]));
+                        count += 1;
+                    }
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    cells[gy * LUMA_GRID_WIDTH + gx] =
+                        (sum + count / 2).checked_div(count).unwrap_or(0) as u8;
+                }
             }
         }
         Self { cells }
     }
 
     /// Downsamples an 8-bit single-channel Y-plane buffer (e.g., `ScreenCaptureKit` YCbCr plane 0)
-    /// into a 64x40 grid.
+    /// into a 64x40 grid using 4x4 box-averaging per cell.
     pub fn from_y_plane(y_plane: &[u8], width: u32, height: u32, stride_bytes: usize) -> Self {
         let mut cells = [0u8; LUMA_GRID_LEN];
         let w = width as usize;
@@ -127,15 +149,36 @@ impl LumaGrid {
             return Self { cells };
         }
         for gy in 0..LUMA_GRID_HEIGHT {
-            let sy = ((gy * h + h / 2) / LUMA_GRID_HEIGHT).min(h - 1);
-            let row_off = sy.saturating_mul(stride_bytes);
-            if row_off >= y_plane.len() {
-                continue;
-            }
+            let y0 = (gy * h) / LUMA_GRID_HEIGHT;
+            let y1 = (((gy + 1) * h) / LUMA_GRID_HEIGHT).max(y0 + 1).min(h);
+            let cell_h = y1 - y0;
+            let row_samples = cell_h.min(4);
             for gx in 0..LUMA_GRID_WIDTH {
-                let sx = ((gx * w + w / 2) / LUMA_GRID_WIDTH).min(w - 1);
-                if let Some(&luma) = y_plane.get(row_off + sx) {
-                    cells[gy * LUMA_GRID_WIDTH + gx] = luma;
+                let x0 = (gx * w) / LUMA_GRID_WIDTH;
+                let x1 = (((gx + 1) * w) / LUMA_GRID_WIDTH).max(x0 + 1).min(w);
+                let cell_w = x1 - x0;
+                let col_samples = cell_w.min(4);
+
+                let mut sum = 0u32;
+                let mut count = 0u32;
+                for iy in 0..row_samples {
+                    let sy = (y0 + ((2 * iy + 1) * cell_h) / (2 * row_samples)).min(h - 1);
+                    let row_off = sy.saturating_mul(stride_bytes);
+                    if row_off >= y_plane.len() {
+                        continue;
+                    }
+                    for ix in 0..col_samples {
+                        let sx = (x0 + ((2 * ix + 1) * cell_w) / (2 * col_samples)).min(w - 1);
+                        if let Some(&luma) = y_plane.get(row_off + sx) {
+                            sum += u32::from(luma);
+                            count += 1;
+                        }
+                    }
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    cells[gy * LUMA_GRID_WIDTH + gx] =
+                        (sum + count / 2).checked_div(count).unwrap_or(0) as u8;
                 }
             }
         }
@@ -160,18 +203,44 @@ impl LumaGrid {
         }
 
         for gy in 0..LUMA_GRID_HEIGHT {
-            let sy = ((gy * height_px + height_px / 2) / LUMA_GRID_HEIGHT).min(height_px - 1);
-            let row_off = sy.saturating_mul(stride_bytes);
-            if row_off.saturating_add(min_stride) > pixels.len() {
-                continue;
-            }
+            let y0 = (gy * height_px) / LUMA_GRID_HEIGHT;
+            let y1 = (((gy + 1) * height_px) / LUMA_GRID_HEIGHT)
+                .max(y0 + 1)
+                .min(height_px);
+            let cell_h = y1 - y0;
+            let row_samples = cell_h.min(4);
             for gx in 0..LUMA_GRID_WIDTH {
-                let sx = ((gx * width_px + width_px / 2) / LUMA_GRID_WIDTH).min(width_px - 1);
-                let off = row_off + sx * 4;
-                let red = pixels[off + r_idx];
-                let green = pixels[off + g_idx];
-                let blue = pixels[off + b_idx];
-                cells[gy * LUMA_GRID_WIDTH + gx] = bt709_luma(red, green, blue);
+                let x0 = (gx * width_px) / LUMA_GRID_WIDTH;
+                let x1 = (((gx + 1) * width_px) / LUMA_GRID_WIDTH)
+                    .max(x0 + 1)
+                    .min(width_px);
+                let cell_w = x1 - x0;
+                let col_samples = cell_w.min(4);
+
+                let mut sum = 0u32;
+                let mut count = 0u32;
+                for iy in 0..row_samples {
+                    let sy = (y0 + ((2 * iy + 1) * cell_h) / (2 * row_samples)).min(height_px - 1);
+                    let row_off = sy.saturating_mul(stride_bytes);
+                    if row_off.saturating_add(min_stride) > pixels.len() {
+                        continue;
+                    }
+                    for ix in 0..col_samples {
+                        let sx =
+                            (x0 + ((2 * ix + 1) * cell_w) / (2 * col_samples)).min(width_px - 1);
+                        let off = row_off + sx * 4;
+                        let red = pixels[off + r_idx];
+                        let green = pixels[off + g_idx];
+                        let blue = pixels[off + b_idx];
+                        sum += u32::from(bt709_luma(red, green, blue));
+                        count += 1;
+                    }
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    cells[gy * LUMA_GRID_WIDTH + gx] =
+                        (sum + count / 2).checked_div(count).unwrap_or(0) as u8;
+                }
             }
         }
         Self { cells }
@@ -519,6 +588,67 @@ fn linear_to_srgb_channel(linear: f32) -> f32 {
     }
 }
 
+/// Encodes a packed RGB8 frame (already password- and vault-blacked-out) to JPEG bytes.
+pub fn encode_rgb_to_jpeg(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<Vec<u8>, OsError> {
+    let w_u16 = u16::try_from(width)
+        .map_err(|_| OsError::Driver("frame width exceeds JPEG u16 limit".to_owned()))?;
+    let h_u16 = u16::try_from(height)
+        .map_err(|_| OsError::Driver("frame height exceeds JPEG u16 limit".to_owned()))?;
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
+    if w_u16 == 0 || h_u16 == 0 || pixels.len() < expected {
+        return Err(OsError::Driver(
+            "invalid RGB buffer dimensions for JPEG encoding".to_owned(),
+        ));
+    }
+    let mut out = Vec::new();
+    let encoder = JpegEncoder::new(&mut out, quality.clamp(10, 100));
+    encoder
+        .encode(&pixels[..expected], w_u16, h_u16, JpegColorType::Rgb)
+        .map_err(|e| OsError::Driver(format!("JPEG encoding failed: {e}")))?;
+    Ok(out)
+}
+
+/// Encodes a strided BGRA8 frame (already password- and vault-blacked-out) to JPEG bytes.
+pub fn encode_bgra_to_jpeg(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    quality: u8,
+) -> Result<Vec<u8>, OsError> {
+    let w = width as usize;
+    let h = height as usize;
+    let min_stride = w.saturating_mul(4);
+    if w == 0 || h == 0 || stride_bytes < min_stride {
+        return Err(OsError::Driver(
+            "invalid BGRA dimensions or stride for JPEG encoding".to_owned(),
+        ));
+    }
+    let mut rgb = Vec::with_capacity(w.saturating_mul(h).saturating_mul(3));
+    for y in 0..h {
+        let row_start = y.saturating_mul(stride_bytes);
+        let row_end = row_start.saturating_add(min_stride);
+        if row_end > pixels.len() {
+            return Err(OsError::Driver(
+                "truncated BGRA buffer for JPEG encoding".to_owned(),
+            ));
+        }
+        for px in pixels[row_start..row_end].chunks_exact(4) {
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+    }
+    encode_rgb_to_jpeg(&rgb, width, height, quality)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +754,38 @@ mod tests {
             "Firefox",
             "Symbiosis Docs"
         ));
+    }
+
+    #[test]
+    fn luma_grid_box_averaging_catches_small_off_center_toctou_edit_and_encodes_jpeg() {
+        // 640x400 frame => each 64x40 cell is 10x10 pixels.
+        // Paint an 8x8 white patch in the top-left corner of cell (0,0) (avoiding the center (5,5))
+        // or paint a 4x4 patch at (1,1)..(5,5): single-pixel center sampling at (5,5) would miss it,
+        // whereas 4x4 box averaging catches it cleanly!
+        let width = 640u32;
+        let height = 400u32;
+        let stride = (width as usize) * 4;
+        let frame_a = vec![0u8; stride * (height as usize)];
+        let mut frame_b = frame_a.clone();
+
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let off = y * stride + x * 4;
+                frame_b[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+
+        let grid_a = LumaGrid::from_bgra(&frame_a, width, height, stride);
+        let grid_b = LumaGrid::from_bgra(&frame_b, width, height, stride);
+        assert_ne!(
+            grid_a.as_slice()[0],
+            grid_b.as_slice()[0],
+            "4x4 box averaging must detect off-center edits inside cell (0,0)"
+        );
+        assert_ne!(grid_a.sha256_hex(), grid_b.sha256_hex());
+
+        let jpeg = encode_bgra_to_jpeg(&frame_b, width, height, stride, 75).expect("encode jpeg");
+        assert!(jpeg.len() > 100);
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "valid JPEG SOI header");
     }
 }

@@ -11,6 +11,7 @@ use tiny_skia::{
     Pixmap, Point as SkPoint, Rect as SkRect, SpreadMode, Stroke, Transform,
 };
 
+use crate::glyphs::draw_text_line;
 use crate::{Color, DynamicIslandState, HudScene, OverlayError};
 
 /// Screen-space geometry for placing the Floating Dynamic Island on a HUD surface.
@@ -520,15 +521,24 @@ pub(crate) fn render_dynamic_island_with_transform(
             cap_paint.anti_alias = true;
             pixmap.fill_path(&cap_path, &cap_paint, FillRule::Winding, transform, None);
 
-            // Render crisp status indicator bars proportional to text presence.
-            let line_len = ((state.status_text.len() as f32) * 3.8).min(pill_w - 16.0);
-            if line_len > 6.0
-                && let Some(line_rect) =
-                    SkRect::from_xywh(pill_x + 8.0, wave_center_y - 2.0, line_len, 4.0)
-            {
-                let mut text_paint = Paint::default();
-                text_paint.set_color(SkColor::from_rgba8(text.r, text.g, text.b, 195));
-                pixmap.fill_rect(line_rect, &text_paint, transform, None);
+            // Render readable UTF-8 status glyphs inside the right-side status capsule.
+            let max_text_w = (pill_w - 16.0).max(0.0);
+            if max_text_w > 6.0 {
+                draw_text_line(
+                    pixmap,
+                    &state.status_text,
+                    pill_x + 8.0,
+                    wave_center_y - 5.0,
+                    10.0,
+                    max_text_w,
+                    Color {
+                        r: text.r,
+                        g: text.g,
+                        b: text.b,
+                        a: 235,
+                    },
+                    transform,
+                );
             }
         }
     }
@@ -583,7 +593,7 @@ pub fn render_dynamic_island_frame_hidpi(
         theme,
         Transform::from_scale(scale, scale),
     )?;
-    Ok(crate::scene_renderer::RenderedFrame::from_pixmap(&pixmap))
+    Ok(crate::scene_renderer::RenderedFrame::from_pixmap(pixmap))
 }
 
 #[cfg(test)]

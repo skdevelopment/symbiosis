@@ -190,6 +190,13 @@ impl CaptureDriver for LinuxDesktopDriver {
             Self::X11(d) => d.capture_frame().await,
         }
     }
+
+    async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        match self {
+            Self::Wayland(d) => d.capture_masked_jpeg().await,
+            Self::X11(d) => d.capture_masked_jpeg().await,
+        }
+    }
 }
 
 #[async_trait]
@@ -222,6 +229,16 @@ impl InputDriver for LinuxDesktopDriver {
         match self {
             Self::Wayland(d) => d.release_all_owned_inputs().await,
             Self::X11(d) => d.release_all_owned_inputs().await,
+        }
+    }
+
+    async fn release_specific_inputs(
+        &self,
+        inputs: &[crate::OwnedHeldInput],
+    ) -> Result<(), OsError> {
+        match self {
+            Self::Wayland(d) => d.release_specific_inputs(inputs).await,
+            Self::X11(d) => d.release_specific_inputs(inputs).await,
         }
     }
 }
