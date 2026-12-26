@@ -1,7 +1,8 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
-use symbiosis_supervisor::InputLedger;
+use symbiosis_supervisor::{InputLedger, PlatformInputReleaser, SupervisorWatchdog};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -14,33 +15,61 @@ struct Cli {
     #[arg(long)]
     journal: Option<PathBuf>,
 
-    /// Drain any orphaned Symbiosis-owned held inputs and print recovery JSON.
+    /// Drain any orphaned Symbiosis-owned held inputs immediately and invoke platform `release_all`.
     #[arg(long)]
     recover: bool,
+
+    /// Watch this broker parent PID and automatically replay & release held inputs when it exits.
+    #[arg(long)]
+    watch_pid: Option<u32>,
+
+    /// Liveness polling interval in milliseconds (Unix `kill(pid, 0)` fallback).
+    #[arg(long, default_value_t = 25)]
+    poll_ms: u64,
+
+    /// Drain journal and emit recovery JSON without invoking OS input release APIs.
+    #[arg(long)]
+    dry_run: bool,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let mut ledger = match &cli.journal {
-        Some(path) => InputLedger::open(path)?,
-        None => InputLedger::in_memory(),
-    };
+    let releaser = PlatformInputReleaser::new(cli.dry_run);
+    let watchdog = SupervisorWatchdog::new(cli.journal.clone(), releaser);
 
-    if cli.recover {
-        let released = ledger.drain_for_crash_recovery()?;
+    if let Some(pid) = cli.watch_pid {
+        let report = watchdog
+            .watch_and_recover(pid, Duration::from_millis(cli.poll_ms))
+            .await?;
         println!(
             "{}",
             serde_json::json!({
                 "service": "symbiosis-supervisor",
-                "recovered_inputs": released
+                "mode": "watch_pid",
+                "report": report,
+            })
+        );
+    } else if cli.recover {
+        let report = watchdog.recover_now().await?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "service": "symbiosis-supervisor",
+                "mode": "recover",
+                "report": report,
             })
         );
     } else {
+        let ledger = match &cli.journal {
+            Some(path) => InputLedger::open(path)?,
+            None => InputLedger::in_memory(),
+        };
         println!(
             "{}",
             serde_json::json!({
                 "service": "symbiosis-supervisor",
-                "held_inputs": ledger.held_inputs().len()
+                "held_inputs": ledger.held_inputs().len(),
             })
         );
     }
