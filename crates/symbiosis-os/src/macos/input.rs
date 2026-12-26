@@ -17,10 +17,10 @@ use crate::macos::ffi::{
     CFMachPortCreateRunLoopSource, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent,
     CFRunLoopRef, CFRunLoopRun, CFRunLoopStop, CG_EVENT_FLAG_MASK_ALTERNATE,
     CG_EVENT_FLAG_MASK_COMMAND, CG_EVENT_FLAG_MASK_CONTROL, CG_EVENT_FLAG_MASK_SHIFT,
-    CG_EVENT_KEY_DOWN, CG_EVENT_KEY_UP, CG_EVENT_LEFT_MOUSE_DOWN, CG_EVENT_LEFT_MOUSE_UP,
-    CG_EVENT_MOUSE_MOVED, CG_EVENT_RIGHT_MOUSE_DOWN, CG_EVENT_RIGHT_MOUSE_UP,
-    CG_EVENT_SOURCE_USER_DATA, CG_EVENT_TAP_OPTION_LISTEN_ONLY, CG_HEAD_INSERT_EVENT_TAP,
-    CG_HID_EVENT_TAP, CG_KEYBOARD_EVENT_KEYCODE, CG_MOUSE_BUTTON_LEFT, CG_MOUSE_BUTTON_RIGHT,
+    CG_EVENT_KEY_DOWN, CG_EVENT_LEFT_MOUSE_DOWN, CG_EVENT_LEFT_MOUSE_UP, CG_EVENT_MOUSE_MOVED,
+    CG_EVENT_RIGHT_MOUSE_DOWN, CG_EVENT_RIGHT_MOUSE_UP, CG_EVENT_SOURCE_USER_DATA,
+    CG_EVENT_TAP_OPTION_LISTEN_ONLY, CG_HEAD_INSERT_EVENT_TAP, CG_HID_EVENT_TAP,
+    CG_KEYBOARD_EVENT_KEYCODE, CG_MOUSE_BUTTON_LEFT, CG_MOUSE_BUTTON_RIGHT,
     CG_SCROLL_EVENT_UNIT_PIXEL, CGEventCreateKeyboardEvent, CGEventCreateMouseEvent,
     CGEventCreateScrollWheelEvent, CGEventGetIntegerValueField, CGEventGetLocation,
     CGEventKeyboardSetUnicodeString, CGEventPost, CGEventRef, CGEventSetFlags,
@@ -248,7 +248,7 @@ impl MacOsInput {
     }
 
     #[allow(unsafe_code)]
-    fn post_unicode_char(&self, ch: char) -> Result<(), OsError> {
+    fn post_unicode_char(ch: char) -> Result<(), OsError> {
         let mut utf16 = [0u16; 2];
         let encoded = ch.encode_utf16(&mut utf16);
         // SAFETY: Creates, attaches UTF-16 slice, tags with `"SYMB"`, posts, and releases down/up events.
@@ -274,7 +274,7 @@ impl MacOsInput {
     }
 
     #[allow(unsafe_code)]
-    fn post_scroll(&self, delta_px: i32) -> Result<(), OsError> {
+    fn post_scroll(delta_px: i32) -> Result<(), OsError> {
         // SAFETY: Creates, tags with `"SYMB"`, posts, and releases a scroll wheel CGEvent.
         unsafe {
             let ev =
@@ -331,7 +331,7 @@ impl MacOsInput {
                     if self.release_channel.is_cancelled() {
                         break;
                     }
-                    self.post_unicode_char(ch)?;
+                    Self::post_unicode_char(ch)?;
                 }
                 Ok(())
             }
@@ -358,7 +358,7 @@ impl MacOsInput {
                     .as_deref()
                     .and_then(|s| s.parse::<i32>().ok())
                     .unwrap_or(-120);
-                self.post_scroll(delta)
+                Self::post_scroll(delta)
             }
             ActionKind::Observe | ActionKind::FocusWindow => Ok(()),
             other => Err(OsError::Unsupported(format!(
@@ -538,7 +538,7 @@ fn mac_vk_for_logical_key(key: &LogicalKey) -> Result<u16, OsError> {
                 )));
             }
         },
-        other => {
+        other @ LogicalKey::Function(_) => {
             return Err(OsError::Driver(format!(
                 "unsupported macOS logical key {other:?}"
             )));

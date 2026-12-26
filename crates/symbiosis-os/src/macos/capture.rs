@@ -1,4 +1,4 @@
-//! macOS 14+ ScreenCaptureKit / CoreGraphics capture driver with 64x40 Y-plane [`LumaGrid`],
+//! macOS 14+ `ScreenCaptureKit` / `CoreGraphics` capture driver with 64x40 Y-plane [`LumaGrid`],
 //! self-PID & password-manager window exclusion, and pre-JPEG `+4 px` password blackout.
 
 use std::ffi::c_void;
@@ -163,38 +163,22 @@ impl MacOsCapture {
         self.sck_available
     }
 
-    /// Captures the main display excluding self-PID and password-manager windows, applies
-    /// `+4 px` password blackout to raw BGRA pixels, and downsamples via 64x40 [`LumaGrid`].
     #[allow(unsafe_code)]
-    pub fn capture(&self, controls: &[ControlNode]) -> Result<CapturedFrame, OsError> {
-        // SAFETY: `CGPreflightScreenCaptureAccess` checks TCC screen recording entitlement without prompting.
-        let permitted = unsafe { CGPreflightScreenCaptureAccess() };
-        if !permitted {
-            return Err(OsError::PermissionDenied(
-                "macOS Screen Recording permission not granted (enable in System Settings -> Privacy & Security -> Screen Recording)".to_owned(),
-            ));
-        }
-
-        let self_pid = std::process::id();
-        let windows = enumerate_on_screen_windows();
-        let active_win = windows
-            .iter()
-            .find(|w| w.layer == 0 && w.owner_pid != self_pid && !w.owner_name.is_empty());
-
-        let allowed_window_ids: Vec<*const c_void> = windows
-            .iter()
-            .filter(|w| !should_exclude_window(w.owner_pid, self_pid, &w.owner_name, &w.title))
-            .map(|w| w.window_id as usize as *const c_void)
-            .collect();
-
+    fn grab_composite_bgra(
+        allowed_window_ids: &[*const c_void],
+    ) -> Result<(u32, u32, usize, Vec<u8>), OsError> {
         // SAFETY: Captures composite `CGImageRef` excluding self-PID and vault windows; always released.
-        let (width, height, stride, mut pixels) = unsafe {
+        unsafe {
             let main_display = CGMainDisplayID();
             let bounds = CGDisplayBounds(main_display);
-            let image = if !allowed_window_ids.is_empty() {
+            let image = if allowed_window_ids.is_empty() {
+                CGDisplayCreateImage(main_display)
+            } else {
                 let len = isize::try_from(allowed_window_ids.len()).unwrap_or(0);
                 let arr = CFArrayCreate(ptr::null(), allowed_window_ids.as_ptr(), len, ptr::null());
-                let img = if !arr.is_null() {
+                let img = if arr.is_null() {
+                    ptr::null_mut()
+                } else {
                     let i = CGWindowListCreateImageFromArray(
                         bounds,
                         arr,
@@ -202,16 +186,12 @@ impl MacOsCapture {
                     );
                     ffi::CFRelease(arr);
                     i
-                } else {
-                    ptr::null_mut()
                 };
                 if img.is_null() {
                     CGDisplayCreateImage(main_display)
                 } else {
                     img
                 }
-            } else {
-                CGDisplayCreateImage(main_display)
             };
 
             if image.is_null() {
@@ -243,8 +223,35 @@ impl MacOsCapture {
             } else {
                 std::slice::from_raw_parts(ptr_bytes, byte_len).to_vec()
             };
-            (w, h, stride, buf)
-        };
+            Ok((w, h, stride, buf))
+        }
+    }
+
+    /// Captures the main display excluding self-PID and password-manager windows, applies
+    /// `+4 px` password blackout to raw BGRA pixels, and downsamples via 64x40 [`LumaGrid`].
+    #[allow(unsafe_code)]
+    pub fn capture(&self, controls: &[ControlNode]) -> Result<CapturedFrame, OsError> {
+        // SAFETY: `CGPreflightScreenCaptureAccess` checks TCC screen recording entitlement without prompting.
+        let permitted = unsafe { CGPreflightScreenCaptureAccess() };
+        if !permitted {
+            return Err(OsError::PermissionDenied(
+                "macOS Screen Recording permission not granted (enable in System Settings -> Privacy & Security -> Screen Recording)".to_owned(),
+            ));
+        }
+
+        let self_pid = std::process::id();
+        let windows = enumerate_on_screen_windows();
+        let active_win = windows
+            .iter()
+            .find(|w| w.layer == 0 && w.owner_pid != self_pid && !w.owner_name.is_empty());
+
+        let allowed_window_ids: Vec<*const c_void> = windows
+            .iter()
+            .filter(|w| !should_exclude_window(w.owner_pid, self_pid, &w.owner_name, &w.title))
+            .map(|w| w.window_id as usize as *const c_void)
+            .collect();
+
+        let (width, height, stride, mut pixels) = Self::grab_composite_bgra(&allowed_window_ids)?;
 
         let blackout_rects = password_blackout_rects(controls);
         blackout_bgra_rects(&mut pixels, width, height, stride, &blackout_rects);

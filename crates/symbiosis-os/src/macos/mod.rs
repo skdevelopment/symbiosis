@@ -3,7 +3,7 @@
 
 pub mod a11y;
 pub mod capture;
-pub mod ffi;
+pub(crate) mod ffi;
 pub mod input;
 pub mod secrets;
 

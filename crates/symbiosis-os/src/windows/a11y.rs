@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
     UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
@@ -118,7 +118,7 @@ fn walk_foreground_uia_mta() -> Result<Vec<ControlNode>, OsError> {
                 .AddProperty(UIA_IsPasswordPropertyId)
                 .map_err(|e| OsError::Driver(format!("AddProperty(IsPassword) failed: {e}")))?;
             cache_req
-                .SetTreeScope(TreeScope_Element | TreeScope_Subtree)
+                .SetTreeScope(TreeScope_Subtree)
                 .map_err(|e| OsError::Driver(format!("SetTreeScope failed: {e}")))?;
 
             let root: IUIAutomationElement = uia
@@ -126,69 +126,7 @@ fn walk_foreground_uia_mta() -> Result<Vec<ControlNode>, OsError> {
                 .map_err(|e| OsError::Driver(format!("ElementFromHandleBuildCache failed: {e}")))?;
 
             let window_id = format!("hwnd:{:#x}", hwnd.0 as usize);
-            let mut controls = Vec::new();
-            let mut queue = VecDeque::new();
-            queue.push_back(root);
-            let mut idx = 0usize;
-
-            while let Some(elem) = queue.pop_front() {
-                if controls.len() >= MAX_UIA_NODES {
-                    break;
-                }
-                let is_password = elem.CachedIsPassword().is_ok_and(|b| b.as_bool());
-                let ctrl_type = elem.CachedControlType().map_or(0, |t| t.0);
-                let role = map_uia_role(ctrl_type, is_password);
-                let name = elem
-                    .CachedName()
-                    .map_or_else(|_| String::new(), |b| b.to_string());
-                let enabled = elem.CachedIsEnabled().is_ok_and(|b| b.as_bool());
-                let focused = elem.CachedHasKeyboardFocus().is_ok_and(|b| b.as_bool());
-                let bounds = elem.CachedBoundingRectangle().map_or(
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: 0,
-                        height: 0,
-                    },
-                    |r| Rect {
-                        x: r.left,
-                        y: r.top,
-                        width: u32::try_from(r.right.saturating_sub(r.left).max(0)).unwrap_or(0),
-                        height: u32::try_from(r.bottom.saturating_sub(r.top).max(0)).unwrap_or(0),
-                    },
-                );
-
-                if is_password || !name.is_empty() || bounds.width > 0 {
-                    controls.push(ControlNode {
-                        id: format!("uia-{idx}"),
-                        role,
-                        label: if is_password {
-                            "[REDACTED_PASSWORD_FIELD]".to_owned()
-                        } else {
-                            name
-                        },
-                        bounds,
-                        enabled,
-                        focused,
-                        is_password,
-                        window_id: window_id.clone(),
-                    });
-                    idx += 1;
-                }
-
-                if let Ok(children) = elem.GetCachedChildren() {
-                    let count = children.Length().unwrap_or(0);
-                    for i in 0..count {
-                        if queue.len() + controls.len() >= MAX_UIA_NODES * 2 {
-                            break;
-                        }
-                        if let Ok(child) = children.GetElement(i) {
-                            queue.push_back(child);
-                        }
-                    }
-                }
-            }
-            Ok(controls)
+            Ok(collect_cached_uia_nodes(root, &window_id))
         })();
 
         if did_init {
@@ -196,6 +134,75 @@ fn walk_foreground_uia_mta() -> Result<Vec<ControlNode>, OsError> {
         }
         result
     }
+}
+
+fn collect_cached_uia_nodes(root: IUIAutomationElement, window_id: &str) -> Vec<ControlNode> {
+    let mut controls = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root);
+    let mut idx = 0usize;
+
+    // SAFETY: Reads strictly cached properties populated during `ElementFromHandleBuildCache`.
+    unsafe {
+        while let Some(elem) = queue.pop_front() {
+            if controls.len() >= MAX_UIA_NODES {
+                break;
+            }
+            let is_password = elem.CachedIsPassword().is_ok_and(|b| b.as_bool());
+            let ctrl_type = elem.CachedControlType().map_or(0, |t| t.0);
+            let role = map_uia_role(ctrl_type, is_password);
+            let name = elem
+                .CachedName()
+                .map_or_else(|_| String::new(), |b| b.to_string());
+            let enabled = elem.CachedIsEnabled().is_ok_and(|b| b.as_bool());
+            let focused = elem.CachedHasKeyboardFocus().is_ok_and(|b| b.as_bool());
+            let bounds = elem.CachedBoundingRectangle().map_or(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                |r| Rect {
+                    x: r.left,
+                    y: r.top,
+                    width: u32::try_from(r.right.saturating_sub(r.left).max(0)).unwrap_or(0),
+                    height: u32::try_from(r.bottom.saturating_sub(r.top).max(0)).unwrap_or(0),
+                },
+            );
+
+            if is_password || !name.is_empty() || bounds.width > 0 {
+                controls.push(ControlNode {
+                    id: format!("uia-{idx}"),
+                    role,
+                    label: if is_password {
+                        "[REDACTED_PASSWORD_FIELD]".to_owned()
+                    } else {
+                        name
+                    },
+                    bounds,
+                    enabled,
+                    focused,
+                    is_password,
+                    window_id: window_id.to_owned(),
+                });
+                idx += 1;
+            }
+
+            if let Ok(children) = elem.GetCachedChildren() {
+                let count = children.Length().unwrap_or(0);
+                for i in 0..count {
+                    if queue.len() + controls.len() >= MAX_UIA_NODES * 2 {
+                        break;
+                    }
+                    if let Ok(child) = children.GetElement(i) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+    controls
 }
 
 fn invoke_foreground_control_mta(target_label: &str) -> bool {
@@ -212,9 +219,7 @@ fn invoke_foreground_control_mta(target_label: &str) -> bool {
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let cache_req = uia.CreateCacheRequest().ok()?;
             cache_req.AddProperty(UIA_NamePropertyId).ok()?;
-            cache_req
-                .SetTreeScope(TreeScope_Element | TreeScope_Subtree)
-                .ok()?;
+            cache_req.SetTreeScope(TreeScope_Subtree).ok()?;
             let root = uia.ElementFromHandleBuildCache(hwnd, &cache_req).ok()?;
 
             let mut queue = VecDeque::new();

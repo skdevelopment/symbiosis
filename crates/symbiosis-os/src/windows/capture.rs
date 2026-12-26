@@ -170,45 +170,58 @@ fn capture_dxgi_bgra(lut: &HdrToSdrLut) -> Result<(u32, u32, Vec<u8>), OsError> 
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
                 .map_err(|e| OsError::Driver(format!("ID3D11DeviceContext::Map failed: {e}")))?;
 
-            let w = desc.Width;
-            let h = desc.Height;
-            let dst_stride = (w as usize).saturating_mul(4);
-            let mut out = vec![0u8; dst_stride.saturating_mul(h as usize)];
-            let src_pitch = mapped.RowPitch as usize;
-            let src_base = mapped.pData.cast::<u8>();
-
-            if !src_base.is_null() {
-                if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                    let row_u16_count = (w as usize).saturating_mul(4);
-                    let mut row_f16 = vec![0u16; row_u16_count];
-                    for y in 0..(h as usize) {
-                        let src_row = src_base.add(y.saturating_mul(src_pitch));
-                        let src_bytes =
-                            std::slice::from_raw_parts(src_row, row_u16_count.saturating_mul(2));
-                        for (slot, chunk) in row_f16.iter_mut().zip(src_bytes.chunks_exact(2)) {
-                            *slot = u16::from_le_bytes([chunk[0], chunk[1]]);
-                        }
-                        let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
-                        lut.convert_fp16_rgba_to_bgra8(&row_f16, dst_row);
-                    }
-                } else {
-                    for y in 0..(h as usize) {
-                        let src_row = src_base.add(y.saturating_mul(src_pitch));
-                        let copy_len = dst_stride.min(src_pitch);
-                        let src_slice = std::slice::from_raw_parts(src_row, copy_len);
-                        let dst_row = &mut out[y * dst_stride..y * dst_stride + copy_len];
-                        dst_row.copy_from_slice(src_slice);
-                    }
-                }
-            }
-
+            let out = copy_mapped_dxgi_pixels(&desc, &mapped, lut);
             context.Unmap(&staging, 0);
-            Ok((w, h, out))
+            Ok((desc.Width, desc.Height, out))
         })();
 
         let _ = duplication.ReleaseFrame();
         result
     }
+}
+
+unsafe fn copy_mapped_dxgi_pixels(
+    desc: &D3D11_TEXTURE2D_DESC,
+    mapped: &D3D11_MAPPED_SUBRESOURCE,
+    lut: &HdrToSdrLut,
+) -> Vec<u8> {
+    let w = desc.Width;
+    let h = desc.Height;
+    let dst_stride = (w as usize).saturating_mul(4);
+    let mut out = vec![0u8; dst_stride.saturating_mul(h as usize)];
+    let src_pitch = mapped.RowPitch as usize;
+    let src_base = mapped.pData.cast::<u8>();
+
+    if src_base.is_null() {
+        return out;
+    }
+
+    // SAFETY: Caller mapped `staging` with `D3D11_MAP_READ` for `h` rows of `src_pitch` bytes.
+    unsafe {
+        if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            let row_u16_count = (w as usize).saturating_mul(4);
+            let mut row_f16 = vec![0u16; row_u16_count];
+            for y in 0..(h as usize) {
+                let src_row = src_base.add(y.saturating_mul(src_pitch));
+                let src_bytes =
+                    std::slice::from_raw_parts(src_row, row_u16_count.saturating_mul(2));
+                for (slot, chunk) in row_f16.iter_mut().zip(src_bytes.chunks_exact(2)) {
+                    *slot = u16::from_le_bytes([chunk[0], chunk[1]]);
+                }
+                let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
+                lut.convert_fp16_rgba_to_bgra8(&row_f16, dst_row);
+            }
+        } else {
+            for y in 0..(h as usize) {
+                let src_row = src_base.add(y.saturating_mul(src_pitch));
+                let copy_len = dst_stride.min(src_pitch);
+                let src_slice = std::slice::from_raw_parts(src_row, copy_len);
+                let dst_row = &mut out[y * dst_stride..y * dst_stride + copy_len];
+                dst_row.copy_from_slice(src_slice);
+            }
+        }
+    }
+    out
 }
 
 /// Captures the primary display via Win32 GDI (`BitBlt` + `GetDIBits`) as a reliable fallback.
