@@ -1,21 +1,38 @@
-//! Loopback HTTP/REST + WebSocket router protected by [`LocalOriginGuard`] and
+//! Loopback HTTP/REST + WebSocket + SSE router protected by [`LocalOriginGuard`] and
 //! constant-time Bearer token authentication.
 
+pub mod models;
+pub mod store;
+
 use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use futures_util::stream;
 use subtle::ConstantTimeEq;
+use symbiosis_os::OsCapabilities;
 use symbiosis_policy::SecretString;
-use symbiosis_protocol::{Mode, PROTOCOL_VERSION};
+use symbiosis_protocol::{Mode, PROTOCOL_VERSION, ThemeSpec};
 use thiserror::Error;
+use tokio::sync::broadcast::error::RecvError;
+
+pub use models::{
+    BridgeDiscovery, BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView,
+    CreateWorkflowRequest, LatencyBreakdown, PendingApprovalView, PendingApprovalsResponse,
+    ProviderPatch, ProviderView, ProvidersResponse, ReplayResponse, ReplayStep,
+    SessionCommandRequest, SessionCommandResponse, SessionSpend, StatusResponse, StopResponse,
+    System1DeciderTier, UpdateProvidersRequest, VoiceState, WorkflowDefinition,
+};
+pub use store::BrokerRuntimeState;
 
 /// Security rejection reasons from [`LocalOriginGuard`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -32,7 +49,7 @@ pub enum GuardError {
     Unauthorized,
 }
 
-/// Validates HTTP and WebSocket requests against browser drive-by CSRF, CSWSH,
+/// Validates HTTP, SSE, and WebSocket requests against browser drive-by CSRF, CSWSH,
 /// and DNS rebinding attacks while enforcing constant-time Bearer authentication.
 #[derive(Debug, Clone)]
 pub struct LocalOriginGuard {
@@ -64,9 +81,9 @@ impl LocalOriginGuard {
         self
     }
 
-    /// Validates `Host`, `Sec-Fetch-Site`, `Origin`, and `Authorization: Bearer <token>`.
-    pub fn verify_headers(&self, headers: &HeaderMap) -> Result<(), GuardError> {
-        // 1. Host check (blocks DNS rebinding such as `Host: evil.example:7777`).
+    /// Validates `Host`, `Sec-Fetch-Site`, and `Origin` without requiring Bearer auth
+    /// (used for public minimal `GET /v1/health` and verified local CORS preflights).
+    pub fn verify_origin_and_host(&self, headers: &HeaderMap) -> Result<(), GuardError> {
         let host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
@@ -75,21 +92,25 @@ impl LocalOriginGuard {
             return Err(GuardError::InvalidHost(host.to_owned()));
         }
 
-        // 2. Fetch metadata check (blocks cross-site browser requests).
         if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
             && fetch_site.eq_ignore_ascii_case("cross-site")
         {
             return Err(GuardError::CrossSiteFetch(fetch_site.to_owned()));
         }
 
-        // 3. Origin check (blocks browser CSRF and Cross-Site WebSocket Hijacking).
         if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
             && !self.is_allowed_origin(origin)
         {
             return Err(GuardError::UntrustedOrigin(origin.to_owned()));
         }
 
-        // 4. Constant-time Bearer token check.
+        Ok(())
+    }
+
+    /// Validates `Host`, `Sec-Fetch-Site`, `Origin`, and `Authorization: Bearer <token>`.
+    pub fn verify_headers(&self, headers: &HeaderMap) -> Result<(), GuardError> {
+        self.verify_origin_and_host(headers)?;
+
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -103,14 +124,13 @@ impl LocalOriginGuard {
         Ok(())
     }
 
-    fn is_allowed_origin(&self, origin: &str) -> bool {
+    pub fn is_allowed_origin(&self, origin: &str) -> bool {
         if origin.eq_ignore_ascii_case("null") {
             return false;
         }
         if self.allowed_origins.contains(origin) {
             return true;
         }
-        // Allow explicit loopback origins with a port (e.g., `http://127.0.0.1:1420`).
         for prefix in ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"] {
             if let Some(port) = origin.strip_prefix(prefix)
                 && !port.is_empty()
@@ -145,32 +165,93 @@ fn constant_time_eq_str(a: &str, b: &str) -> bool {
     a_bytes.len() == b_bytes.len() && bool::from(a_bytes.ct_eq(b_bytes))
 }
 
-/// Shared state for the loopback HTTP/WebSocket API.
+/// Shared state for the loopback HTTP/WebSocket/SSE API.
 #[derive(Debug, Clone)]
 pub struct ApiState {
     pub guard: LocalOriginGuard,
-    pub mode: Mode,
+    pub runtime: Arc<BrokerRuntimeState>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StatusResponse {
-    pub service: String,
-    pub protocol_version: String,
-    pub mode: Mode,
-    pub bind_policy: String,
+impl ApiState {
+    pub fn new(guard: LocalOriginGuard, mode: Mode) -> Self {
+        Self {
+            guard,
+            runtime: Arc::new(BrokerRuntimeState::with_host_defaults(mode)),
+        }
+    }
+
+    pub fn with_runtime(guard: LocalOriginGuard, runtime: Arc<BrokerRuntimeState>) -> Self {
+        Self { guard, runtime }
+    }
+
+    pub fn with_config_dir(
+        guard: LocalOriginGuard,
+        mode: Mode,
+        capabilities: &OsCapabilities,
+        config_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            guard,
+            runtime: Arc::new(BrokerRuntimeState::new(mode, capabilities, config_dir)),
+        }
+    }
 }
 
 /// Builds the authenticated loopback Axum router (must only ever bind to `127.0.0.1`).
 pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
-    Router::new()
+    let public_routes = Router::new()
+        .route("/v1/health", get(health_handler))
         .route("/health", get(health_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            origin_only_middleware,
+        ));
+
+    let protected_routes = Router::new()
         .route("/v1/status", get(status_handler))
-        .route("/v1/events/ws", get(ws_handler))
+        .route("/v1/theme", get(get_theme_handler).put(put_theme_handler))
+        .route(
+            "/v1/providers",
+            get(get_providers_handler).put(put_providers_handler),
+        )
+        .route("/v1/replay", get(replay_handler))
+        .route(
+            "/v1/workflows",
+            get(get_workflows_handler).post(post_workflows_handler),
+        )
+        .route(
+            "/v1/approvals/pending",
+            get(get_pending_approvals_handler).post(forbid_api_approval_handler),
+        )
+        .route("/v1/approvals/{*rest}", any(forbid_api_approval_handler))
+        .route("/v1/session/command", post(post_command_handler))
+        .route("/v1/session/stop", post(post_stop_handler))
+        .route("/v1/events", get(events_handler))
+        .route("/v1/events/ws", get(events_ws_handler))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             guard_middleware,
-        ))
-        .with_state(state)
+        ));
+
+    public_routes.merge(protected_routes).with_state(state)
+}
+
+async fn origin_only_middleware(
+    State(state): State<Arc<ApiState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Err(err) = state.guard.verify_origin_and_host(request.headers()) {
+        return (StatusCode::FORBIDDEN, err.to_string()).into_response();
+    }
+    let mut resp = next.run(request).await;
+    attach_local_cors_headers(&mut resp, origin.as_deref());
+    resp
 }
 
 async fn guard_middleware(
@@ -178,62 +259,298 @@ async fn guard_middleware(
     request: Request,
     next: Next,
 ) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    if request.method() == Method::OPTIONS {
+        return match state.guard.verify_origin_and_host(request.headers()) {
+            Ok(()) => {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                attach_local_cors_headers(&mut resp, origin.as_deref());
+                resp
+            }
+            Err(err) => (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+        };
+    }
+
     match state.guard.verify_headers(request.headers()) {
-        Ok(()) => next.run(request).await,
+        Ok(()) => {
+            let mut resp = next.run(request).await;
+            attach_local_cors_headers(&mut resp, origin.as_deref());
+            resp
+        }
         Err(GuardError::Unauthorized) => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
         Err(err) => (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     }
 }
 
+fn attach_local_cors_headers(resp: &mut Response, verified_origin: Option<&str>) {
+    if let Some(origin) = verified_origin
+        && let Ok(val) = HeaderValue::from_str(origin)
+    {
+        let headers = resp.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type, Accept"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
+        );
+    }
+}
+
 async fn health_handler() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true }))
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "symbiosis-broker",
+        "protocol_version": PROTOCOL_VERSION
+    }))
 }
 
 async fn status_handler(State(state): State<Arc<ApiState>>) -> Json<StatusResponse> {
-    Json(StatusResponse {
-        service: "symbiosis-broker".to_owned(),
-        protocol_version: PROTOCOL_VERSION.to_owned(),
-        mode: state.mode,
-        bind_policy: "127.0.0.1-only".to_owned(),
+    Json(state.runtime.status())
+}
+
+async fn get_theme_handler(State(state): State<Arc<ApiState>>) -> Json<ThemeSpec> {
+    Json(state.runtime.theme())
+}
+
+async fn put_theme_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(theme): Json<ThemeSpec>,
+) -> Response {
+    match state.runtime.update_theme(theme) {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_providers_handler(State(state): State<Arc<ApiState>>) -> Json<ProvidersResponse> {
+    Json(state.runtime.providers())
+}
+
+async fn put_providers_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<UpdateProvidersRequest>,
+) -> Json<ProvidersResponse> {
+    Json(state.runtime.update_providers(req))
+}
+
+async fn replay_handler(State(state): State<Arc<ApiState>>) -> Json<ReplayResponse> {
+    Json(state.runtime.replay())
+}
+
+async fn get_workflows_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Json<Vec<WorkflowDefinition>> {
+    Json(state.runtime.workflows())
+}
+
+async fn post_workflows_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<CreateWorkflowRequest>,
+) -> Response {
+    match state.runtime.create_workflow(req) {
+        Ok(wf) => (StatusCode::CREATED, Json(wf)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_pending_approvals_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Json<PendingApprovalsResponse> {
+    Json(PendingApprovalsResponse {
+        pending: state.runtime.pending_approvals(),
+        api_approval_supported: false,
+        security_notice: "Approvals are structurally read-only over HTTP/API and require physical confirmation in isolated symbiosis-approval.".to_owned(),
     })
 }
 
-async fn ws_handler(ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(handle_socket)
+async fn forbid_api_approval_handler() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "approval_forgery_refused",
+            "message": "ReviewApproval tokens cannot be minted or approved via HTTP/API. Human physical confirmation is required inside the isolated symbiosis-approval process."
+        })),
+    )
+        .into_response()
 }
 
-async fn handle_socket(mut socket: WebSocket) {
-    let _ = socket
-        .send(Message::Text(
-            serde_json::json!({
-                "event": "connected",
-                "protocol_version": PROTOCOL_VERSION
-            })
-            .to_string()
-            .into(),
-        ))
-        .await;
-    while let Some(Ok(msg)) = socket.recv().await {
-        if matches!(msg, Message::Close(_)) {
-            break;
+async fn post_command_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<SessionCommandRequest>,
+) -> Response {
+    if req.text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "command text must not be empty" })),
+        )
+            .into_response();
+    }
+    let result = state.runtime.submit_command(&req);
+    (StatusCode::OK, Json(result)).into_response()
+}
+
+async fn post_stop_handler(State(state): State<Arc<ApiState>>) -> Json<StopResponse> {
+    Json(state.runtime.emergency_stop())
+}
+
+/// Dual-protocol live event stream: upgrades to WebSocket when `Upgrade: websocket` is
+/// requested, otherwise streams RFC 8895 Server-Sent Events (`text/event-stream`).
+async fn events_handler(
+    State(state): State<Arc<ApiState>>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    if let Ok(upgrade) = ws {
+        return upgrade.on_upgrade(move |socket| handle_socket(socket, state));
+    }
+
+    sse_response(&state)
+}
+
+async fn events_ws_handler(State(state): State<Arc<ApiState>>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+fn sse_response(state: &ApiState) -> Response {
+    let initial = state.runtime.connected_event();
+    let rx = state.runtime.subscribe();
+
+    let event_stream = stream::unfold(
+        (Some(initial), rx),
+        |(pending_initial, mut rx)| async move {
+            if let Some(first) = pending_initial {
+                let chunk = format_sse_chunk(&first);
+                return Some((Ok::<String, Infallible>(chunk), (None, rx)));
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(evt) => {
+                        let chunk = format_sse_chunk(&evt);
+                        return Some((Ok::<String, Infallible>(chunk), (None, rx)));
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .body(Body::from_stream(event_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn format_sse_chunk(event: &BrokerStreamEvent) -> String {
+    let json = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+    format!("event: symbiosis\ndata: {json}\n\n")
+}
+
+async fn handle_socket(mut socket: WebSocket, state: Arc<ApiState>) {
+    let initial = state.runtime.connected_event();
+    let mut rx = state.runtime.subscribe();
+
+    if let Ok(encoded) = serde_json::to_string(&initial)
+        && socket.send(Message::Text(encoded.into())).await.is_err()
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            broadcast_evt = rx.recv() => {
+                match broadcast_evt {
+                    Ok(evt) => {
+                        if let Ok(encoded) = serde_json::to_string(&evt)
+                            && socket.send(Message::Text(encoded.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
+    use futures_util::StreamExt;
     use http::Request as HttpRequest;
+    use symbiosis_os::host_capabilities;
+    use symbiosis_protocol::{ExecutionSurface, RiskTier, SessionEvent, ThemePreset};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     use super::*;
 
+    const TEST_TOKEN: &str = "tok-super-secret-256bit";
+
+    fn test_state(config_dir: Option<PathBuf>) -> Arc<ApiState> {
+        Arc::new(ApiState::with_config_dir(
+            LocalOriginGuard::new(SecretString::new(TEST_TOKEN)),
+            Mode::ConfirmRisky,
+            &host_capabilities(),
+            config_dir,
+        ))
+    }
+
     fn test_router() -> Router {
-        let state = Arc::new(ApiState {
-            guard: LocalOriginGuard::new(SecretString::new("tok-super-secret-256bit")),
-            mode: Mode::ConfirmRisky,
-        });
-        build_loopback_router(state)
+        build_loopback_router(test_state(None))
+    }
+
+    #[tokio::test]
+    async fn public_health_works_without_bearer_but_blocks_dns_rebinding() {
+        let app = test_router();
+        let ok_req = HttpRequest::builder()
+            .uri("/v1/health")
+            .header(header::HOST, "127.0.0.1:47777")
+            .body(Body::empty())
+            .expect("req");
+        let resp = app.clone().oneshot(ok_req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let rebind_req = HttpRequest::builder()
+            .uri("/v1/health")
+            .header(header::HOST, "evil.rebind.test:47777")
+            .body(Body::empty())
+            .expect("req");
+        let resp2 = app.oneshot(rebind_req).await.expect("resp");
+        assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -244,12 +561,16 @@ mod tests {
             .header(header::HOST, "127.0.0.1:47777")
             .header(header::ORIGIN, "tauri://localhost")
             .header("sec-fetch-site", "same-origin")
-            .header(header::AUTHORIZATION, "Bearer tok-super-secret-256bit")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
             .body(Body::empty())
             .expect("request");
 
         let resp = app.oneshot(req).await.expect("response");
         assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 65_536).await.expect("body");
+        let status: StatusResponse = serde_json::from_slice(&body).expect("json");
+        assert_eq!(status.service, "symbiosis-broker");
+        assert_eq!(status.mode, Mode::ConfirmRisky);
     }
 
     #[tokio::test]
@@ -258,7 +579,7 @@ mod tests {
         let req = HttpRequest::builder()
             .uri("/v1/status")
             .header(header::HOST, "attacker-rebind.evil:47777")
-            .header(header::AUTHORIZATION, "Bearer tok-super-secret-256bit")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
             .body(Body::empty())
             .expect("request");
 
@@ -271,10 +592,10 @@ mod tests {
         for bad_origin in ["https://evil.example", "null", "http://127.0.0.1.evil.com"] {
             let app = test_router();
             let req = HttpRequest::builder()
-                .uri("/v1/events/ws")
+                .uri("/v1/events")
                 .header(header::HOST, "127.0.0.1:47777")
                 .header(header::ORIGIN, bad_origin)
-                .header(header::AUTHORIZATION, "Bearer tok-super-secret-256bit")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
                 .body(Body::empty())
                 .expect("request");
 
@@ -294,7 +615,7 @@ mod tests {
             .uri("/v1/status")
             .header(header::HOST, "localhost:47777")
             .header("sec-fetch-site", "cross-site")
-            .header(header::AUTHORIZATION, "Bearer tok-super-secret-256bit")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
             .body(Body::empty())
             .expect("request");
         let resp = app.oneshot(req).await.expect("response");
@@ -309,5 +630,319 @@ mod tests {
             .expect("request");
         let resp2 = app2.oneshot(req2).await.expect("response");
         assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn theme_persists_to_config_dir_and_rejects_invalid_theme() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("symbiosis-theme-test-{}", Uuid::new_v4()));
+        let state = test_state(Some(temp_dir.clone()));
+        let app = build_loopback_router(state);
+
+        let aurora = ThemeSpec::from_preset(ThemePreset::Aurora);
+        let put_req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/theme")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&aurora).expect("ser")))
+            .expect("req");
+        let resp = app.clone().oneshot(put_req).await.expect("put");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Reload a fresh ApiState from the same config dir -> persisted theme survives restart!
+        let reloaded = test_state(Some(temp_dir.clone()));
+        assert_eq!(reloaded.runtime.theme(), aurora);
+
+        // Invalid hex color rejected with 400.
+        let mut bad = aurora;
+        bad.accent_hex = "invalid".to_owned();
+        let bad_req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/theme")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&bad).expect("ser")))
+            .expect("req");
+        let bad_resp = app.oneshot(bad_req).await.expect("bad");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn providers_never_leak_secret_keys_and_approvals_cannot_be_forged_over_http() {
+        let app = test_router();
+
+        // Store a secret key via PUT /v1/providers.
+        let update = UpdateProvidersRequest {
+            active_decider: Some(System1DeciderTier::LocalNemotron8b),
+            provider_updates: vec![ProviderPatch {
+                kind: symbiosis_providers::ProviderKind::OpenAi,
+                base_url: None,
+                default_model: Some("gpt-5.2".to_owned()),
+                enabled: Some(true),
+                api_key: Some("sk-live-super-secret-value-999".to_owned()),
+            }],
+            ..UpdateProvidersRequest::default()
+        };
+        let put_req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/providers")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&update).expect("ser")))
+            .expect("req");
+        let put_resp = app.clone().oneshot(put_req).await.expect("put");
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let raw_put = String::from_utf8(
+            to_bytes(put_resp.into_body(), 65_536)
+                .await
+                .expect("bytes")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(!raw_put.contains("sk-live-super-secret-value-999"));
+
+        // GET /v1/providers must show api_key_configured=true without returning the secret.
+        let get_req = HttpRequest::builder()
+            .uri("/v1/providers")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let get_resp = app.clone().oneshot(get_req).await.expect("get");
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let raw_get = String::from_utf8(
+            to_bytes(get_resp.into_body(), 65_536)
+                .await
+                .expect("bytes")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(!raw_get.contains("sk-live-super-secret-value-999"));
+        let parsed: ProvidersResponse = serde_json::from_str(&raw_get).expect("json");
+        assert_eq!(parsed.active_decider, System1DeciderTier::LocalNemotron8b);
+        assert!(parsed.providers.iter().any(|p| p.profile.kind
+            == symbiosis_providers::ProviderKind::OpenAi
+            && p.api_key_configured));
+
+        // Consequential command queues a read-only pending approval.
+        let cmd_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/session/command")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&SessionCommandRequest {
+                    text: "Pay $450 invoice in Banking".to_owned(),
+                    target_app: Some("Bank".to_owned()),
+                    surface: None,
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let cmd_resp = app.clone().oneshot(cmd_req).await.expect("cmd");
+        assert_eq!(cmd_resp.status(), StatusCode::OK);
+        let cmd_body: SessionCommandResponse =
+            serde_json::from_slice(&to_bytes(cmd_resp.into_body(), 65_536).await.expect("bytes"))
+                .expect("json");
+        assert_eq!(cmd_body.risk_tier, RiskTier::Consequential);
+        assert!(cmd_body.requires_human_approval);
+        assert!(!cmd_body.executed);
+
+        // Structural refusal: POST to /v1/approvals/pending or /v1/approvals/approve is FORBIDDEN.
+        for forge_uri in ["/v1/approvals/pending", "/v1/approvals/approve"] {
+            let forge_req = HttpRequest::builder()
+                .method(Method::POST)
+                .uri(forge_uri)
+                .header(header::HOST, "127.0.0.1:47777")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req");
+            let forge_resp = app.clone().oneshot(forge_req).await.expect("forge");
+            assert_eq!(
+                forge_resp.status(),
+                StatusCode::FORBIDDEN,
+                "{forge_uri} must structurally refuse approval forgery"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_websocket_receives_theme_and_stop_events_over_loopback() {
+        let state = test_state(None);
+        let router = build_loopback_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let ws_url = format!("ws://{addr}/v1/events");
+        let mut ws_req = ws_url.into_client_request().expect("ws req");
+        ws_req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {TEST_TOKEN}")).expect("hdr"),
+        );
+        ws_req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("tauri://localhost"),
+        );
+
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
+            .await
+            .expect("connect ws");
+
+        // First message is Connected.
+        let first = ws_stream
+            .next()
+            .await
+            .expect("first msg")
+            .expect("ok msg")
+            .into_text()
+            .expect("text");
+        let first_evt: BrokerStreamEvent = serde_json::from_str(&first).expect("connected evt");
+        assert!(matches!(first_evt, BrokerStreamEvent::Connected { .. }));
+
+        // Updating theme broadcasts ThemeUpdated over WS.
+        let solar = ThemeSpec::from_preset(ThemePreset::Solar);
+        state.runtime.update_theme(solar.clone()).expect("update");
+        let second = ws_stream
+            .next()
+            .await
+            .expect("theme msg")
+            .expect("ok msg")
+            .into_text()
+            .expect("text");
+        let second_evt: BrokerStreamEvent = serde_json::from_str(&second).expect("theme evt");
+        assert!(
+            matches!(second_evt, BrokerStreamEvent::ThemeUpdated { theme, .. } if theme == solar)
+        );
+
+        // Emergency stop broadcasts Preempted over WS.
+        let stop = state.runtime.emergency_stop();
+        assert!(stop.stopped);
+        assert_eq!(stop.mode, Mode::Preempted);
+        let third = ws_stream
+            .next()
+            .await
+            .expect("stop msg")
+            .expect("ok msg")
+            .into_text()
+            .expect("text");
+        let third_evt: BrokerStreamEvent = serde_json::from_str(&third).expect("stop evt");
+        assert!(matches!(
+            third_evt,
+            BrokerStreamEvent::Session {
+                event: SessionEvent::Preempted { .. }
+            }
+        ));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_stream_and_workflows_replay_endpoints_work_end_to_end() {
+        let state = test_state(None);
+        let app = build_loopback_router(Arc::clone(&state));
+
+        // 1. GET /v1/events without Upgrade header returns text/event-stream SSE.
+        let sse_req = HttpRequest::builder()
+            .uri("/v1/events")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::ACCEPT, "text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("sse req");
+        let sse_resp = app.clone().oneshot(sse_req).await.expect("sse resp");
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sse_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream; charset=utf-8")
+        );
+        let mut data_stream = sse_resp.into_body().into_data_stream();
+        let first_chunk = data_stream.next().await.expect("chunk").expect("ok bytes");
+        let first_text = String::from_utf8(first_chunk.to_vec()).expect("utf8");
+        assert!(first_text.contains("event: symbiosis"));
+        assert!(first_text.contains("\"stream_event\":\"connected\""));
+
+        // 2. Create a workflow via POST /v1/workflows and verify GET /v1/workflows includes it.
+        let new_wf = CreateWorkflowRequest {
+            name: "Deploy Check".to_owned(),
+            voice_trigger: "Verify staging health".to_owned(),
+            tags: vec!["ops".to_owned()],
+            steps: vec![
+                "Open staging dashboard".to_owned(),
+                "Check metrics".to_owned(),
+            ],
+            surface: ExecutionSurface::ForegroundPrimary,
+            max_risk_tier: RiskTier::Standard,
+            scope_summary: "Browser · read-only".to_owned(),
+        };
+        let post_wf = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/workflows")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&new_wf).expect("ser")))
+            .expect("req");
+        let wf_resp = app.clone().oneshot(post_wf).await.expect("post wf");
+        assert_eq!(wf_resp.status(), StatusCode::CREATED);
+
+        // 3. Submit a destructive command and verify L0 SafetyGate blocks it & logs to /v1/replay.
+        let blocked_cmd = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/session/command")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&SessionCommandRequest {
+                    text: "rm -rf /".to_owned(),
+                    target_app: Some("Terminal".to_owned()),
+                    surface: None,
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let cmd_resp = app.clone().oneshot(blocked_cmd).await.expect("cmd");
+        let parsed_cmd: SessionCommandResponse =
+            serde_json::from_slice(&to_bytes(cmd_resp.into_body(), 65_536).await.expect("bytes"))
+                .expect("json");
+        assert_eq!(parsed_cmd.risk_tier, RiskTier::HardForbidden);
+        assert!(!parsed_cmd.allowed);
+        assert!(!parsed_cmd.executed);
+
+        let replay_req = HttpRequest::builder()
+            .uri("/v1/replay")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let replay_resp = app.oneshot(replay_req).await.expect("replay");
+        assert_eq!(replay_resp.status(), StatusCode::OK);
+        let replay: ReplayResponse = serde_json::from_slice(
+            &to_bytes(replay_resp.into_body(), 65_536)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert!(
+            replay
+                .steps
+                .iter()
+                .any(|s| s.risk_tier == RiskTier::HardForbidden)
+        );
     }
 }

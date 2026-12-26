@@ -1,0 +1,363 @@
+//! Typed REST, WebSocket, and SSE wire contracts for the loopback Symbiosis Broker API.
+
+use serde::{Deserialize, Serialize};
+use symbiosis_os::{OsCapabilities, OsTarget};
+use symbiosis_overlay::DynamicIslandState;
+use symbiosis_protocol::{ExecutionSurface, Mode, RiskTier, SessionEvent, ThemeSpec};
+use symbiosis_providers::{ProviderKind, ProviderProfile};
+
+/// Owned, JSON-deserializable snapshot of host [`OsCapabilities`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitiesView {
+    pub target: OsTarget,
+    pub capture_backend: String,
+    pub a11y_backend: String,
+    pub input_backend: String,
+    pub background_bonus_backend: String,
+    pub overlay_backend: String,
+    pub secret_store_backend: String,
+    pub supports_foreground_control: bool,
+    pub supports_approval_capture_exclusion: bool,
+    pub rejects_plaintext_secret_fallback: bool,
+}
+
+impl From<&OsCapabilities> for CapabilitiesView {
+    fn from(caps: &OsCapabilities) -> Self {
+        Self {
+            target: caps.target,
+            capture_backend: caps.capture_backend.to_owned(),
+            a11y_backend: caps.a11y_backend.to_owned(),
+            input_backend: caps.input_backend.to_owned(),
+            background_bonus_backend: caps.background_bonus_backend.to_owned(),
+            overlay_backend: caps.overlay_backend.to_owned(),
+            secret_store_backend: caps.secret_store_backend.to_owned(),
+            supports_foreground_control: caps.supports_foreground_control,
+            supports_approval_capture_exclusion: caps.supports_approval_capture_exclusion,
+            rejects_plaintext_secret_fallback: caps.rejects_plaintext_secret_fallback,
+        }
+    }
+}
+
+/// Live discovery file (`0600` `bridge.json`) written by `symbiosis-broker` on startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDiscovery {
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+    pub protocol_version: String,
+    pub started_at_ms: u64,
+}
+
+/// Live microphone & voice pipeline telemetry reported by `GET /v1/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceState {
+    pub listening: bool,
+    pub pipeline: String,
+    pub voice_guard_armed: bool,
+    pub waveform_bars: Vec<u8>,
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        Self {
+            listening: true,
+            pipeline: "cpal + AEC3 + Silero VAD + Smart Turn + sherpa-onnx".to_owned(),
+            voice_guard_armed: true,
+            waveform_bars: vec![18, 42, 74, 56, 30, 62, 48, 22],
+        }
+    }
+}
+
+/// Cumulative session inference & action budget counters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSpend {
+    pub estimated_usd: f64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub zero_token_decider_calls: u64,
+}
+
+impl Default for SessionSpend {
+    fn default() -> Self {
+        Self {
+            estimated_usd: 0.0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            zero_token_decider_calls: 0,
+        }
+    }
+}
+
+/// Response returned by `GET /v1/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub service: String,
+    pub protocol_version: String,
+    pub session_id: String,
+    pub mode: Mode,
+    pub surface: ExecutionSurface,
+    pub bind_policy: String,
+    pub capabilities: CapabilitiesView,
+    pub voice: VoiceState,
+    pub theme: ThemeSpec,
+    pub dynamic_island: DynamicIslandState,
+    pub spend: SessionSpend,
+    pub pending_approval_count: usize,
+}
+
+/// System-1 zero-output-token Decision Model tier selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum System1DeciderTier {
+    GeminiDecision2,
+    OpenAiLuna,
+    Jev,
+    LocalNemotron8b,
+    OllamaLogprobs,
+}
+
+impl System1DeciderTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GeminiDecision2 => "Gemini Decision 2",
+            Self::OpenAiLuna => "OpenAI Luna",
+            Self::Jev => "Jev",
+            Self::LocalNemotron8b => "Local Nemotron 8B",
+            Self::OllamaLogprobs => "Ollama Logprobs",
+        }
+    }
+}
+
+/// Sanitized provider view returned by `GET /v1/providers` (NEVER exposes secret keys!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderView {
+    pub profile: ProviderProfile,
+    pub enabled: bool,
+    pub api_key_configured: bool,
+}
+
+/// Opt-in sandboxed CLI subscription bridge status.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliBridgeConfigView {
+    pub enabled: bool,
+    pub binary: String,
+    pub disable_builtin_tools: bool,
+    pub disable_mcp_servers: bool,
+    pub kill_on_tool_attempt: bool,
+}
+
+impl Default for CliBridgeConfigView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: "codex".to_owned(),
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        }
+    }
+}
+
+/// Full provider & System-1 decider configuration returned by `GET /v1/providers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvidersResponse {
+    pub active_planner: ProviderKind,
+    pub active_decider: System1DeciderTier,
+    pub decider_timeout_ms: u64,
+    pub bias_cancellation_enabled: bool,
+    pub cli_bridge: CliBridgeConfigView,
+    pub providers: Vec<ProviderView>,
+}
+
+/// Update payload accepted by `PUT /v1/providers`.
+///
+/// Any `api_key` supplied inside `provider_updates` is vaulted in memory as a `SecretString`
+/// and NEVER echoed back by `GET /v1/providers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProvidersRequest {
+    pub active_planner: Option<ProviderKind>,
+    pub active_decider: Option<System1DeciderTier>,
+    pub decider_timeout_ms: Option<u64>,
+    pub bias_cancellation_enabled: Option<bool>,
+    pub cli_bridge_enabled: Option<bool>,
+    #[serde(default)]
+    pub provider_updates: Vec<ProviderPatch>,
+}
+
+/// Per-provider configuration patch for `PUT /v1/providers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPatch {
+    pub kind: ProviderKind,
+    pub base_url: Option<String>,
+    pub default_model: Option<String>,
+    pub enabled: Option<bool>,
+    /// Write-only secret key update; never serialized in responses.
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// Per-stage latency breakdown recorded for each Replay Studio step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyBreakdown {
+    pub capture_ms: f32,
+    pub grounding_ms: f32,
+    pub safety_gate_ms: f32,
+    pub decider_ms: f32,
+    pub execution_ms: f32,
+}
+
+impl LatencyBreakdown {
+    pub fn total_ms(&self) -> f32 {
+        self.capture_ms
+            + self.grounding_ms
+            + self.safety_gate_ms
+            + self.decider_ms
+            + self.execution_ms
+    }
+}
+
+/// Chronological session replay entry returned by `GET /v1/replay`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayStep {
+    pub epoch: u64,
+    pub action_id: String,
+    pub timestamp_ms: u64,
+    pub app: String,
+    pub surface: ExecutionSurface,
+    pub action_summary: String,
+    pub grounding_tier: String,
+    pub risk_tier: RiskTier,
+    pub safety_verdict: String,
+    pub masked_password_boxes: u32,
+    pub status: String,
+    pub latency: LatencyBreakdown,
+}
+
+/// Response returned by `GET /v1/replay`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayResponse {
+    pub session_id: String,
+    pub steps: Vec<ReplayStep>,
+}
+
+/// Saved voice-callable desktop workflow definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowDefinition {
+    pub id: String,
+    pub name: String,
+    pub voice_trigger: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub steps: Vec<String>,
+    pub surface: ExecutionSurface,
+    pub max_risk_tier: RiskTier,
+    pub scope_summary: String,
+    pub created_at_ms: u64,
+}
+
+/// Request payload for `POST /v1/workflows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkflowRequest {
+    pub name: String,
+    pub voice_trigger: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub surface: ExecutionSurface,
+    pub max_risk_tier: RiskTier,
+    pub scope_summary: String,
+}
+
+/// Read-only view of a pending human confirmation returned by `GET /v1/approvals/pending`.
+///
+/// Crucially omits any approval endpoint or minting capability: only the isolated
+/// `symbiosis-approval` process can satisfy a pending challenge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalView {
+    pub action_id: String,
+    pub summary: String,
+    pub target_window_id: String,
+    pub requires_scroll: bool,
+    pub require_f8_2fa: bool,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub note: String,
+}
+
+/// Response returned by `GET /v1/approvals/pending`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalsResponse {
+    pub pending: Vec<PendingApprovalView>,
+    pub api_approval_supported: bool,
+    pub security_notice: String,
+}
+
+/// Request payload for `POST /v1/session/command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCommandRequest {
+    pub text: String,
+    #[serde(default)]
+    pub target_app: Option<String>,
+    #[serde(default)]
+    pub surface: Option<ExecutionSurface>,
+}
+
+/// Response returned by `POST /v1/session/command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCommandResponse {
+    pub action_id: String,
+    pub risk_tier: RiskTier,
+    pub allowed: bool,
+    pub requires_human_approval: bool,
+    pub executed: bool,
+    pub verdict: String,
+    pub reasons: Vec<String>,
+}
+
+/// Response returned by `POST /v1/session/stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopResponse {
+    pub stopped: bool,
+    pub mode: Mode,
+    pub latency_us: u64,
+}
+
+/// Real-time event broadcast over `GET /v1/events` (both WebSocket and SSE).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "stream_event", rename_all = "snake_case")]
+pub enum BrokerStreamEvent {
+    Connected {
+        protocol_version: String,
+        session_id: String,
+        mode: Mode,
+        theme: ThemeSpec,
+        island: DynamicIslandState,
+    },
+    Session {
+        event: SessionEvent,
+    },
+    Waveform {
+        levels: Vec<u8>,
+        voice_active: bool,
+        timestamp_ms: u64,
+    },
+    IslandUpdated {
+        island: DynamicIslandState,
+        timestamp_ms: u64,
+    },
+    ThemeUpdated {
+        theme: ThemeSpec,
+        timestamp_ms: u64,
+    },
+    SafetyVerdict {
+        action_id: String,
+        risk_tier: RiskTier,
+        allowed: bool,
+        requires_human_approval: bool,
+        reasons: Vec<String>,
+        timestamp_ms: u64,
+    },
+}

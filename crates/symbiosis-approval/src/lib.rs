@@ -1,16 +1,26 @@
-//! Tamper-proof human confirmation state machine for the privilege-separated
-//! `symbiosis-approval` capture-excluded pill process.
+//! Tamper-proof human confirmation state machine and isolated local IPC runtime for the
+//! privilege-separated `symbiosis-approval` capture-excluded pill process.
 //!
 //! Security invariants enforced:
+//! - Distinct warning visual style + capture exclusion
 //! - Minimum `350 ms` post-show arming dwell (anti-clickjacking)
-//! - Mandatory scroll-to-bottom unlock when action details overflow
+//! - Mandatory scroll-to-bottom unlock when action details overflow or span multiple lines
 //! - `Enter` and `Space` keys are blocked from confirming
 //! - Fresh physical pointer press-release required after arming
 //! - Optional `F8` hardware 2FA confirmation
 //! - Timeouts **always deny** (never auto-approve)
 
+pub mod ipc;
+
 use symbiosis_protocol::{ApprovalAttestation, ApprovalChallenge, MIN_APPROVAL_DWELL_MS};
 use thiserror::Error;
+
+pub use ipc::{
+    ApprovalIpcClient, ApprovalIpcError, ApprovalIpcRequest, ApprovalIpcResponse,
+    ApprovalIpcServer, ApprovalKeyWire, ApprovalVisualStyle, IpcAddress, IpcSecretKey,
+    PillInteraction, SignedApprovalEnvelope, constant_time_eq_nonce, constant_time_eq_str,
+    process_ipc_request, verify_signed_envelope,
+};
 
 /// Physical keys recognized by the confirmation pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +62,9 @@ pub struct ApprovalPillMachine {
 
 impl ApprovalPillMachine {
     pub fn new(challenge: ApprovalChallenge, shown_at_ms: u64) -> Self {
-        let scrolled_to_end = !challenge.requires_scroll;
+        let multiline_or_long = challenge.summary.contains('\n') || challenge.summary.len() > 160;
+        let requires_scroll = challenge.requires_scroll || multiline_or_long;
+        let scrolled_to_end = !requires_scroll;
         Self {
             challenge,
             shown_at_ms,

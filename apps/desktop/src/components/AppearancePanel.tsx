@@ -1,4 +1,4 @@
-import { Palette, Sun, Moon, Monitor, Sparkles } from "lucide-react";
+import { Palette, Sun, Moon, Monitor, Sparkles, CheckCircle2 } from "lucide-react";
 import { LIQUID_GLASS_PRESETS } from "../theme";
 import type { ExecutionSurface, OperatingMode, ThemeMode, ThemeSpec } from "../types";
 import { FloatingIslandPreview } from "./FloatingIslandPreview";
@@ -6,11 +6,15 @@ import { FloatingIslandPreview } from "./FloatingIslandPreview";
 interface AppearancePanelProps {
   theme: ThemeSpec;
   onThemeChange: (next: ThemeSpec) => void;
+  themeSyncedLive: boolean;
   mode: OperatingMode;
   onModeChange: (mode: OperatingMode) => void;
   voiceListening: boolean;
   onToggleVoice: () => void;
   surface: ExecutionSurface;
+  waveformBars: number[];
+  statusText: string;
+  onEmergencyStop: () => void;
   isLight: boolean;
 }
 
@@ -23,11 +27,15 @@ const MODE_OPTIONS: { id: ThemeMode; label: string; icon: typeof Sun }[] = [
 export function AppearancePanel({
   theme,
   onThemeChange,
+  themeSyncedLive,
   mode,
   onModeChange,
   voiceListening,
   onToggleVoice,
   surface,
+  waveformBars,
+  statusText,
+  onEmergencyStop,
   isLight,
 }: AppearancePanelProps) {
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
@@ -48,38 +56,52 @@ export function AppearancePanel({
         <div>
           <h2 className="text-lg font-semibold tracking-tight flex items-center gap-2">
             <Palette className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
-            Liquid Glass Theme Engine
+            Liquid Glass Theme Studio
           </h2>
           <p className={`text-sm ${muted}`}>
-            Shared <code className="font-mono text-xs">ThemeSpec</code> synchronized across the
-            Tauri v2 Studio and native GPU Dynamic Island HUD.
+            Shared <code className="font-mono text-xs">ThemeSpec</code> synchronized in real time
+            across Studio and the native <code>tiny-skia</code> Dynamic Island HUD via{" "}
+            <code className="font-mono text-xs">PUT /v1/theme</code>.
           </p>
         </div>
 
-        {/* Light / Dark / System Toggle */}
-        <div className={`flex items-center gap-1 rounded-full p-1 ${panelBg}`}>
-          {MODE_OPTIONS.map(({ id, label, icon: Icon }) => {
-            const active = theme.mode === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => updateCustom({ mode: id })}
-                className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition"
-                style={
-                  active
-                    ? {
-                        backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                        color: "var(--lg-accent)",
-                      }
-                    : undefined
-                }
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+            style={{
+              backgroundColor: "rgba(var(--lg-accent-rgb), 0.14)",
+              color: "var(--lg-accent)",
+            }}
+          >
+            <CheckCircle2 className="h-3 w-3" />
+            {themeSyncedLive ? "Synced to Broker" : "Saved Locally"}
+          </span>
+
+          {/* Light / Dark / System Toggle */}
+          <div className={`flex items-center gap-1 rounded-full p-1 ${panelBg}`}>
+            {MODE_OPTIONS.map(({ id, label, icon: Icon }) => {
+              const active = theme.mode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => updateCustom({ mode: id })}
+                  className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition"
+                  style={
+                    active
+                      ? {
+                          backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
+                          color: "var(--lg-accent)",
+                        }
+                      : undefined
+                  }
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
@@ -192,10 +214,22 @@ export function AppearancePanel({
             }
           />
           <SliderRow
-            label="Refractive Glow"
+            label="Hairline Border Opacity"
+            valueText={`${Math.round(theme.glass.borderOpacity * 100)}%`}
+            min={8}
+            max={80}
+            value={Math.round(theme.glass.borderOpacity * 100)}
+            onChange={(val) =>
+              updateCustom({
+                glass: { ...theme.glass, borderOpacity: val / 100 },
+              })
+            }
+          />
+          <SliderRow
+            label="Border & Ambient Glow"
             valueText={`${Math.round(theme.glass.glowIntensity * 100)}%`}
             min={0}
-            max={80}
+            max={85}
             value={Math.round(theme.glass.glowIntensity * 100)}
             onChange={(val) =>
               updateCustom({
@@ -223,6 +257,9 @@ export function AppearancePanel({
           voiceListening={voiceListening}
           onToggleVoice={onToggleVoice}
           surface={surface}
+          waveformBars={waveformBars}
+          statusText={statusText}
+          onEmergencyStop={onEmergencyStop}
           compact
           isLight={isLight}
         />

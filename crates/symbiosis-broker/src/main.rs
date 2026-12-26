@@ -1,7 +1,10 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
-use symbiosis_broker::{Broker, BrokerConfig};
+use symbiosis_broker::{
+    Broker, BrokerConfig, default_bridge_path, default_config_dir, generate_bearer_token,
+};
 use symbiosis_os::FakeDesktop;
 use symbiosis_policy::SecretString;
 use symbiosis_protocol::Mode;
@@ -13,17 +16,22 @@ use symbiosis_protocol::Mode;
     about = "Core Symbiosis desktop agent daemon"
 )]
 struct Cli {
-    /// Loopback TCP port on 127.0.0.1.
+    /// Loopback TCP port on 127.0.0.1 (pass 0 for an ephemeral port).
     #[arg(long, default_value_t = 47777)]
     port: u16,
 
-    /// Bearer token for authenticating loopback HTTP/WS clients.
-    #[arg(
-        long,
-        env = "SYMBIOSIS_API_TOKEN",
-        default_value = "dev-loopback-token"
-    )]
-    token: String,
+    /// Optional explicit Bearer token; if omitted, a random 32-byte token is generated
+    /// and written to `bridge.json` with 0600 permissions.
+    #[arg(long, env = "SYMBIOSIS_API_TOKEN")]
+    token: Option<String>,
+
+    /// User config directory for persisting `theme.json` and `workflows.json`.
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
+
+    /// Path to write the `0600` `bridge.json` discovery file.
+    #[arg(long)]
+    bridge_file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -36,18 +44,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let bearer_token = match cli.token {
+        Some(raw) if !raw.trim().is_empty() => SecretString::new(raw),
+        _ => generate_bearer_token()?,
+    };
+
     let config = BrokerConfig {
         bind_port: cli.port,
         mode: Mode::ConfirmRisky,
         commit_cooldown_ms: 60_000,
-        bearer_token: SecretString::new(cli.token),
+        bearer_token,
     };
-    let broker = Broker::new(config, Arc::new(FakeDesktop::default()));
-    let addr = broker.loopback_addr();
-    let router = broker.api_router();
+    let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
+    let bridge_path = cli.bridge_file.unwrap_or_else(default_bridge_path);
 
-    tracing::info!(%addr, "starting symbiosis-broker loopback API");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
+    let broker = Broker::with_config_dir(
+        config,
+        Arc::new(FakeDesktop::default()),
+        Some(config_dir.clone()),
+    );
+    let bound = broker
+        .bind_loopback_server(Some(bridge_path.clone()))
+        .await?;
+
+    tracing::info!(
+        addr = %bound.addr,
+        bridge_file = %bridge_path.display(),
+        config_dir = %config_dir.display(),
+        "starting symbiosis-broker loopback API (127.0.0.1-only)"
+    );
+    bound.serve().await?;
     Ok(())
 }

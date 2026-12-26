@@ -1,11 +1,29 @@
 //! Click-through native Liquid Glass HUD scene graph (`Box`, `Circle`, `Arrow`, `Badge`,
-//! `Beacon`, `AnswerCard`) and Floating Dynamic Island state, enforcing Symbiosis's
+//! `Beacon`, `AnswerCard`), pure-Rust `tiny-skia` premultiplied-RGBA rasterizer, hollow
+//! stroke-band hit-testing, and Floating Dynamic Island state, enforcing Symbiosis's
 //! shared [`ThemeSpec`] validation and mandatory anti-spoofing watermark invariant.
+
+pub mod hit_test;
+pub mod island_renderer;
+pub mod scene_renderer;
+pub mod surfaces;
 
 use serde::{Deserialize, Serialize};
 use symbiosis_protocol::{ExecutionSurface, Mode, Point, Rect};
 use thiserror::Error;
 
+pub use hit_test::{
+    DismissPill, HitTarget, HoverRegion, dismiss_pills_for_scene, has_visible_ink_at,
+    hit_test_click, hit_test_hover, is_on_hollow_stroke_band,
+};
+pub use island_renderer::{IslandLayout, render_dynamic_island, render_dynamic_island_frame};
+pub use scene_renderer::{
+    RenderedFrame, SoftwareOverlayBackend, opposite_luminance_rim, render_hud_scene,
+};
+pub use surfaces::{
+    MacOsPanelSurface, NativeSurfaceDescriptor, WaylandLayerShellSurface, Win32LayeredSurface,
+    X11ShapeSurface, host_surface_descriptor,
+};
 pub use symbiosis_protocol::{GlassParams, ThemeMode, ThemePreset, ThemeSpec};
 
 /// RGBA color encoded in sRGB 8-bit channels.
