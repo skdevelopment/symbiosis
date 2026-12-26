@@ -1,18 +1,22 @@
 //! Stdio JSON-RPC 2.0 MCP server supporting the `2026-07-28` and `2024-11-05` MCP specs.
 //!
-//! Enforces:
+//! Connects MCP tools (`symbiosis_observe`, `symbiosis_propose_action`, `symbiosis_status`,
+//! `symbiosis_stop`) to a live [`Orchestrator`] / [`DesktopDriver`] session while enforcing:
 //! - Observe-First single-use 30-second epoch tokens (`symbiosis_observe` -> `symbiosis_propose_action`)
-//! - L0 [`SafetyGate`] risk classification
-//! - Structural inability to forge [`symbiosis_policy::ReviewApproval`] tokens
+//! - L0 [`SafetyGate`] risk classification and `CommitGuard` anti-double-submit protection
+//! - Structural compile-time inability to forge [`symbiosis_policy::ReviewApproval`] tokens
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use symbiosis_broker::{Orchestrator, OrchestratorConfig};
+use symbiosis_os::{DesktopDriver, FakeDesktop};
 use symbiosis_policy::SafetyGate;
 use symbiosis_protocol::{
-    Action, ChallengeNonce, Mode, OBSERVE_TOKEN_TTL_MS, ObserveToken, RiskTier,
+    Action, ChallengeNonce, ControlRole, Mode, OBSERVE_TOKEN_TTL_MS, ObserveToken, RiskTier,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -44,25 +48,38 @@ pub struct JsonRpcError {
     pub message: String,
 }
 
-/// Stateful MCP handler enforcing Observe-First single-use epoch tokens and L0 safety gating.
-#[derive(Debug)]
-pub struct McpServer {
-    mode: Mode,
+/// Stateful MCP handler backed by a live [`Orchestrator`] / [`DesktopDriver`] enforcing
+/// Observe-First single-use 30 s epoch tokens and L0 safety gating.
+pub struct McpServer<D: DesktopDriver = FakeDesktop> {
+    orchestrator: Orchestrator<D>,
     frame_epoch: u64,
     active_tokens: HashMap<String, ObserveToken>,
     safety_gate: SafetyGate,
 }
 
-impl Default for McpServer {
+impl Default for McpServer<FakeDesktop> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl McpServer {
+impl McpServer<FakeDesktop> {
+    /// Creates an MCP server backed by a fresh in-memory [`FakeDesktop`] orchestrator.
     pub fn new() -> Self {
+        Self::with_driver(Arc::new(FakeDesktop::default()))
+    }
+}
+
+impl<D: DesktopDriver> McpServer<D> {
+    /// Creates an MCP server wired to the supplied live [`DesktopDriver`].
+    pub fn with_driver(driver: Arc<D>) -> Self {
+        Self::with_orchestrator(Orchestrator::new(OrchestratorConfig::default(), driver))
+    }
+
+    /// Creates an MCP server wired to an existing [`Orchestrator`] session.
+    pub fn with_orchestrator(orchestrator: Orchestrator<D>) -> Self {
         Self {
-            mode: Mode::ConfirmRisky,
+            orchestrator,
             frame_epoch: 0,
             active_tokens: HashMap::new(),
             safety_gate: SafetyGate::new(),
@@ -70,11 +87,19 @@ impl McpServer {
     }
 
     pub fn mode(&self) -> Mode {
-        self.mode
+        self.orchestrator.mode()
     }
 
-    /// Processes a single JSON-RPC 2.0 request at timestamp `now_ms`.
-    /// Returns `None` for notifications (requests without an `id`).
+    pub fn orchestrator(&self) -> &Orchestrator<D> {
+        &self.orchestrator
+    }
+
+    pub fn orchestrator_mut(&mut self) -> &mut Orchestrator<D> {
+        &mut self.orchestrator
+    }
+
+    /// Processes a single JSON-RPC 2.0 request synchronously (policy/token validation path).
+    /// Prefer [`Self::handle_request_async`] or [`Self::run_stdio`] for live OS driver execution.
     pub fn handle_request(&mut self, req: JsonRpcRequest, now_ms: u64) -> Option<JsonRpcResponse> {
         let id = req.id?;
 
@@ -85,7 +110,28 @@ impl McpServer {
         let resp = match req.method.as_str() {
             "initialize" => Self::handle_initialize(id, &req.params),
             "tools/list" => Self::handle_tools_list(id),
-            "tools/call" => self.handle_tools_call(id, &req.params, now_ms),
+            "tools/call" => self.handle_tools_call_sync(id, &req.params, now_ms),
+            other => error_resp(id, -32601, format!("method not found: {other}")),
+        };
+        Some(resp)
+    }
+
+    /// Processes a single JSON-RPC 2.0 request against the live [`Orchestrator`] & [`DesktopDriver`].
+    pub async fn handle_request_async(
+        &mut self,
+        req: JsonRpcRequest,
+        now_ms: u64,
+    ) -> Option<JsonRpcResponse> {
+        let id = req.id?;
+
+        if req.jsonrpc != "2.0" {
+            return Some(error_resp(id, -32600, "invalid JSON-RPC version"));
+        }
+
+        let resp = match req.method.as_str() {
+            "initialize" => Self::handle_initialize(id, &req.params),
+            "tools/list" => Self::handle_tools_list(id),
+            "tools/call" => self.handle_tools_call_async(id, &req.params, now_ms).await,
             other => error_resp(id, -32601, format!("method not found: {other}")),
         };
         Some(resp)
@@ -124,17 +170,17 @@ impl McpServer {
                 "tools": [
                     {
                         "name": "symbiosis_status",
-                        "description": "Report current Symbiosis mode, frame epoch, and security posture.",
+                        "description": "Report current Symbiosis mode, capabilities, frame epoch, and security posture.",
                         "inputSchema": { "type": "object", "properties": {} }
                     },
                     {
                         "name": "symbiosis_observe",
-                        "description": "Capture current desktop observation and mint a single-use 30s Observe-First epoch token.",
+                        "description": "Capture live desktop observation (with password blackout) and mint a single-use 30s Observe-First epoch token.",
                         "inputSchema": { "type": "object", "properties": {} }
                     },
                     {
                         "name": "symbiosis_propose_action",
-                        "description": "Propose a desktop action using a valid Observe-First token. Consequential actions require isolated human approval.",
+                        "description": "Propose and execute a desktop action via the live Orchestrator using a single-use Observe-First token. Consequential actions require isolated human approval.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["observe_token", "action"],
@@ -146,7 +192,7 @@ impl McpServer {
                     },
                     {
                         "name": "symbiosis_stop",
-                        "description": "Immediately halt autonomous activity and enter Preempted mode.",
+                        "description": "Immediately halt autonomous activity, release all owned OS inputs, and enter Preempted mode.",
                         "inputSchema": { "type": "object", "properties": {} }
                     }
                 ]
@@ -154,7 +200,12 @@ impl McpServer {
         )
     }
 
-    fn handle_tools_call(&mut self, id: Value, params: &Value, now_ms: u64) -> JsonRpcResponse {
+    async fn handle_tools_call_async(
+        &mut self,
+        id: Value,
+        params: &Value,
+        now_ms: u64,
+    ) -> JsonRpcResponse {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return error_resp(id, -32602, "missing tool name");
         };
@@ -164,15 +215,45 @@ impl McpServer {
             .unwrap_or_else(|| json!({}));
 
         match name {
-            "symbiosis_status" => ok_resp(
-                id,
-                tool_result(&json!({
-                    "mode": self.mode,
-                    "frame_epoch": self.frame_epoch,
-                    "active_observe_tokens": self.active_tokens.len(),
-                    "self_approve_possible": false
-                })),
-            ),
+            "symbiosis_status" => self.build_status_response(id),
+            "symbiosis_observe" => self.handle_observe_async(id, now_ms).await,
+            "symbiosis_propose_action" => self.handle_propose_action_async(id, &args, now_ms).await,
+            "symbiosis_stop" => {
+                self.active_tokens.clear();
+                let notice = self
+                    .orchestrator
+                    .emergency_stop("MCP symbiosis_stop", now_ms)
+                    .await;
+                ok_resp(
+                    id,
+                    tool_result(&json!({
+                        "stopped": true,
+                        "mode": self.orchestrator.mode(),
+                        "inputs_released": true,
+                        "honest_notice": notice
+                    })),
+                )
+            }
+            unknown => error_resp(id, -32602, format!("unknown tool: {unknown}")),
+        }
+    }
+
+    fn handle_tools_call_sync(
+        &mut self,
+        id: Value,
+        params: &Value,
+        now_ms: u64,
+    ) -> JsonRpcResponse {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return error_resp(id, -32602, "missing tool name");
+        };
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        match name {
+            "symbiosis_status" => self.build_status_response(id),
             "symbiosis_observe" => {
                 self.frame_epoch += 1;
                 let token = ObserveToken::generate(self.frame_epoch, now_ms, OBSERVE_TOKEN_TTL_MS);
@@ -188,15 +269,15 @@ impl McpServer {
                     })),
                 )
             }
-            "symbiosis_propose_action" => self.handle_propose_action(id, &args, now_ms),
+            "symbiosis_propose_action" => self.handle_propose_action_sync(id, &args, now_ms),
             "symbiosis_stop" => {
-                self.mode = Mode::Preempted;
+                self.orchestrator.set_mode(Mode::Preempted);
                 self.active_tokens.clear();
                 ok_resp(
                     id,
                     tool_result(&json!({
                         "stopped": true,
-                        "mode": self.mode
+                        "mode": self.orchestrator.mode()
                     })),
                 )
             }
@@ -204,34 +285,168 @@ impl McpServer {
         }
     }
 
-    fn handle_propose_action(&mut self, id: Value, args: &Value, now_ms: u64) -> JsonRpcResponse {
-        if self.mode == Mode::Preempted {
+    fn build_status_response(&self, id: Value) -> JsonRpcResponse {
+        let caps = self.orchestrator.driver().capabilities();
+        ok_resp(
+            id,
+            tool_result(&json!({
+                "mode": self.orchestrator.mode(),
+                "frame_epoch": self.frame_epoch,
+                "active_observe_tokens": self.active_tokens.len(),
+                "replay_steps": self.orchestrator.replay_timeline().len(),
+                "os_target": caps.target,
+                "input_backend": caps.input_backend,
+                "self_approve_possible": false
+            })),
+        )
+    }
+
+    async fn handle_observe_async(&mut self, id: Value, now_ms: u64) -> JsonRpcResponse {
+        match self.orchestrator.observe(now_ms).await {
+            Ok((frame, controls)) => {
+                self.frame_epoch = frame.signature.epoch;
+                let token = ObserveToken::generate(self.frame_epoch, now_ms, OBSERVE_TOKEN_TTL_MS);
+                self.active_tokens
+                    .insert(token.token_id.clone(), token.clone());
+
+                // Redact password controls completely from MCP observation output.
+                let safe_controls: Vec<Value> = controls
+                    .iter()
+                    .filter(|c| !c.is_password && c.role != ControlRole::PasswordField)
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "role": c.role,
+                            "label": c.label,
+                            "bounds": c.bounds,
+                            "enabled": c.enabled,
+                            "focused": c.focused,
+                            "window_id": c.window_id
+                        })
+                    })
+                    .collect();
+
+                ok_resp(
+                    id,
+                    tool_result(&json!({
+                        "frame_epoch": self.frame_epoch,
+                        "observe_token": token.token_id,
+                        "expires_at_ms": token.expires_at_ms,
+                        "ttl_ms": OBSERVE_TOKEN_TTL_MS,
+                        "active_window_id": frame.active_window_id,
+                        "active_app_name": frame.active_app_name,
+                        "screen_size": [frame.signature.width, frame.signature.height],
+                        "masked_password_boxes": frame.blackout_rects.len(),
+                        "controls": safe_controls
+                    })),
+                )
+            }
+            Err(err) => ok_resp(id, tool_error(format!("observation failed: {err}"))),
+        }
+    }
+
+    fn consume_observe_token(
+        &mut self,
+        args: &Value,
+        now_ms: u64,
+    ) -> Result<ObserveToken, &'static str> {
+        let Some(token_id) = args.get("observe_token").and_then(Value::as_str) else {
+            return Err("Observe-First violation: missing observe_token");
+        };
+        let Some(token) = self.active_tokens.remove(token_id) else {
+            return Err("Observe-First violation: unknown or already-consumed observe_token");
+        };
+        if token.is_expired(now_ms) {
+            return Err("Observe-First violation: observe_token expired (>30s)");
+        }
+        Ok(token)
+    }
+
+    async fn handle_propose_action_async(
+        &mut self,
+        id: Value,
+        args: &Value,
+        now_ms: u64,
+    ) -> JsonRpcResponse {
+        if self.orchestrator.mode() == Mode::Preempted {
             return ok_resp(
                 id,
                 tool_error("broker is in Preempted mode; user must resume before acting"),
             );
         }
 
-        let Some(token_id) = args.get("observe_token").and_then(Value::as_str) else {
-            return ok_resp(
-                id,
-                tool_error("Observe-First violation: missing observe_token"),
-            );
+        let token = match self.consume_observe_token(args, now_ms) {
+            Ok(t) => t,
+            Err(msg) => return ok_resp(id, tool_error(msg)),
         };
 
-        // Single-use consumption of the Observe-First token.
-        let Some(token) = self.active_tokens.remove(token_id) else {
-            return ok_resp(
-                id,
-                tool_error("Observe-First violation: unknown or already-consumed observe_token"),
-            );
+        let Some(action_val) = args.get("action") else {
+            return ok_resp(id, tool_error("missing action object"));
         };
-        if token.is_expired(now_ms) {
+        let action: Action = match serde_json::from_value(action_val.clone()) {
+            Ok(a) => a,
+            Err(err) => return ok_resp(id, tool_error(format!("invalid action payload: {err}"))),
+        };
+
+        match self
+            .orchestrator
+            .execute_direct_action(&action, now_ms)
+            .await
+        {
+            Ok(res) if res.requires_human_approval => {
+                // MCP structurally cannot construct ReviewApproval; it may only surface the challenge.
+                let challenge_nonce = res.challenge.as_ref().map_or_else(
+                    || ChallengeNonce::generate().as_str().to_owned(),
+                    |c| c.nonce.as_str().to_owned(),
+                );
+                ok_resp(
+                    id,
+                    tool_result(&json!({
+                        "status": "requires_human_approval",
+                        "risk_tier": res.risk_tier,
+                        "challenge_nonce": challenge_nonce,
+                        "frame_epoch": res.frame_epoch,
+                        "observe_epoch": token.frame_epoch,
+                        "note": res.verdict
+                    })),
+                )
+            }
+            Ok(res) => {
+                self.frame_epoch = res.frame_epoch;
+                ok_resp(
+                    id,
+                    tool_result(&json!({
+                        "status": "executed",
+                        "risk_tier": res.risk_tier,
+                        "grounding_tier": res.grounding_tier,
+                        "frame_epoch": res.frame_epoch,
+                        "observe_epoch": token.frame_epoch,
+                        "action_id": res.action_id,
+                        "latency_us": res.latency_us
+                    })),
+                )
+            }
+            Err(err) => ok_resp(id, tool_error(err)),
+        }
+    }
+
+    fn handle_propose_action_sync(
+        &mut self,
+        id: Value,
+        args: &Value,
+        now_ms: u64,
+    ) -> JsonRpcResponse {
+        if self.orchestrator.mode() == Mode::Preempted {
             return ok_resp(
                 id,
-                tool_error("Observe-First violation: observe_token expired (>30s)"),
+                tool_error("broker is in Preempted mode; user must resume before acting"),
             );
         }
+
+        let token = match self.consume_observe_token(args, now_ms) {
+            Ok(t) => t,
+            Err(msg) => return ok_resp(id, tool_error(msg)),
+        };
 
         let Some(action_val) = args.get("action") else {
             return ok_resp(id, tool_error("missing action object"));
@@ -276,7 +491,8 @@ impl McpServer {
         }
     }
 
-    /// Runs the JSON-RPC 2.0 server over stdin/stdout (one JSON object per line).
+    /// Runs the JSON-RPC 2.0 server over stdin/stdout (one JSON object per line), dispatching
+    /// every tool call to the live [`Orchestrator`] and [`DesktopDriver`].
     pub async fn run_stdio(&mut self) -> std::io::Result<()> {
         let stdin = tokio::io::stdin();
         let mut stdout = tokio::io::stdout();
@@ -289,7 +505,7 @@ impl McpServer {
             }
             let now_ms = unix_now_ms();
             let resp = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-                Ok(req) => self.handle_request(req, now_ms),
+                Ok(req) => self.handle_request_async(req, now_ms).await,
                 Err(err) => Some(error_resp(
                     Value::Null,
                     -32700,
@@ -352,7 +568,7 @@ fn tool_error(message: impl Into<String>) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use symbiosis_protocol::{ActionKind, Origin};
+    use symbiosis_protocol::{ActionKind, ControlNode, Origin, Rect, TargetRef};
 
     use super::*;
 
@@ -531,5 +747,123 @@ mod tests {
             true
         );
         assert_eq!(srv.mode(), Mode::Preempted);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_async_mcp_wires_observe_grounding_execution_and_stop_to_driver() {
+        let desktop = Arc::new(FakeDesktop::new("win-browser", "Firefox"));
+        desktop.set_controls(vec![
+            ControlNode {
+                id: "btn-search".to_owned(),
+                role: ControlRole::Button,
+                label: "Search Docs".to_owned(),
+                bounds: Rect {
+                    x: 200,
+                    y: 120,
+                    width: 140,
+                    height: 36,
+                },
+                enabled: true,
+                focused: false,
+                is_password: false,
+                window_id: "win-browser".to_owned(),
+            },
+            ControlNode {
+                id: "pwd-secret".to_owned(),
+                role: ControlRole::PasswordField,
+                label: "Master Password".to_owned(),
+                bounds: Rect {
+                    x: 200,
+                    y: 220,
+                    width: 180,
+                    height: 32,
+                },
+                enabled: true,
+                focused: false,
+                is_password: true,
+                window_id: "win-browser".to_owned(),
+            },
+        ]);
+
+        let mut srv = McpServer::with_driver(Arc::clone(&desktop));
+
+        // 1. Live observe returns real frame epoch, masks password field, omits password control.
+        let obs = srv
+            .handle_request_async(
+                call(
+                    "tools/call",
+                    json!({"name": "symbiosis_observe", "arguments": {}}),
+                ),
+                1_000,
+            )
+            .await
+            .expect("obs");
+        let sc = &obs.result.unwrap()["structuredContent"];
+        assert_eq!(sc["active_app_name"], "Firefox");
+        assert_eq!(sc["masked_password_boxes"], 1);
+        assert_eq!(sc["controls"].as_array().unwrap().len(), 1);
+        let token = sc["observe_token"].as_str().unwrap().to_owned();
+
+        // 2. Live propose_action grounds "Search Docs" and executes on FakeDesktop!
+        let click_action = Action {
+            id: "mcp-click-1".to_owned(),
+            kind: ActionKind::Click,
+            target: Some(TargetRef {
+                window_id: "win-browser".to_owned(),
+                app_name: "Firefox".to_owned(),
+                domain: None,
+                control_id: None,
+                label: Some("Search Docs".to_owned()),
+                bounds: None,
+                is_password_field: false,
+            }),
+            payload: None,
+            origin: Origin::UntrustedTool,
+            semantic_tags: vec![],
+        };
+        let exec = srv
+            .handle_request_async(
+                call(
+                    "tools/call",
+                    json!({
+                        "name": "symbiosis_propose_action",
+                        "arguments": {
+                            "observe_token": token,
+                            "action": click_action
+                        }
+                    }),
+                ),
+                2_000,
+            )
+            .await
+            .expect("exec");
+        let exec_sc = &exec.result.unwrap()["structuredContent"];
+        assert_eq!(exec_sc["status"], "executed");
+        assert_eq!(desktop.executed_actions().len(), 1);
+        assert_eq!(
+            desktop.executed_actions()[0]
+                .target
+                .as_ref()
+                .and_then(|t| t.control_id.as_deref()),
+            Some("btn-search")
+        );
+
+        // 3. Live stop releases owned inputs on DesktopDriver!
+        let stop = srv
+            .handle_request_async(
+                call(
+                    "tools/call",
+                    json!({"name": "symbiosis_stop", "arguments": {}}),
+                ),
+                3_000,
+            )
+            .await
+            .expect("stop");
+        assert_eq!(
+            stop.result.unwrap()["structuredContent"]["inputs_released"],
+            true
+        );
+        assert_eq!(desktop.released_count(), 1);
     }
 }

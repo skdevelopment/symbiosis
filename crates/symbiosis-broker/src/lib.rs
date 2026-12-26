@@ -3,6 +3,10 @@
 //! `0600` `bridge.json` discovery, and loopback HTTP/WebSocket/SSE API serving.
 
 pub mod bridge;
+pub mod engine;
+pub mod grounding;
+pub mod instant;
+pub mod recipes;
 
 use std::io;
 use std::net::SocketAddr;
@@ -30,6 +34,21 @@ use thiserror::Error;
 pub use bridge::{
     BridgeDiscoveryGuard, build_discovery, default_bridge_path, default_config_dir,
     generate_bearer_token, read_bridge_discovery, write_bridge_discovery,
+};
+pub use engine::{
+    ApprovalDelivery, ApprovalProvider, DirectActionResult, IpcApprovalProvider,
+    LATENCY_LEDGER_STAGE_COUNT, LatencyLedger, Orchestrator, OrchestratorConfig, ProgressGuard,
+    RepeatGuard, TurnInput, TurnOutcome, TurnReplayRecord, TurnReport,
+};
+pub use grounding::{
+    COORD_SNAP_WIDTH_RATIO, DEFAULT_GROUNDING_CACHE_CAPACITY, GroundingCache, GroundingError,
+    GroundingFunnel, GroundingRequest, GroundingResult, GroundingTier, LabelPolarity,
+    MAX_DECIDER_CHOICE_CANDIDATES, detect_label_polarity, fuzzy_label_score, has_negation_parity,
+};
+pub use instant::{InstantCommand, InstantMatch, InstantMatcher};
+pub use recipes::{
+    AxRecipe, DEFAULT_MAX_RECIPE_DRIFTS, DEFAULT_RECIPE_CAPACITY, RecipeDriftError, RecipeKey,
+    RecipeReplayOutcome, RecipeStep, RecipeStore,
 };
 
 /// Configuration for the Symbiosis broker daemon.
@@ -141,7 +160,7 @@ impl<D: DesktopDriver> Broker<D> {
             memory_gate: MemoryProvenanceGate::new(),
             decider,
             voice_guard: VoiceGuard::new(),
-            overlay: SoftwareOverlayBackend::default(),
+            overlay: SoftwareOverlayBackend::new(1920, 1080),
             providers: builtin_provider_catalog(),
             runtime,
         }
@@ -149,6 +168,18 @@ impl<D: DesktopDriver> Broker<D> {
 
     pub fn runtime(&self) -> &Arc<BrokerRuntimeState> {
         &self.runtime
+    }
+
+    /// Creates a live [`Orchestrator`] sharing this broker's [`DesktopDriver`] and
+    /// [`BrokerRuntimeState`] so all turn telemetry streams directly over the broker's
+    /// WebSocket/SSE API.
+    pub fn build_orchestrator(&self) -> Orchestrator<D> {
+        let cfg = OrchestratorConfig {
+            mode: self.config.mode,
+            commit_cooldown_ms: self.config.commit_cooldown_ms,
+            ..OrchestratorConfig::default()
+        };
+        Orchestrator::with_runtime(cfg, Arc::clone(&self.driver), Arc::clone(&self.runtime))
     }
 
     pub fn provider_catalog(&self) -> &[ProviderProfile] {

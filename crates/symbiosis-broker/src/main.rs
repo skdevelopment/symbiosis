@@ -5,7 +5,7 @@ use clap::Parser;
 use symbiosis_broker::{
     Broker, BrokerConfig, default_bridge_path, default_config_dir, generate_bearer_token,
 };
-use symbiosis_os::FakeDesktop;
+use symbiosis_os::{FakeDesktop, create_native_driver};
 use symbiosis_policy::SecretString;
 use symbiosis_protocol::Mode;
 
@@ -32,6 +32,10 @@ struct Cli {
     /// Path to write the `0600` `bridge.json` discovery file.
     #[arg(long)]
     bridge_file: Option<PathBuf>,
+
+    /// Run with an in-memory `FakeDesktop` instead of connecting to the native host OS driver.
+    #[arg(long)]
+    fake_desktop: bool,
 }
 
 #[tokio::main]
@@ -58,6 +62,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let bridge_path = cli.bridge_file.unwrap_or_else(default_bridge_path);
 
+    if !cli.fake_desktop {
+        match create_native_driver() {
+            Ok(native) => {
+                let broker =
+                    Broker::with_config_dir(config, Arc::new(native), Some(config_dir.clone()));
+                let bound = broker
+                    .bind_loopback_server(Some(bridge_path.clone()))
+                    .await?;
+                tracing::info!(
+                    addr = %bound.addr,
+                    bridge_file = %bridge_path.display(),
+                    config_dir = %config_dir.display(),
+                    driver = "native",
+                    "starting symbiosis-broker loopback API (127.0.0.1-only)"
+                );
+                bound.serve().await?;
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "native desktop driver unavailable; falling back to FakeDesktop mode"
+                );
+            }
+        }
+    }
+
     let broker = Broker::with_config_dir(
         config,
         Arc::new(FakeDesktop::default()),
@@ -71,6 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr = %bound.addr,
         bridge_file = %bridge_path.display(),
         config_dir = %config_dir.display(),
+        driver = "fake_desktop",
         "starting symbiosis-broker loopback API (127.0.0.1-only)"
     );
     bound.serve().await?;

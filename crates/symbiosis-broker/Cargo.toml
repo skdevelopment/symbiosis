@@ -12,11 +12,14 @@ description = "Core Symbiosis broker daemon wiring policy, System-1 decider, pro
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
+futures-util = "0.3"
 getrandom = "0.3"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 symbiosis-api.workspace = true
 symbiosis-approval.workspace = true
 symbiosis-audio.workspace = true
@@ -30,9 +33,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-futures-util = "0.3"
 http.workspace = true
 tokio-tungstenite = "0.29"
 tower.workspace = true
