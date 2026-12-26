@@ -310,6 +310,62 @@ impl ApprovalPillMachine {
     }
 }
 
+/// Verified physical user interaction payload submitted from the isolated confirmation popup
+/// (such as the capture-excluded Tauri `#approval` window) to [`sign_approval_attestation`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalApprovalInput {
+    pub challenge: ApprovalChallenge,
+    pub shown_at_ms: u64,
+    pub decided_at_ms: u64,
+    pub approved: bool,
+    pub scrolled_to_end: bool,
+    pub via_f8: bool,
+    pub physical_press_release: bool,
+}
+
+/// Drives [`ApprovalPillMachine`] with a physical user interaction and signs the resulting
+/// [`ApprovalAttestation`] using `secret` (HMAC-SHA256).
+///
+/// Enforces every anti-clickjacking invariant:
+/// - `350 ms` minimum post-show arming dwell for approvals
+/// - Mandatory scroll-to-bottom on overflowing/multiline summaries
+/// - Hardware `F8` 2FA when `challenge.require_f8_2fa` is set
+/// - Fresh physical pointer press-release (or armed `F8` hardware confirmation)
+/// - Immediate denial on reject (`approved = false`) and hard denial on expiration
+pub fn sign_approval_attestation(
+    input: &PhysicalApprovalInput,
+    secret: &IpcSecretKey,
+) -> Result<SignedApprovalEnvelope, PillError> {
+    let mut machine = ApprovalPillMachine::new(input.challenge.clone(), input.shown_at_ms);
+    machine.record_scroll_progress(input.scrolled_to_end);
+
+    let attestation = if input.approved {
+        if !input.physical_press_release && !input.via_f8 {
+            return Err(PillError::MissingFreshPress);
+        }
+        if input.via_f8 {
+            let _ = machine.handle_key(ApprovalKey::F8, input.decided_at_ms)?;
+        }
+        machine.handle_confirm_press(input.decided_at_ms)?;
+        machine.handle_confirm_release(input.decided_at_ms)?
+    } else {
+        machine
+            .handle_key(ApprovalKey::Escape, input.decided_at_ms)?
+            .ok_or(PillError::AlreadySettled)?
+    };
+
+    let signature_hex = secret.sign_attestation(&attestation);
+    Ok(SignedApprovalEnvelope {
+        attestation,
+        signature_hex,
+        visual_style: ApprovalVisualStyle::default(),
+        capture_exclusion: ApprovalCaptureExclusion::host_enforced(),
+        rendered_frame_count: 1,
+        blocked_attempts: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use symbiosis_protocol::{ChallengeNonce, FrameSignature, Rect};
@@ -416,5 +472,133 @@ mod tests {
         let decoded: SelfCheckReport =
             serde_json::from_str(&encoded).expect("deserialize self-check JSON");
         assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn sign_approval_attestation_rejects_incomplete_physical_proofs() {
+        let secret = IpcSecretKey::from_bytes([0x5a; 32]);
+        let challenge = sample_challenge(true, true);
+
+        // Sub-350ms dwell is rejected.
+        let too_fast = PhysicalApprovalInput {
+            challenge: challenge.clone(),
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_200,
+            approved: true,
+            scrolled_to_end: true,
+            via_f8: true,
+            physical_press_release: true,
+        };
+        assert!(matches!(
+            sign_approval_attestation(&too_fast, &secret),
+            Err(PillError::NotArmedYet {
+                elapsed_ms: 200,
+                required_ms: 350
+            })
+        ));
+
+        // Unscrolled overflowing payload is rejected.
+        let unscrolled = PhysicalApprovalInput {
+            challenge: challenge.clone(),
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_500,
+            approved: true,
+            scrolled_to_end: false,
+            via_f8: true,
+            physical_press_release: true,
+        };
+        assert_eq!(
+            sign_approval_attestation(&unscrolled, &secret),
+            Err(PillError::ScrollRequired)
+        );
+
+        // Missing F8 2FA when required is rejected.
+        let no_f8 = PhysicalApprovalInput {
+            challenge,
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_500,
+            approved: true,
+            scrolled_to_end: true,
+            via_f8: false,
+            physical_press_release: true,
+        };
+        assert_eq!(
+            sign_approval_attestation(&no_f8, &secret),
+            Err(PillError::F8TwoFactorRequired)
+        );
+
+        // Missing physical press-release (and not via_f8) is rejected.
+        let no_press = PhysicalApprovalInput {
+            challenge: sample_challenge(false, false),
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_500,
+            approved: true,
+            scrolled_to_end: true,
+            via_f8: false,
+            physical_press_release: false,
+        };
+        assert_eq!(
+            sign_approval_attestation(&no_press, &secret),
+            Err(PillError::MissingFreshPress)
+        );
+    }
+
+    #[test]
+    fn sign_approval_attestation_signs_valid_approval_deny_and_timeout() {
+        let secret = IpcSecretKey::from_bytes([0x5a; 32]);
+        let challenge = sample_challenge(true, true);
+
+        // Valid armed + scrolled + F8 approval produces a cryptographically verifiable envelope.
+        let valid = PhysicalApprovalInput {
+            challenge: challenge.clone(),
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_450,
+            approved: true,
+            scrolled_to_end: true,
+            via_f8: true,
+            physical_press_release: true,
+        };
+        let envelope = sign_approval_attestation(&valid, &secret).expect("signed approval");
+        assert!(envelope.attestation.approved);
+        assert_eq!(envelope.attestation.dwell_ms, 450);
+        assert!(envelope.attestation.f8_2fa_verified);
+        assert!(envelope.attestation.physical_press_release);
+        assert!(envelope.capture_exclusion.is_enforced());
+        assert!(
+            secret.verify_attestation_signature(&envelope.attestation, &envelope.signature_hex)
+        );
+
+        // Denials succeed immediately even before 350ms dwell.
+        let deny = PhysicalApprovalInput {
+            challenge: challenge.clone(),
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_050,
+            approved: false,
+            scrolled_to_end: false,
+            via_f8: false,
+            physical_press_release: false,
+        };
+        let denied = sign_approval_attestation(&deny, &secret).expect("signed denial");
+        assert!(!denied.attestation.approved);
+        assert!(!denied.attestation.timed_out);
+        assert!(secret.verify_attestation_signature(&denied.attestation, &denied.signature_hex));
+
+        // Expired challenge ALWAYS produces a signed denial (timed_out = true), never approval.
+        let expired = PhysicalApprovalInput {
+            challenge,
+            shown_at_ms: 1_000,
+            decided_at_ms: 15_000,
+            approved: true,
+            scrolled_to_end: true,
+            via_f8: true,
+            physical_press_release: true,
+        };
+        let timed_out_env = sign_approval_attestation(&expired, &secret).expect("signed timeout");
+        assert!(!timed_out_env.attestation.approved);
+        assert!(timed_out_env.attestation.timed_out);
+        assert!(secret.verify_attestation_signature(
+            &timed_out_env.attestation,
+            &timed_out_env.signature_hex
+        ));
     }
 }

@@ -684,4 +684,51 @@ mod tests {
         coord.sync_scene(&mut scene).expect("sync scene fallback");
         assert!(scene.dynamic_island.is_some());
     }
+
+    #[test]
+    fn sanitizes_invalid_hidpi_scales_and_renders_16_bar_live_waveform() {
+        assert!((sanitize_scale_factor(f32::NAN) - 1.0).abs() < f32::EPSILON);
+        assert!((sanitize_scale_factor(f32::INFINITY) - 1.0).abs() < f32::EPSILON);
+        assert!((sanitize_scale_factor(-2.0) - 1.0).abs() < f32::EPSILON);
+        assert!((sanitize_scale_factor(0.1) - 0.5).abs() < f32::EPSILON);
+        assert!((sanitize_scale_factor(8.0) - 4.0).abs() < f32::EPSILON);
+
+        let theme = ThemeSpec::from_preset(ThemePreset::Midnight);
+        let state_16_quiet = DynamicIslandState {
+            waveform_bars: vec![12; 16],
+            voice_active: true,
+            status_text: "Listening...".to_owned(),
+            ..DynamicIslandState::default()
+        };
+        let state_16_active = DynamicIslandState {
+            waveform_bars: vec![
+                22, 48, 76, 94, 82, 60, 91, 70, 54, 88, 96, 64, 42, 78, 52, 26,
+            ],
+            voice_active: true,
+            status_text: "Heard: scroll down".to_owned(),
+            ..DynamicIslandState::default()
+        };
+
+        let quiet = render_dynamic_island_frame_hidpi(520, 92, 1.25, &state_16_quiet, &theme)
+            .expect("16-bar quiet HiDPI 1.25x render");
+        let active = render_dynamic_island_frame_hidpi(520, 92, 1.25, &state_16_active, &theme)
+            .expect("16-bar active HiDPI 1.25x render");
+        assert_eq!(quiet.width, 650);
+        assert_eq!(quiet.height, 115);
+        assert_ne!(quiet.rgba_premul, active.rgba_premul);
+
+        // Coordinator rejects malformed themes without corrupting active revision or preset.
+        let mut coord = IslandSyncCoordinator::new(2560, 1440, 2.0, theme).expect("init coord");
+        let before_rev = coord.revision();
+        let mut invalid_theme = ThemeSpec::from_preset(ThemePreset::Solar);
+        invalid_theme.surface_hex = "invalid".to_owned();
+        assert_eq!(
+            coord.apply_theme(invalid_theme),
+            Err(OverlayError::InvalidThemeSpec)
+        );
+        assert_eq!(coord.revision(), before_rev);
+        let updated = coord.apply_island_state(state_16_active);
+        assert_eq!(updated.revision, before_rev + 1);
+        assert_eq!(updated.island_state.waveform_bars.len(), 16);
+    }
 }

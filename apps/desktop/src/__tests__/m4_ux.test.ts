@@ -1,0 +1,321 @@
+import { describe, expect, it } from "vitest";
+import {
+  APPROVAL_MIN_DWELL_MS,
+  canUnlockApproval,
+  computeArmingState,
+  evaluateApprovalKeyDown,
+} from "../components/ApprovalPopupWindow";
+import { deriveIslandTalkStatus } from "../components/DynamicIslandWindow";
+import {
+  canActivateAccount,
+  formatSavedSecretBadge,
+} from "../components/ProvidersPanel";
+import {
+  LOCKED_SAFETY_CATEGORIES,
+  SAFETY_MODES,
+  applySafetyModeSelection,
+} from "../components/SafetyApprovalsPanel";
+import {
+  VOICE_ENGINE_OPTIONS,
+  VOICE_TRIGGER_OPTIONS,
+  resolveVoiceEngineOption,
+} from "../components/VoicePanel";
+import { BrokerClient } from "../lib/brokerClient";
+import { normalizeWaveform16 } from "../lib/useMicAnalyser";
+import type { DetectedProviderAccount } from "../types";
+
+describe("ApprovalPopupWindow Security State Machine (350ms Dwell, Scroll, F8, Enter/Space Block)", () => {
+  it("locks Allow Once during the first 350ms and unlocks once armed and scrolled", () => {
+    expect(APPROVAL_MIN_DWELL_MS).toBe(350);
+
+    const atStart = computeArmingState(10_000, 10_000);
+    expect(atStart.isArmed).toBe(false);
+    expect(atStart.remainingMs).toBe(350);
+    expect(atStart.progressPct).toBe(0);
+
+    const mid = computeArmingState(10_000, 10_175);
+    expect(mid.isArmed).toBe(false);
+    expect(mid.remainingMs).toBe(175);
+    expect(mid.progressPct).toBe(50);
+
+    const armed = computeArmingState(10_000, 10_350);
+    expect(armed.isArmed).toBe(true);
+    expect(armed.remainingMs).toBe(0);
+    expect(armed.progressPct).toBe(100);
+
+    // Blocked while arming
+    expect(
+      canUnlockApproval({
+        isArmed: false,
+        requiresScroll: false,
+        scrolledToEnd: true,
+        expired: false,
+      })
+    ).toBe(false);
+
+    // Blocked while overflowing payload is unscrolled
+    expect(
+      canUnlockApproval({
+        isArmed: true,
+        requiresScroll: true,
+        scrolledToEnd: false,
+        expired: false,
+      })
+    ).toBe(false);
+
+    // Blocked once expired (timeouts always deny)
+    expect(
+      canUnlockApproval({
+        isArmed: true,
+        requiresScroll: false,
+        scrolledToEnd: true,
+        expired: true,
+      })
+    ).toBe(false);
+
+    // Unlocked once armed, scrolled, and unexpired
+    expect(
+      canUnlockApproval({
+        isArmed: true,
+        requiresScroll: true,
+        scrolledToEnd: true,
+        expired: false,
+      })
+    ).toBe(true);
+  });
+
+  it("explicitly blocks Enter and Space, denies immediately on Escape, and approves on armed F8", () => {
+    for (const blockedKey of ["Enter", " ", "Spacebar"]) {
+      const outcome = evaluateApprovalKeyDown({
+        key: blockedKey,
+        isArmed: true,
+        requiresScroll: false,
+        scrolledToEnd: true,
+        expired: false,
+      });
+      expect(outcome.action).toBe("blocked_enter_space");
+    }
+
+    // Escape denies immediately even before 350ms arming or scrolling
+    expect(
+      evaluateApprovalKeyDown({
+        key: "Escape",
+        isArmed: false,
+        requiresScroll: true,
+        scrolledToEnd: false,
+        expired: false,
+      })
+    ).toEqual({ action: "deny" });
+
+    // F8 blocked before arming
+    expect(
+      evaluateApprovalKeyDown({
+        key: "F8",
+        isArmed: false,
+        requiresScroll: false,
+        scrolledToEnd: true,
+        expired: false,
+      }).action
+    ).toBe("blocked_arming");
+
+    // F8 blocked before scrolling overflowing payload
+    expect(
+      evaluateApprovalKeyDown({
+        key: "F8",
+        isArmed: true,
+        requiresScroll: true,
+        scrolledToEnd: false,
+        expired: false,
+      }).action
+    ).toBe("blocked_scroll");
+
+    // F8 confirms once armed and scrolled
+    expect(
+      evaluateApprovalKeyDown({
+        key: "F8",
+        isArmed: true,
+        requiresScroll: true,
+        scrolledToEnd: true,
+        expired: false,
+      })
+    ).toEqual({ action: "approve_f8" });
+  });
+
+  it("enforces 350ms dwell and supports Allow Once, F8, and Deny via BrokerClient", async () => {
+    const client = new BrokerClient();
+    const testChallenge = await client.triggerTestApproval("PAY");
+    expect(testChallenge.category).toBe("PAY");
+    expect(testChallenge.is_test).toBe(true);
+
+    // Sub-350ms approval rejected
+    await expect(
+      client.resolveApprovalPhysical(testChallenge.challenge_id, true, 120, false, true)
+    ).rejects.toThrow(/arming dwell not yet met/);
+
+    // Armed F8 approval succeeds
+    const approved = await client.resolveApprovalPhysical(
+      testChallenge.challenge_id,
+      true,
+      410,
+      true,
+      true
+    );
+    expect(approved.approved).toBe(true);
+    expect(approved.via_f8).toBe(true);
+    expect(approved.dwell_ms).toBe(410);
+
+    // Deny succeeds immediately before 350ms
+    const deleteChallenge = await client.triggerTestApproval("DELETE");
+    const denied = await client.resolveApprovalPhysical(
+      deleteChallenge.challenge_id,
+      false,
+      45,
+      false,
+      false
+    );
+    expect(denied.approved).toBe(false);
+    expect(denied.timed_out).toBe(false);
+  });
+});
+
+describe("SafetyApprovalsPanel Hands-Free Auto Mode & Locked Invariants", () => {
+  it("exposes all four interactive modes and locks Delete, Pay, Shell, and Credentials", async () => {
+    expect(SAFETY_MODES.map((m) => m.id)).toEqual([
+      "hands_free_auto",
+      "confirm_risky",
+      "assist",
+      "observe",
+    ]);
+    expect(LOCKED_SAFETY_CATEGORIES.map((c) => c.id)).toEqual([
+      "delete",
+      "pay",
+      "shell",
+      "credentials",
+    ]);
+
+    const client = new BrokerClient();
+    const initial = await client.getSafetySettings();
+    expect(initial.mode).toBe("hands_free_auto");
+    expect(initial.locked_protections).toEqual({
+      delete: true,
+      pay: true,
+      shell: true,
+      credentials: true,
+    });
+
+    const switched = applySafetyModeSelection(initial, "confirm_risky");
+    expect(switched.mode).toBe("confirm_risky");
+    expect(switched.locked_protections).toEqual({
+      delete: true,
+      pay: true,
+      shell: true,
+      credentials: true,
+    });
+
+    const updated = await client.updateSafetySettings({
+      mode: "hands_free_auto",
+      confirm_outbound_messages: true,
+      confirm_new_recipients: false,
+      confirm_system_settings: true,
+    });
+    expect(updated.mode).toBe("hands_free_auto");
+    expect(updated.confirm_outbound_messages).toBe(true);
+    expect(updated.confirm_new_recipients).toBe(false);
+    expect(updated.confirm_system_settings).toBe(true);
+    expect(updated.locked_protections.delete).toBe(true);
+    expect(updated.locked_protections.pay).toBe(true);
+    expect(updated.locked_protections.shell).toBe(true);
+    expect(updated.locked_protections.credentials).toBe(true);
+  });
+});
+
+describe("ProvidersPanel Existing Accounts & Masked OS Keychain Secrets", () => {
+  it("activates detected provider accounts in 1 click and enforces explicit ToS opt-in for Claude", async () => {
+    const client = new BrokerClient();
+    const initial = await client.listProviderAccounts();
+    expect(initial.accounts.map((a) => a.id)).toEqual([
+      "antigravity",
+      "codex",
+      "acp",
+      "claude",
+    ]);
+
+    const codexActivated = await client.selectProviderAccount("codex");
+    expect(codexActivated.active_account_id).toBe("codex");
+    expect(codexActivated.accounts.find((a) => a.id === "codex")?.active).toBe(true);
+
+    const claudeAccount = initial.accounts.find(
+      (a) => a.id === "claude"
+    ) as DetectedProviderAccount;
+    expect(canActivateAccount(claudeAccount, false)).toBe(false);
+    expect(canActivateAccount(claudeAccount, true)).toBe(true);
+
+    await expect(client.selectProviderAccount("claude", false)).rejects.toThrow(
+      /ToS opt-in/i
+    );
+    const claudeActivated = await client.selectProviderAccount("claude", true);
+    expect(claudeActivated.active_account_id).toBe("claude");
+  });
+
+  it("saves BYOK API keys returning only a masked preview and never plaintext", async () => {
+    const client = new BrokerClient();
+    const rawSecret = "AIzaSy-Example-VerySecretKey-9482";
+    const saved = await client.saveProviderSecret("gemini", rawSecret);
+
+    expect(saved.saved).toBe(true);
+    expect(saved.provider).toBe("gemini");
+    expect(saved.masked).toBe("••••9482");
+    expect(saved.masked).not.toContain("VerySecretKey");
+    expect(formatSavedSecretBadge(saved.masked)).toBe("Saved ••••9482");
+  });
+});
+
+describe("VoicePanel Engine Switcher, Trigger Modes & Dynamic Island Talk UX", () => {
+  it("switches smoothly between Local Whisper, Gemini Live, and OpenAI Realtime + trigger modes", async () => {
+    expect(VOICE_ENGINE_OPTIONS.map((v) => v.id)).toEqual([
+      "local_whisper",
+      "gemini_live",
+      "openai_realtime",
+    ]);
+    expect(VOICE_TRIGGER_OPTIONS.map((t) => t.id)).toEqual([
+      "push_to_talk",
+      "hands_free_vad",
+    ]);
+    expect(resolveVoiceEngineOption("gemini_live").title).toBe("Gemini Live");
+
+    const client = new BrokerClient();
+    const live = await client.setVoiceMode("gemini_live", "hands_free_vad");
+    expect(live.voice_mode).toBe("gemini_live");
+    expect(live.trigger_mode).toBe("hands_free_vad");
+
+    const realtime = await client.setVoiceMode("openai_realtime", "push_to_talk");
+    expect(realtime.voice_mode).toBe("openai_realtime");
+    expect(realtime.trigger_mode).toBe("push_to_talk");
+
+    const backLocal = await client.voiceStart("local_whisper", "hands_free_vad");
+    expect(backLocal.listening).toBe(true);
+    expect(backLocal.voice_mode).toBe("local_whisper");
+
+    const stopped = await client.voiceStop();
+    expect(stopped.listening).toBe(false);
+  });
+
+  it("produces clear Talk & Act status copy and normalizes 16-bar mic waveforms", () => {
+    expect(deriveIslandTalkStatus({ activity: "idle" })).toBe(
+      "Click mic or press Alt+Space to talk"
+    );
+    expect(deriveIslandTalkStatus({ activity: "listening" })).toBe("Listening...");
+    expect(
+      deriveIslandTalkStatus({ activity: "listening", lastTranscript: "scroll down" })
+    ).toBe("Heard: scroll down");
+    expect(deriveIslandTalkStatus({ activity: "acting" })).toBe("Acting...");
+    expect(deriveIslandTalkStatus({ activity: "confirm" })).toBe("Approval needed");
+
+    const normalized = normalizeWaveform16([20, 60, 100, 40]);
+    expect(normalized).toHaveLength(16);
+    for (const bar of normalized) {
+      expect(bar).toBeGreaterThanOrEqual(8);
+      expect(bar).toBeLessThanOrEqual(100);
+    }
+  });
+});

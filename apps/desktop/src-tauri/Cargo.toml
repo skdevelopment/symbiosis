@@ -20,6 +20,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+symbiosis-approval = { path = "../../../crates/symbiosis-approval" }
+symbiosis-protocol = { path = "../../../crates/symbiosis-protocol" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

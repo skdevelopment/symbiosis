@@ -18,6 +18,7 @@ interface FloatingIslandPreviewProps {
 }
 
 const MODE_LABELS: Record<OperatingMode, string> = {
+  hands_free_auto: "Hands-Free Auto",
   observe: "Dry-Run",
   assist: "Guide",
   confirm_risky: "Confirm Risky",

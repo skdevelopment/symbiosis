@@ -12,6 +12,7 @@ use crate::broker_bridge;
 pub const MENU_OPEN_STUDIO: &str = "open_studio";
 pub const MENU_TOGGLE_ISLAND: &str = "toggle_island";
 pub const MENU_EMERGENCY_STOP: &str = "emergency_stop";
+pub const MENU_MODE_HANDS_FREE_AUTO: &str = "mode_hands_free_auto";
 pub const MENU_MODE_CONFIRM_RISKY: &str = "mode_confirm_risky";
 pub const MENU_MODE_GUIDE: &str = "mode_guide";
 pub const MENU_MODE_DRY_RUN: &str = "mode_dry_run";
@@ -85,10 +86,17 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         None::<&str>,
     )?;
 
+    let mode_hands_free = MenuItem::with_id(
+        app,
+        MENU_MODE_HANDS_FREE_AUTO,
+        "Hands-Free Auto (Recommended)",
+        true,
+        None::<&str>,
+    )?;
     let mode_confirm = MenuItem::with_id(
         app,
         MENU_MODE_CONFIRM_RISKY,
-        "Confirm Risky (Default)",
+        "Confirm Risky",
         true,
         None::<&str>,
     )?;
@@ -108,9 +116,9 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     )?;
     let mode_submenu = Submenu::with_items(
         app,
-        "Mode: Confirm Risky / Guide / Dry-Run",
+        "Mode: Hands-Free Auto / Confirm Risky / Guide / Dry-Run",
         true,
-        &[&mode_confirm, &mode_guide, &mode_dry_run],
+        &[&mode_hands_free, &mode_confirm, &mode_guide, &mode_dry_run],
     )?;
 
     let separator_top = PredefinedMenuItem::separator(app)?;
@@ -169,6 +177,7 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
             let _ = app.emit("symbiosis:emergency-stop", true);
             let _ = broker_bridge::trigger_broker_emergency_stop();
         }
+        MENU_MODE_HANDS_FREE_AUTO => update_operating_mode(app, "hands_free_auto"),
         MENU_MODE_CONFIRM_RISKY => update_operating_mode(app, "confirm_risky"),
         MENU_MODE_GUIDE => update_operating_mode(app, "assist"),
         MENU_MODE_DRY_RUN => update_operating_mode(app, "observe"),
@@ -191,9 +200,13 @@ fn update_operating_mode(app: &AppHandle, mode: &str) {
     let _ = app.emit("symbiosis:mode-changed", mode);
 }
 
-/// Intercepts window close on `studio` so closing the console hides it to the system tray
-/// rather than terminating the active background session.
+/// Intercepts window close on `studio` (hide-to-tray) and `approval` (hide without destroying).
 pub fn handle_window_close_requested(window: &Window, api: &CloseRequestApi) {
+    if window.label() == "approval" {
+        api.prevent_close();
+        let _ = window.hide();
+        return;
+    }
     if window.label() != "studio" {
         return;
     }

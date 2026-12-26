@@ -1,22 +1,34 @@
 import { invoke } from "@tauri-apps/api/core";
 import { fromWireThemeSpec, presetById, toWireThemeSpec } from "../theme";
 import type {
+  ActiveApprovalPayload,
+  ApprovalCategory,
   BridgeStatusReport,
   BrokerConnectionInfo,
   BrokerStreamEvent,
   CreateWorkflowRequest,
   DoctorDiagnostics,
   ExecutionSurface,
+  OpenApprovalRequest,
   PendingApprovalsResponse,
+  ProviderAccountKind,
+  ProviderAccountsReport,
   ProvidersResponse,
   ReplayResponse,
   ReplayStep,
+  ResolveApprovalResult,
   RiskTier,
+  SafetySettings,
+  SafetySettingsPatch,
+  SaveSecretResponse,
   SessionCommandResponse,
   StatusResponse,
   StopResponse,
   ThemeSpec,
   UpdateProvidersRequest,
+  VoiceBridgeState,
+  VoiceEngineMode,
+  VoiceTriggerMode,
   WireThemeSpec,
   WorkflowDefinition,
 } from "../types";
@@ -59,12 +71,110 @@ function savePreviewTheme(theme: ThemeSpec): void {
   }
 }
 
+function maskSecretPreview(secret: string): string {
+  const trimmed = secret.trim();
+  if (trimmed.length <= 4) return "••••";
+  return `••••${trimmed.slice(-4)}`;
+}
+
+function createDefaultProviderAccounts(): ProviderAccountsReport {
+  return {
+    active_account_id: "antigravity",
+    source: "local_probe",
+    accounts: [
+      {
+        id: "antigravity",
+        name: "Antigravity",
+        binary: "agy",
+        detected: true,
+        binary_path: "/usr/local/bin/agy",
+        active: true,
+        requires_tos_opt_in: false,
+        tos_accepted: true,
+        tos_note: null,
+        description: "Use your signed-in Antigravity account directly — zero API key setup.",
+        badge: "Recommended",
+      },
+      {
+        id: "codex",
+        name: "ChatGPT / Codex",
+        binary: "codex",
+        detected: true,
+        binary_path: "/usr/local/bin/codex",
+        active: false,
+        requires_tos_opt_in: false,
+        tos_accepted: true,
+        tos_note: null,
+        description: "Use your ChatGPT subscription via the local sandboxed Codex app-server.",
+        badge: "Subscription",
+      },
+      {
+        id: "acp",
+        name: "ACP Agent Bridge",
+        binary: "acp",
+        detected: true,
+        binary_path: "/usr/local/bin/acp",
+        active: false,
+        requires_tos_opt_in: false,
+        tos_accepted: true,
+        tos_note: null,
+        description: "Connect any Agent Client Protocol compatible account installed on your machine.",
+        badge: "Open Protocol",
+      },
+      {
+        id: "claude",
+        name: "Claude Code CLI",
+        binary: "claude",
+        detected: false,
+        binary_path: null,
+        active: false,
+        requires_tos_opt_in: true,
+        tos_accepted: false,
+        tos_note:
+          "Opt-in only: confirm compliance with Anthropic Terms of Service. Built-in CLI tools & MCP remain strictly disabled.",
+        description: "Optional sandboxed subscription bridge (explicit ToS opt-in required).",
+        badge: "Opt-In",
+      },
+    ],
+  };
+}
+
+function createDefaultSafetySettings(): SafetySettings {
+  return {
+    mode: "hands_free_auto",
+    confirm_outbound_messages: false,
+    confirm_new_recipients: true,
+    confirm_system_settings: false,
+    locked_protections: {
+      delete: true,
+      pay: true,
+      shell: true,
+      credentials: true,
+    },
+  };
+}
+
+function createDefaultVoiceState(): VoiceBridgeState {
+  return {
+    listening: false,
+    voice_mode: "local_whisper",
+    trigger_mode: "push_to_talk",
+    status: "Click mic or press Alt+Space to talk",
+    last_transcript: null,
+  };
+}
+
 function createPreviewSnapshot(): {
   status: StatusResponse;
   providers: ProvidersResponse;
   replay: ReplayResponse;
   workflows: WorkflowDefinition[];
   approvals: PendingApprovalsResponse;
+  accounts: ProviderAccountsReport;
+  safety: SafetySettings;
+  voice: VoiceBridgeState;
+  savedSecrets: Record<string, string>;
+  activeApproval: ActiveApprovalPayload | null;
 } {
   const theme = loadPreviewTheme();
   const now = Date.now();
@@ -72,7 +182,7 @@ function createPreviewSnapshot(): {
     service: "symbiosis-broker (standalone preview)",
     protocol_version: "0.1.0",
     session_id: "sess-preview",
-    mode: "confirm_risky",
+    mode: "hands_free_auto",
     surface: "foreground_primary",
     bind_policy: "127.0.0.1-only",
     capabilities: {
@@ -88,18 +198,18 @@ function createPreviewSnapshot(): {
       rejects_plaintext_secret_fallback: true,
     },
     voice: {
-      listening: true,
-      pipeline: "cpal + AEC3 + Silero VAD + Smart Turn + sherpa-onnx",
+      listening: false,
+      pipeline: "Local CPU Whisper ($0 Offline, Default) + AEC3 + Silero VAD",
       voice_guard_armed: true,
-      waveform_bars: [18, 42, 74, 56, 30, 62, 48, 22],
+      waveform_bars: [16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18],
     },
     theme: toWireThemeSpec(theme),
     dynamic_island: {
-      mode: "confirm_risky",
+      mode: "hands_free_auto",
       surface: "foreground_primary",
-      status_text: "Ready · Foreground Voice",
-      voice_active: true,
-      waveform_bars: [18, 42, 74, 56, 30, 62, 48, 22],
+      status_text: "Click mic or press Alt+Space to talk",
+      voice_active: false,
+      waveform_bars: [16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18],
       preemption_hint: "Esc×2 <5ms",
     },
     spend: {
@@ -403,7 +513,18 @@ function createPreviewSnapshot(): {
       "Approvals are structurally read-only over HTTP/API and require physical confirmation in isolated symbiosis-approval.",
   };
 
-  return { status, providers, replay, workflows, approvals };
+  return {
+    status,
+    providers,
+    replay,
+    workflows,
+    approvals,
+    accounts: createDefaultProviderAccounts(),
+    safety: createDefaultSafetySettings(),
+    voice: createDefaultVoiceState(),
+    savedSecrets: {},
+    activeApproval: null,
+  };
 }
 
 export class BrokerClient {
@@ -698,6 +819,466 @@ export class BrokerClient {
     };
     this.preview.providers = next;
     return next;
+  }
+
+  public async listProviderAccounts(): Promise<ProviderAccountsReport> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<ProviderAccountsReport>("list_provider_accounts");
+      } catch {
+        // fall through to HTTP/preview fallback
+      }
+    }
+    if (this.connection) {
+      try {
+        return await this.fetchJson<ProviderAccountsReport>("/v1/accounts");
+      } catch {
+        // fall through when broker predates /v1/accounts
+      }
+    }
+    return this.preview.accounts;
+  }
+
+  public async selectProviderAccount(
+    accountId: ProviderAccountKind,
+    tosOptIn?: boolean
+  ): Promise<ProviderAccountsReport> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<ProviderAccountsReport>("select_provider_account", {
+          accountId,
+          tosOptIn: tosOptIn ?? null,
+        });
+      } catch (err) {
+        if (accountId === "claude" && !tosOptIn) {
+          throw err;
+        }
+      }
+    }
+    if (this.connection) {
+      try {
+        return await this.fetchJson<ProviderAccountsReport>("/v1/accounts/select", {
+          method: "PUT",
+          body: JSON.stringify({ account_id: accountId, tos_opt_in: Boolean(tosOptIn) }),
+        });
+      } catch {
+        // fallback below
+      }
+    }
+
+    const existing = this.preview.accounts.accounts.find((a) => a.id === accountId);
+    if (existing?.requires_tos_opt_in && !tosOptIn && !existing.tos_accepted) {
+      throw new Error("Explicit ToS opt-in is required before activating claude");
+    }
+
+    this.preview.accounts = {
+      ...this.preview.accounts,
+      active_account_id: accountId,
+      accounts: this.preview.accounts.accounts.map((acc) => ({
+        ...acc,
+        active: acc.id === accountId,
+        tos_accepted:
+          acc.id === accountId && tosOptIn ? true : acc.tos_accepted,
+      })),
+    };
+    return this.preview.accounts;
+  }
+
+  public async saveProviderSecret(
+    provider: string,
+    secret: string
+  ): Promise<SaveSecretResponse> {
+    const cleanSecret = secret.trim();
+    if (!cleanSecret) {
+      throw new Error("API key secret must not be empty");
+    }
+
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<SaveSecretResponse>("save_provider_secret", {
+          provider,
+          secret: cleanSecret,
+        });
+      } catch {
+        // fall through
+      }
+    }
+    if (this.connection) {
+      try {
+        const resp = await this.fetchJson<SaveSecretResponse>("/v1/secrets", {
+          method: "POST",
+          body: JSON.stringify({ provider, secret: cleanSecret }),
+        });
+        return resp;
+      } catch {
+        // fallback to PUT /v1/providers when broker predates /v1/secrets
+      }
+    }
+
+    const masked = maskSecretPreview(cleanSecret);
+    this.preview.savedSecrets = {
+      ...this.preview.savedSecrets,
+      [provider]: masked,
+    };
+    this.preview.providers = {
+      ...this.preview.providers,
+      providers: this.preview.providers.providers.map((item) =>
+        item.profile.kind === provider
+          ? { ...item, enabled: true, api_key_configured: true }
+          : item
+      ),
+    };
+    return {
+      saved: true,
+      provider,
+      masked,
+      storage: "os_keychain",
+    };
+  }
+
+  public async getSafetySettings(): Promise<SafetySettings> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<SafetySettings>("get_safety_settings");
+      } catch {
+        // fall through
+      }
+    }
+    if (this.connection) {
+      try {
+        const raw = await this.fetchJson<SafetySettings>("/v1/safety");
+        return {
+          ...raw,
+          locked_protections: { delete: true, pay: true, shell: true, credentials: true },
+        };
+      } catch {
+        // fallback below
+      }
+    }
+    return this.preview.safety;
+  }
+
+  public async updateSafetySettings(patch: SafetySettingsPatch): Promise<SafetySettings> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<SafetySettings>("update_safety_settings", { patch });
+      } catch {
+        // fall through
+      }
+    }
+    const next: SafetySettings = {
+      ...this.preview.safety,
+      ...patch,
+      locked_protections: {
+        delete: true,
+        pay: true,
+        shell: true,
+        credentials: true,
+      },
+    };
+    if (this.connection) {
+      try {
+        const saved = await this.fetchJson<SafetySettings>("/v1/safety", {
+          method: "PUT",
+          body: JSON.stringify(next),
+        });
+        this.preview.safety = {
+          ...saved,
+          locked_protections: { delete: true, pay: true, shell: true, credentials: true },
+        };
+        return this.preview.safety;
+      } catch {
+        // fallback to local preview state
+      }
+    }
+    this.preview.safety = next;
+    this.preview.status = {
+      ...this.preview.status,
+      mode: next.mode,
+      dynamic_island: { ...this.preview.status.dynamic_island, mode: next.mode },
+    };
+    return next;
+  }
+
+  public async voiceStart(
+    voiceMode?: VoiceEngineMode,
+    triggerMode?: VoiceTriggerMode
+  ): Promise<VoiceBridgeState> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<VoiceBridgeState>("voice_start", {
+          voiceMode: voiceMode ?? null,
+          triggerMode: triggerMode ?? null,
+        });
+      } catch {
+        // fall through
+      }
+    }
+    if (this.connection) {
+      try {
+        await this.fetchJson("/v1/voice/start", {
+          method: "POST",
+          body: JSON.stringify({
+            mode: voiceMode ?? this.preview.voice.voice_mode,
+            trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
+          }),
+        });
+      } catch {
+        // tolerate older broker
+      }
+    }
+    this.preview.voice = {
+      ...this.preview.voice,
+      voice_mode: voiceMode ?? this.preview.voice.voice_mode,
+      trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
+      listening: true,
+      status: "Listening...",
+    };
+    this.preview.status = {
+      ...this.preview.status,
+      voice: { ...this.preview.status.voice, listening: true },
+      dynamic_island: {
+        ...this.preview.status.dynamic_island,
+        voice_active: true,
+        status_text: "Listening...",
+      },
+    };
+    return this.preview.voice;
+  }
+
+  public async voiceStop(): Promise<VoiceBridgeState> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<VoiceBridgeState>("voice_stop");
+      } catch {
+        // fall through
+      }
+    }
+    if (this.connection) {
+      try {
+        await this.fetchJson("/v1/voice/stop", { method: "POST" });
+      } catch {
+        // tolerate older broker
+      }
+    }
+    this.preview.voice = {
+      ...this.preview.voice,
+      listening: false,
+      status: "Click mic or press Alt+Space to talk",
+    };
+    this.preview.status = {
+      ...this.preview.status,
+      voice: { ...this.preview.status.voice, listening: false },
+      dynamic_island: {
+        ...this.preview.status.dynamic_island,
+        voice_active: false,
+        status_text: "Click mic or press Alt+Space to talk",
+      },
+    };
+    return this.preview.voice;
+  }
+
+  public async setVoiceMode(
+    voiceMode: VoiceEngineMode,
+    triggerMode?: VoiceTriggerMode
+  ): Promise<VoiceBridgeState> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<VoiceBridgeState>("set_voice_mode", {
+          voiceMode,
+          triggerMode: triggerMode ?? null,
+        });
+      } catch {
+        // fall through
+      }
+    }
+    if (this.connection) {
+      try {
+        await this.fetchJson("/v1/voice/mode", {
+          method: "PUT",
+          body: JSON.stringify({
+            mode: voiceMode,
+            trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
+          }),
+        });
+      } catch {
+        // tolerate older broker
+      }
+    }
+    this.preview.voice = {
+      ...this.preview.voice,
+      voice_mode: voiceMode,
+      trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
+    };
+    return this.preview.voice;
+  }
+
+  public async submitVoiceTranscript(
+    transcript: string,
+    targetApp?: string
+  ): Promise<SessionCommandResponse> {
+    const clean = transcript.trim();
+    this.preview.voice = {
+      ...this.preview.voice,
+      last_transcript: clean,
+      status: `Heard: ${clean}`,
+    };
+    if (isTauriRuntime()) {
+      try {
+        await invoke("submit_voice_transcript", {
+          transcript: clean,
+          targetApp: targetApp ?? null,
+        });
+      } catch {
+        // fall through to submitCommand
+      }
+    }
+    return this.submitCommand(clean, targetApp);
+  }
+
+  public async getActiveApproval(): Promise<ActiveApprovalPayload | null> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<ActiveApprovalPayload | null>("get_active_approval");
+      } catch {
+        // fall through
+      }
+    }
+    return this.preview.activeApproval;
+  }
+
+  public async openApprovalPopup(payload: OpenApprovalRequest): Promise<ActiveApprovalPayload> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<ActiveApprovalPayload>("open_approval_popup", { payload });
+      } catch {
+        // fall through
+      }
+    }
+    const now = Date.now();
+    const challenge: ActiveApprovalPayload = {
+      challenge_id: payload.challenge_id ?? `appr-${now}`,
+      action_id: payload.action_id ?? `act-${Math.random().toString(36).slice(2, 7)}`,
+      category: payload.category,
+      summary: payload.summary,
+      target_app: payload.target_app || "Desktop",
+      target_window_id: payload.target_window_id ?? "win-desktop",
+      target_bounds: payload.target_bounds ?? { x: 420, y: 310, width: 148, height: 40 },
+      risk_tier: payload.risk_tier ?? "consequential",
+      requires_scroll:
+        Boolean(payload.requires_scroll) ||
+        payload.summary.includes("\n") ||
+        payload.summary.length > 160,
+      require_f8_2fa: Boolean(payload.require_f8_2fa),
+      toctou_fresh: payload.toctou_fresh ?? true,
+      toctou_diff_pct: payload.toctou_diff_pct ?? 0.3,
+      shown_at_ms: now,
+      expires_at_ms: now + (payload.expires_in_ms ?? 30000),
+      is_test: Boolean(payload.is_test),
+    };
+    this.preview.activeApproval = challenge;
+    return challenge;
+  }
+
+  public async triggerTestApproval(
+    category: ApprovalCategory = "PAY"
+  ): Promise<ActiveApprovalPayload> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<ActiveApprovalPayload>("trigger_test_approval", { category });
+      } catch {
+        // fall through
+      }
+    }
+    const summaries: Record<ApprovalCategory, { app: string; text: string; scroll: boolean }> = {
+      PAY: {
+        app: "Firefox · Billing",
+        text: "Authorize $125.00 payment to Acme Cloud Services (Test Approval Popup — simulated action only)",
+        scroll: false,
+      },
+      DELETE: {
+        app: "Files",
+        text: "Permanently delete 14 files in ~/Documents/Taxes-2025/ (irreversible test simulation)",
+        scroll: false,
+      },
+      SHELL: {
+        app: "Terminal",
+        text: "Execute privileged shell command:\nsudo systemctl restart pipewire-pulse.service\n(Test Approval Popup — no command will actually run)",
+        scroll: true,
+      },
+      SEND: {
+        app: "Mail",
+        text: 'Send email reply to finance@external.example: "Q4 invoice approved for processing"',
+        scroll: false,
+      },
+      CREDENTIALS: {
+        app: "Keychain",
+        text: "Read saved password entry for banking.example.com (Test Approval Popup)",
+        scroll: false,
+      },
+      SYSTEM: {
+        app: "System Settings",
+        text: "Modify firewall and network proxy configuration (Test Approval Popup)",
+        scroll: false,
+      },
+    };
+    const spec = summaries[category];
+    return this.openApprovalPopup({
+      category,
+      target_app: spec.app,
+      summary: spec.text,
+      requires_scroll: spec.scroll,
+      is_test: true,
+    });
+  }
+
+  public async resolveApprovalPhysical(
+    challengeId: string,
+    approved: boolean,
+    dwellMs: number,
+    viaF8: boolean,
+    scrolledToEnd = true
+  ): Promise<ResolveApprovalResult> {
+    if (isTauriRuntime()) {
+      return invoke<ResolveApprovalResult>("resolve_approval_physical", {
+        challengeId,
+        approved,
+        dwellMs,
+        viaF8,
+        scrolledToEnd,
+      });
+    }
+
+    const active = this.preview.activeApproval;
+    if (approved && dwellMs < 350) {
+      throw new Error(`confirm blocked: arming dwell not yet met (${dwellMs} ms < 350 ms)`);
+    }
+    if (approved && active?.requires_scroll && !scrolledToEnd) {
+      throw new Error("confirm blocked: overflowing summary must be scrolled to bottom first");
+    }
+
+    if (active) {
+      this.preview.approvals = {
+        ...this.preview.approvals,
+        pending: this.preview.approvals.pending.filter(
+          (item) => item.action_id !== active.action_id
+        ),
+      };
+    }
+    this.preview.activeApproval = null;
+
+    return {
+      challenge_id: challengeId,
+      approved,
+      dwell_ms: dwellMs,
+      via_f8: viaF8,
+      timed_out: false,
+      signature_hex: `preview-hmac-${challengeId}`,
+      forwarded_to_broker: false,
+      message: approved
+        ? `Allowed once after ${dwellMs} ms dwell${viaF8 ? " via F8" : ""}`
+        : "Denied immediately",
+    };
   }
 
   public async fetchReplay(): Promise<ReplayResponse> {

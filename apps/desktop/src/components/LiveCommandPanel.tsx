@@ -8,9 +8,14 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Volume2,
 } from "lucide-react";
-import type { OperatingMode, SessionCommandResponse } from "../types";
+import { normalizeWaveform16, useMicAnalyser } from "../lib/useMicAnalyser";
+import type {
+  OperatingMode,
+  ReplayStep,
+  SessionCommandResponse,
+  VoiceEngineMode,
+} from "../types";
 
 export interface StreamFeedItem {
   id: string;
@@ -25,10 +30,13 @@ interface LiveCommandPanelProps {
   onModeChange: (mode: OperatingMode) => void;
   voiceListening: boolean;
   onToggleVoice: () => void;
+  voiceMode?: VoiceEngineMode;
+  lastTranscript?: string | null;
   waveformBars: number[];
   statusText: string;
   liveBroker: boolean;
   recentEvents: StreamFeedItem[];
+  recentSteps?: ReplayStep[];
   onSubmitCommand: (text: string, targetApp?: string) => Promise<SessionCommandResponse>;
   onEmergencyStop: () => void;
   isLight: boolean;
@@ -40,40 +48,45 @@ const EXECUTION_MODES: {
   detail: string;
 }[] = [
   {
+    id: "hands_free_auto",
+    label: "Hands-Free Auto",
+    detail: "Runs normal clicks/typing/scrolling automatically; pops approval only for Delete/Pay/Shell/Credentials",
+  },
+  {
     id: "confirm_risky",
     label: "Confirm Risky",
-    detail: "Auto-executes reversible actions; holds consequential actions in approval pill",
+    detail: "Also confirms outbound messages/sends and system settings",
   },
   {
     id: "assist",
     label: "Guide",
-    detail: "Renders spatial HUD arrows, beacons & AnswerCards without clicking",
+    detail: "Draws glowing Liquid Glass pointers on screen without clicking",
   },
   {
     id: "observe",
     label: "Dry-Run",
-    detail: "Read-only capture, grounding & L0 SafetyGate simulation with zero input",
+    detail: "Previews planned actions and safety verdicts without executing",
   },
 ];
 
 const QUICK_UTTERANCES: { label: string; text: string; app: string; tag: string }[] = [
   {
-    label: "Focus & Search Docs",
+    label: "Scroll Down & Search",
     text: "Focus Firefox docs tab and search for tiny-skia premultiplied alpha",
     app: "Firefox",
-    tag: "Standard",
+    tag: "Auto",
   },
   {
     label: "Send External Email",
     text: "Send Q4 summary email to finance@external.example in Mail",
     app: "Mail",
-    tag: "Approval Pill",
+    tag: "Popup",
   },
   {
     label: "Pay $450 Invoice",
     text: "Pay $450.00 invoice to vendor IBAN in Banking",
     app: "Bank",
-    tag: "F8 2FA",
+    tag: "Always Protected",
   },
   {
     label: "Test L0 Safety Block",
@@ -97,10 +110,13 @@ export function LiveCommandPanel({
   onModeChange,
   voiceListening,
   onToggleVoice,
+  voiceMode = "local_whisper",
+  lastTranscript,
   waveformBars,
   statusText,
   liveBroker,
   recentEvents,
+  recentSteps = [],
   onSubmitCommand,
   onEmergencyStop,
   isLight,
@@ -109,7 +125,13 @@ export function LiveCommandPanel({
   const [targetApp, setTargetApp] = useState("Desktop");
   const [submitting, setSubmitting] = useState(false);
   const [simulatingVoice, setSimulatingVoice] = useState(false);
+  const [holdTalking, setHoldTalking] = useState(false);
   const [lastResult, setLastResult] = useState<SessionCommandResponse | null>(null);
+
+  const activeListening = (voiceListening || holdTalking) && mode !== "preempted";
+  const mic = useMicAnalyser(activeListening);
+  const brokerBars16 = normalizeWaveform16(waveformBars);
+  const bars16 = mic.micActive ? mic.bars : brokerBars16;
 
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
   const cardBg = isLight
@@ -118,8 +140,6 @@ export function LiveCommandPanel({
   const inputCls = isLight
     ? "bg-white/75 border-slate-900/15 text-slate-900 placeholder:text-slate-500"
     : "bg-black/30 border-white/15 text-zinc-100 placeholder:text-zinc-500";
-
-  const bars = waveformBars.length > 0 ? waveformBars : [18, 42, 74, 56, 30, 62, 48, 22];
 
   const dispatchCommand = async (text: string, app?: string) => {
     const trimmed = text.trim();
@@ -145,33 +165,93 @@ export function LiveCommandPanel({
     if (simulatingVoice) return;
     setSimulatingVoice(true);
     if (!voiceListening) onToggleVoice();
-    const spoken = "Focus Firefox docs tab and highlight the Send button";
+    const spoken = "Scroll down and focus the search bar in Firefox";
     setCommandText(spoken);
-    await new Promise((resolve) => window.setTimeout(resolve, 420));
+    await new Promise((resolve) => window.setTimeout(resolve, 350));
     setCommandText("");
     await dispatchCommand(spoken, "Firefox");
     setSimulatingVoice(false);
   };
 
+  const voiceEngineLabel =
+    voiceMode === "gemini_live"
+      ? "Gemini Live"
+      : voiceMode === "openai_realtime"
+        ? "OpenAI Realtime"
+        : "Local Whisper ($0)";
+
   return (
     <div className={`rounded-2xl border p-5 space-y-4 ${cardBg}`}>
-      {/* Header + Execution Mode Toggle + Emergency Stop */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div
-            className="flex h-8 w-8 items-center justify-center rounded-xl"
+      {/* Talk & Act Hero Control Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          {/* Prominent Hold-to-Talk / Start Listening Button */}
+          <button
+            type="button"
+            onClick={() => {
+              if (mode === "preempted") {
+                onModeChange("hands_free_auto");
+              } else {
+                onToggleVoice();
+              }
+            }}
+            onPointerDown={() => {
+              if (!voiceListening && mode !== "preempted") {
+                setHoldTalking(true);
+              }
+            }}
+            onPointerUp={() => setHoldTalking(false)}
+            onPointerLeave={() => setHoldTalking(false)}
+            className="relative flex items-center gap-2.5 rounded-2xl px-4 py-3 text-xs font-bold transition-all shrink-0"
             style={{
-              backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-              color: "var(--lg-accent)",
+              background: activeListening
+                ? "linear-gradient(135deg, var(--lg-accent), var(--lg-secondary))"
+                : "rgba(var(--lg-accent-rgb), 0.16)",
+              color: activeListening ? "#071018" : "var(--lg-accent)",
+              boxShadow: activeListening
+                ? "0 0 26px -2px rgba(var(--lg-accent-rgb), 0.6)"
+                : "inset 0 0 0 1px rgba(var(--lg-accent-rgb), 0.4)",
             }}
           >
-            <Volume2 className="h-4 w-4" />
-          </div>
-          <div>
+            {activeListening ? (
+              <Mic className="h-4 w-4 animate-pulse" />
+            ) : (
+              <MicOff className="h-4 w-4" />
+            )}
+            <span>
+              {activeListening ? "Listening… (Click to Mute)" : "Start Listening / Talk"}
+            </span>
+          </button>
+
+          {/* 16-Bar Live Mic Waveform + Live Transcript Readout */}
+          <div className="min-w-0 space-y-1">
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-semibold tracking-tight">
-                Live Command &amp; Voice Bar
-              </h3>
+              <div
+                className="flex items-end gap-[2.5px] h-5"
+                aria-label="Studio live 16-bar mic waveform"
+              >
+                {bars16.map((amp, idx) => {
+                  const clamped = Math.max(12, Math.min(100, amp));
+                  const h = activeListening ? Math.round((clamped / 100) * 20) : 4;
+                  return (
+                    <span
+                      key={idx}
+                      className="w-[2.5px] rounded-full transition-all duration-100"
+                      style={{
+                        height: `${Math.max(4, h)}px`,
+                        backgroundColor:
+                          mode === "preempted"
+                            ? "#F43F5E"
+                            : idx % 2 === 0
+                              ? "var(--lg-accent)"
+                              : "var(--lg-secondary)",
+                        opacity: activeListening ? 0.95 : 0.3,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
                 style={{
@@ -180,99 +260,80 @@ export function LiveCommandPanel({
                 }}
               >
                 <Radio className="h-2.5 w-2.5" />
-                {liveBroker ? "POST /v1/session/command" : "Live Simulator"}
+                {voiceEngineLabel} · {liveBroker ? "Live Broker" : "Preview"}
               </span>
             </div>
-            <p className={`text-xs ${muted}`}>{statusText}</p>
+
+            <p className={`text-xs truncate ${muted}`}>
+              {lastTranscript
+                ? `Heard: "${lastTranscript}"`
+                : activeListening
+                  ? `Listening${mic.deviceLabel ? ` on ${mic.deviceLabel}` : ""} — just speak naturally (Alt+Space anywhere)`
+                  : statusText || "Click Start Listening or press Alt+Space to talk, or type below"}
+            </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Execution Mode Switcher: Confirm Risky / Guide / Dry-Run */}
-          <div
-            className="flex items-center gap-1 rounded-full border border-current/10 p-1 text-xs"
-            role="group"
-            aria-label="Execution mode"
-          >
-            {EXECUTION_MODES.map((m) => {
-              const active = mode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  title={m.detail}
-                  onClick={() => onModeChange(m.id)}
-                  className="rounded-full px-3 py-1 font-medium transition"
-                  style={
-                    active
-                      ? {
-                          backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                          color: "var(--lg-accent)",
-                        }
-                      : undefined
-                  }
-                >
-                  {m.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={onEmergencyStop}
-            className="flex items-center gap-1.5 rounded-full bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-rose-400 hover:bg-rose-500/30 transition"
-          >
-            <PauseCircle className="h-3.5 w-3.5" />
-            Emergency Stop
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onEmergencyStop}
+          className="flex items-center gap-1.5 rounded-full bg-rose-500/20 px-3.5 py-2 text-xs font-semibold text-rose-400 hover:bg-rose-500/30 transition shrink-0"
+        >
+          <PauseCircle className="h-3.5 w-3.5" />
+          Stop (Esc×2)
+        </button>
       </div>
 
-      {/* Interactive Command Input + Live Acoustic Waveform + Voice Simulator */}
-      <form onSubmit={handleSubmit} className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-        <div className="flex items-center gap-2 rounded-xl border border-current/10 px-3 py-2">
-          <button
-            type="button"
-            onClick={onToggleVoice}
-            title={voiceListening ? "Mute voice pipeline" : "Unmute voice pipeline"}
-            className="flex items-center gap-1.5 text-xs font-medium"
-          >
-            {voiceListening ? (
-              <Mic className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
-            ) : (
-              <MicOff className="h-4 w-4 opacity-50" />
-            )}
-          </button>
-          <div className="flex items-end gap-0.5 h-5" aria-label="Live command acoustic bars">
-            {bars.slice(0, 8).map((amp, idx) => {
-              const clamped = Math.max(12, Math.min(100, amp));
-              const h = voiceListening ? Math.round((clamped / 100) * 20) : 4;
-              return (
-                <span
-                  key={idx}
-                  className="w-0.5 rounded-full transition-all duration-200"
-                  style={{
-                    height: `${Math.max(4, h)}px`,
-                    backgroundColor:
-                      mode === "preempted"
-                        ? "#F43F5E"
-                        : idx % 2 === 0
-                          ? "var(--lg-accent)"
-                          : "var(--lg-secondary)",
-                    opacity: voiceListening ? 0.95 : 0.3,
-                  }}
-                />
-              );
-            })}
-          </div>
+      {/* Mode Quick Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-current/10">
+        <div
+          className="flex flex-wrap items-center gap-1 rounded-full border border-current/10 p-1 text-xs"
+          role="group"
+          aria-label="Execution mode"
+        >
+          {EXECUTION_MODES.map((m) => {
+            const active = mode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                title={m.detail}
+                onClick={() => onModeChange(m.id)}
+                className="rounded-full px-3 py-1 font-medium transition"
+                style={
+                  active
+                    ? {
+                        backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
+                        color: "var(--lg-accent)",
+                      }
+                    : undefined
+                }
+              >
+                {m.label}
+              </button>
+            );
+          })}
         </div>
 
+        <button
+          type="button"
+          onClick={() => void handleSimulateVoice()}
+          disabled={simulatingVoice || submitting}
+          className="flex items-center gap-1.5 rounded-full border border-current/15 px-3 py-1 text-xs font-medium transition hover:border-[var(--lg-accent)] disabled:opacity-45"
+          style={{ color: "var(--lg-secondary)" }}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          {simulatingVoice ? "Speaking…" : "Try Sample Voice Command"}
+        </button>
+      </div>
+
+      {/* Silent Text Command Bar */}
+      <form onSubmit={handleSubmit} className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <input
           type="text"
           value={commandText}
           onChange={(e) => setCommandText(e.target.value)}
-          placeholder="Type a desktop command or simulate voice into L0 SafetyGate..."
+          placeholder="Or type what you want Symbiosis to do (e.g. 'Scroll down', 'Open Firefox', 'Pay $450 invoice')..."
           className={`flex-1 rounded-xl border px-3.5 py-2 text-xs outline-none ${inputCls}`}
         />
 
@@ -284,36 +345,23 @@ export function LiveCommandPanel({
           className={`w-full rounded-xl border px-3 py-2 text-xs outline-none sm:w-28 ${inputCls}`}
         />
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleSimulateVoice()}
-            disabled={simulatingVoice || submitting}
-            className="flex items-center gap-1.5 rounded-xl border border-current/15 px-3 py-2 text-xs font-medium transition hover:opacity-90 disabled:opacity-45"
-            style={{ color: "var(--lg-secondary)" }}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {simulatingVoice ? "Speaking..." : "Sim Voice"}
-          </button>
-
-          <button
-            type="submit"
-            disabled={!commandText.trim() || submitting}
-            className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-40"
-            style={{
-              backgroundColor: "var(--lg-accent)",
-              color: "#090D16",
-            }}
-          >
-            <Send className="h-3.5 w-3.5" />
-            {submitting ? "Sending..." : "Dispatch"}
-          </button>
-        </div>
+        <button
+          type="submit"
+          disabled={!commandText.trim() || submitting}
+          className="flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-40"
+          style={{
+            backgroundColor: "var(--lg-accent)",
+            color: "#090D16",
+          }}
+        >
+          <Send className="h-3.5 w-3.5" />
+          {submitting ? "Acting…" : "Run"}
+        </button>
       </form>
 
-      {/* One-Click Utterance Pills */}
+      {/* One-Click Example Utterances */}
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className={`text-[11px] mr-1 ${muted}`}>Quick probes:</span>
+        <span className={`text-[11px] mr-1 ${muted}`}>Try saying:</span>
         {QUICK_UTTERANCES.map((item) => (
           <button
             key={item.label}
@@ -327,42 +375,54 @@ export function LiveCommandPanel({
         ))}
       </div>
 
-      {/* Latest Verdict + Live /v1/events Stream Ticker */}
-      {(lastResult || recentEvents.length > 0) && (
+      {/* Step-by-Step Action Log & Live Stream */}
+      {(lastResult || recentSteps.length > 0 || recentEvents.length > 0) && (
         <div className="grid grid-cols-1 gap-3 pt-2 border-t border-current/10 md:grid-cols-2">
-          {lastResult && (
-            <div className="rounded-xl border border-current/10 bg-current/[0.03] p-3 text-xs space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold flex items-center gap-1.5">
-                  {lastResult.allowed ? (
-                    <ShieldCheck className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
-                  ) : (
-                    <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
-                  )}
-                  Last Dispatch Verdict
-                </span>
+          <div className="rounded-xl border border-current/10 bg-current/[0.03] p-3 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold flex items-center gap-1.5">
+                {lastResult && !lastResult.allowed ? (
+                  <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
+                ) : (
+                  <ShieldCheck className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
+                )}
+                Step-by-Step Action Log
+              </span>
+              {lastResult && (
                 <span className="font-mono text-[10px] opacity-70">{lastResult.action_id}</span>
-              </div>
-              <p className={muted}>{lastResult.verdict}</p>
-              <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
-                <span className="rounded-full bg-current/[0.07] px-2 py-0.5">
-                  tier={lastResult.risk_tier}
-                </span>
-                <span className="rounded-full bg-current/[0.07] px-2 py-0.5">
-                  approval={String(lastResult.requires_human_approval)}
-                </span>
-                <span className="rounded-full bg-current/[0.07] px-2 py-0.5">
-                  executed={String(lastResult.executed)}
-                </span>
-              </div>
+              )}
             </div>
-          )}
 
-          <div
-            className={`rounded-xl border border-current/10 bg-current/[0.03] p-3 text-xs space-y-1.5 ${
-              lastResult ? "" : "md:col-span-2"
-            }`}
-          >
+            {lastResult && (
+              <div className="rounded-lg border border-current/10 bg-black/15 px-2.5 py-1.5 space-y-1">
+                <p className="font-medium">{lastResult.verdict}</p>
+                <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <span className="rounded-full bg-current/[0.07] px-2 py-0.5">
+                    tier={lastResult.risk_tier}
+                  </span>
+                  <span className="rounded-full bg-current/[0.07] px-2 py-0.5">
+                    approval={String(lastResult.requires_human_approval)}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1 max-h-24 overflow-y-auto">
+              {recentSteps.slice(-3).reverse().map((step) => (
+                <div key={step.action_id} className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate">
+                    <span className="font-semibold mr-1.5">{step.app}:</span>
+                    <span className={muted}>{step.action_summary}</span>
+                  </span>
+                  <span className="rounded-full bg-current/[0.08] px-1.5 py-0.5 text-[10px] shrink-0">
+                    {step.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-current/10 bg-current/[0.03] p-3 text-xs space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-[11px] uppercase tracking-wider opacity-75">
                 Live /v1/events Stream
@@ -371,8 +431,8 @@ export function LiveCommandPanel({
                 {recentEvents.length} recent
               </span>
             </div>
-            <div className="space-y-1 max-h-24 overflow-y-auto">
-              {recentEvents.slice(0, 4).map((ev) => (
+            <div className="space-y-1 max-h-28 overflow-y-auto">
+              {recentEvents.slice(0, 5).map((ev) => (
                 <div key={ev.id} className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="truncate">
                     <span

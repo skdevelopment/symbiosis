@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege capability for Symbiosis Studio and Dynamic Island windows; UI never holds direct OS input or approval-minting permissions.",
-  "windows": ["studio", "island"],
+  "description": "Least-privilege capability for Symbiosis Studio, Dynamic Island, and isolated capture-excluded Approval Popup windows.",
+  "windows": ["studio", "island", "approval"],
   "permissions": [
     "core:default",
     "core:event:default",

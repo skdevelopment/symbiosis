@@ -1,32 +1,42 @@
 import {
   Activity,
   Cpu,
-  Mic,
-  Shield,
-  Terminal,
-  CheckCircle2,
-  Lock,
+  ExternalLink,
   Film,
-  Workflow,
-  Palette,
+  Mic,
   MousePointer2,
+  Palette,
+  Shield,
   ShieldAlert,
   Sparkles,
+  Terminal,
+  Workflow,
 } from "lucide-react";
 import type {
+  ApprovalCategory,
   CapabilitiesView,
   CreateWorkflowRequest,
   DoctorDiagnostics,
   ExecutionSurface,
   OperatingMode,
+  PendingApprovalView,
   PendingApprovalsResponse,
+  ProviderAccountKind,
+  ProviderAccountsReport,
   ProvidersResponse,
   ReplayResponse,
+  ResolveApprovalResult,
+  SafetySettings,
+  SafetySettingsPatch,
+  SaveSecretResponse,
   SessionCommandResponse,
   SessionSpend,
   StudioTab,
   ThemeSpec,
   UpdateProvidersRequest,
+  VoiceBridgeState,
+  VoiceEngineMode,
+  VoiceTriggerMode,
   WorkflowDefinition,
 } from "../types";
 import { AppearancePanel } from "./AppearancePanel";
@@ -34,6 +44,8 @@ import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { LiveCommandPanel, type StreamFeedItem } from "./LiveCommandPanel";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { ReplayPanel } from "./ReplayPanel";
+import { SafetyApprovalsPanel } from "./SafetyApprovalsPanel";
+import { VoicePanel } from "./VoicePanel";
 import { WorkflowsPanel } from "./WorkflowsPanel";
 
 interface StudioConsoleProps {
@@ -45,6 +57,9 @@ interface StudioConsoleProps {
   onSurfaceChange: (surface: ExecutionSurface) => void;
   voiceListening: boolean;
   onToggleVoice: () => void;
+  voiceState: VoiceBridgeState;
+  onSetVoiceMode: (engine: VoiceEngineMode, triggerMode?: VoiceTriggerMode) => Promise<void>;
+  onSubmitVoiceTranscript: (transcript: string) => Promise<void>;
   waveformBars: number[];
   statusText: string;
   capabilities: CapabilitiesView | null;
@@ -52,6 +67,16 @@ interface StudioConsoleProps {
   replay: ReplayResponse;
   workflows: WorkflowDefinition[];
   providers: ProvidersResponse;
+  accounts: ProviderAccountsReport;
+  savedSecrets: Record<string, string>;
+  onSelectAccount: (accountId: ProviderAccountKind, tosOptIn?: boolean) => Promise<void>;
+  onRefreshAccounts: () => Promise<void>;
+  onSaveSecret: (provider: string, secret: string) => Promise<SaveSecretResponse>;
+  safetySettings: SafetySettings;
+  onUpdateSafetySettings: (patch: SafetySettingsPatch) => Promise<void>;
+  onTriggerTestApproval: (category: ApprovalCategory) => Promise<void>;
+  onOpenPendingApproval: (item: PendingApprovalView) => Promise<void>;
+  lastApprovalResolution: ResolveApprovalResult | null;
   approvals: PendingApprovalsResponse;
   recentEvents: StreamFeedItem[];
   theme: ThemeSpec;
@@ -68,12 +93,12 @@ interface StudioConsoleProps {
 }
 
 const NAV_ITEMS: { id: StudioTab; label: string; icon: typeof Activity }[] = [
-  { id: "overview", label: "Overview", icon: Activity },
+  { id: "overview", label: "Talk & Act", icon: Activity },
+  { id: "providers", label: "Accounts & Providers", icon: Cpu },
+  { id: "voice", label: "Voice & Mic", icon: Mic },
+  { id: "safety", label: "Safety & Approvals", icon: Shield },
   { id: "replay", label: "Replay Studio", icon: Film },
   { id: "workflows", label: "Workflows", icon: Workflow },
-  { id: "providers", label: "Providers & Deciders", icon: Cpu },
-  { id: "voice", label: "Voice & Audio", icon: Mic },
-  { id: "safety", label: "Safety & Approvals", icon: Shield },
   { id: "appearance", label: "Appearance", icon: Palette },
   { id: "mcp", label: "Diagnostics & MCP", icon: Terminal },
 ];
@@ -87,6 +112,9 @@ export function StudioConsole({
   onSurfaceChange,
   voiceListening,
   onToggleVoice,
+  voiceState,
+  onSetVoiceMode,
+  onSubmitVoiceTranscript,
   waveformBars,
   statusText,
   capabilities,
@@ -94,6 +122,16 @@ export function StudioConsole({
   replay,
   workflows,
   providers,
+  accounts,
+  savedSecrets,
+  onSelectAccount,
+  onRefreshAccounts,
+  onSaveSecret,
+  safetySettings,
+  onUpdateSafetySettings,
+  onTriggerTestApproval,
+  onOpenPendingApproval,
+  lastApprovalResolution,
   approvals,
   recentEvents,
   theme,
@@ -112,6 +150,63 @@ export function StudioConsole({
   const cardBg = isLight
     ? "bg-slate-900/[0.04] border-slate-900/10"
     : "bg-white/[0.03] border-white/10";
+
+  // 4-Dot Live Readiness Status
+  const activeAccount = accounts.accounts.find((a) => a.active);
+  const hasAnyKey =
+    Object.keys(savedSecrets).length > 0 ||
+    providers.providers.some((p) => p.api_key_configured || (p.profile.is_local && p.enabled));
+
+  const readinessDots: {
+    id: string;
+    label: string;
+    detail: string;
+    ready: boolean;
+    targetTab: StudioTab;
+  }[] = [
+    {
+      id: "mic",
+      label: "Mic",
+      detail: voiceListening ? "Listening" : "Click to test",
+      ready: voiceListening,
+      targetTab: "voice",
+    },
+    {
+      id: "stt",
+      label: "Voice STT",
+      detail:
+        voiceState.voice_mode === "local_whisper"
+          ? "Local Whisper ($0)"
+          : voiceState.voice_mode === "gemini_live"
+            ? "Gemini Live"
+            : "OpenAI Realtime",
+      ready: true,
+      targetTab: "voice",
+    },
+    {
+      id: "brain",
+      label: "Brain Account",
+      detail: activeAccount
+        ? `${activeAccount.name} (${activeAccount.binary})`
+        : hasAnyKey
+          ? "BYOK / Local"
+          : "Pick account",
+      ready: Boolean(activeAccount || hasAnyKey),
+      targetTab: "providers",
+    },
+    {
+      id: "control",
+      label: "Desktop Control",
+      detail:
+        mode === "preempted"
+          ? "Stopped"
+          : safetySettings.mode === "hands_free_auto"
+            ? "Hands-Free Auto"
+            : safetySettings.mode.replace("_", " "),
+      ready: mode !== "preempted" && Boolean(capabilities?.supports_foreground_control ?? true),
+      targetTab: "safety",
+    },
+  ];
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-[232px_1fr]">
@@ -165,77 +260,152 @@ export function StudioConsole({
       <section className="lg-glass rounded-2xl p-6 sm:p-7">
         {activeTab === "overview" && (
           <div className="space-y-6">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h2 className="text-lg font-semibold tracking-tight">
-                  Foreground Voice-First Runtime
-                </h2>
-                <p className={`text-sm ${muted}`}>
-                  Full hands-free desktop control is the #1 primary surface across macOS, Windows,
-                  and Linux, paired with best-effort background acting and always-on{" "}
-                  <code>&lt;5 ms</code> preemption.
-                </p>
+            {/* Crystal-Clear Talk-to-Act Quick-Start Banner + 4-Dot Readiness Bar */}
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold tracking-tight">
+                    Just Talk — Symbiosis Acts on Your Screen
+                  </h2>
+                  <p className={`text-sm ${muted}`}>
+                    Click <strong>Start Listening</strong> below or press{" "}
+                    <kbd className="rounded border border-current/20 px-1.5 py-0.5 font-mono text-[11px]">
+                      Alt+Space
+                    </kbd>{" "}
+                    anywhere. Sensitive actions (Delete, Pay, Shell, Credentials) open a clickable
+                    confirmation popup.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5 rounded-full border border-current/10 p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => onSurfaceChange("foreground_primary")}
+                    className="rounded-full px-3 py-1 font-medium transition"
+                    style={
+                      surface === "foreground_primary"
+                        ? {
+                            backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
+                            color: "var(--lg-accent)",
+                          }
+                        : undefined
+                    }
+                  >
+                    Foreground Primary
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSurfaceChange("background_best_effort")}
+                    className="rounded-full px-3 py-1 font-medium transition"
+                    style={
+                      surface === "background_best_effort"
+                        ? {
+                            backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
+                            color: "var(--lg-accent)",
+                          }
+                        : undefined
+                    }
+                  >
+                    BG Bonus Eligible
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center gap-1.5 rounded-full border border-current/10 p-1 text-xs">
-                <button
-                  type="button"
-                  onClick={() => onSurfaceChange("foreground_primary")}
-                  className="rounded-full px-3 py-1 font-medium transition"
-                  style={
-                    surface === "foreground_primary"
-                      ? {
-                          backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                          color: "var(--lg-accent)",
-                        }
-                      : undefined
-                  }
-                >
-                  Foreground Primary
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSurfaceChange("background_best_effort")}
-                  className="rounded-full px-3 py-1 font-medium transition"
-                  style={
-                    surface === "background_best_effort"
-                      ? {
-                          backgroundColor: "rgba(var(--lg-accent-rgb), 0.18)",
-                          color: "var(--lg-accent)",
-                        }
-                      : undefined
-                  }
-                >
-                  BG Bonus Eligible
-                </button>
+
+              {/* Clickable 4-Dot Live Readiness Bar */}
+              <div
+                className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
+                role="region"
+                aria-label="Live readiness bar"
+              >
+                {readinessDots.map((dot) => (
+                  <button
+                    key={dot.id}
+                    type="button"
+                    onClick={() => onSelectTab(dot.targetTab)}
+                    className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition hover:border-[var(--lg-accent)] ${cardBg}`}
+                  >
+                    <span
+                      className="h-2.5 w-2.5 rounded-full shrink-0"
+                      style={{
+                        backgroundColor: dot.ready ? "#34D399" : "#F59E0B",
+                        boxShadow: dot.ready
+                          ? "0 0 8px rgba(52, 211, 153, 0.75)"
+                          : "0 0 8px rgba(245, 158, 11, 0.75)",
+                      }}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold leading-tight">{dot.label}</div>
+                      <div className={`text-[10px] truncate ${muted}`}>{dot.detail}</div>
+                    </div>
+                  </button>
+                ))}
               </div>
             </div>
 
             <LiveCommandPanel
               mode={mode}
-              onModeChange={onModeChange}
+              onModeChange={(nextMode) => {
+                onModeChange(nextMode);
+                void onUpdateSafetySettings({ mode: nextMode });
+              }}
               voiceListening={voiceListening}
               onToggleVoice={onToggleVoice}
+              voiceMode={voiceState.voice_mode}
+              lastTranscript={voiceState.last_transcript}
               waveformBars={waveformBars}
               statusText={statusText}
               liveBroker={themeSyncedLive}
               recentEvents={recentEvents}
+              recentSteps={replay.steps}
               onSubmitCommand={onSubmitCommand}
               onEmergencyStop={onEmergencyStop}
               isLight={isLight}
             />
 
+            {approvals.pending.length > 0 && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 font-semibold text-amber-400">
+                    <ShieldAlert className="h-4 w-4" />
+                    {approvals.pending.length} Action Waiting for Physical Confirmation
+                  </div>
+                  <p className={muted}>{approvals.pending[0]?.summary}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (approvals.pending[0]) {
+                      void onOpenPendingApproval(approvals.pending[0]);
+                    }
+                  }}
+                  className="flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold shrink-0"
+                  style={{
+                    background: "linear-gradient(135deg, #F59E0B, #EA580C)",
+                    color: "#1A0E04",
+                  }}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Open Approval Window
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <StatCard
-                title="Primary Control"
-                value="Foreground"
-                detail="Voice mouse + keyboard · BG bonus opportunistic"
+                title="Active Brain"
+                value={activeAccount ? activeAccount.name : providers.active_planner}
+                detail={
+                  activeAccount
+                    ? `Signed-in CLI (${activeAccount.binary}) — no API key needed`
+                    : "Configured in Accounts & Providers"
+                }
                 cardBg={cardBg}
                 muted={muted}
               />
               <StatCard
                 title="Hardware Preemption"
                 value="< 5 ms"
-                detail="MotionRing + Esc×2 always armed"
+                detail="Move mouse or tap Esc×2 anytime to halt"
                 cardBg={cardBg}
                 muted={muted}
               />
@@ -245,7 +415,7 @@ export function StudioConsole({
                 detail={
                   spend
                     ? `${spend.zero_token_decider_calls} zero-token System-1 calls`
-                    : "System-1 0-token deciders active"
+                    : "Local Whisper + 0-token deciders"
                 }
                 cardBg={cardBg}
                 muted={muted}
@@ -274,16 +444,6 @@ export function StudioConsole({
                 </div>
               </div>
             )}
-
-            {approvals.pending.length > 0 && (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs space-y-1.5">
-                <div className="flex items-center gap-2 font-semibold text-amber-400">
-                  <ShieldAlert className="h-4 w-4" />
-                  {approvals.pending.length} Pending Human Confirmation(s) — Read-Only View
-                </div>
-                <p className={muted}>{approvals.security_notice}</p>
-              </div>
-            )}
           </div>
         )}
 
@@ -307,97 +467,37 @@ export function StudioConsole({
         {activeTab === "providers" && (
           <ProvidersPanel
             config={providers}
+            accounts={accounts}
+            savedSecrets={savedSecrets}
+            onSelectAccount={onSelectAccount}
+            onRefreshAccounts={onRefreshAccounts}
+            onSaveSecret={onSaveSecret}
             onSaveProviders={onSaveProviders}
             isLight={isLight}
           />
         )}
 
         {activeTab === "voice" && (
-          <div className="space-y-4">
-            <h2 className="text-lg font-semibold tracking-tight">
-              Hybrid Voice Pipeline &amp; VoiceGuard
-            </h2>
-            <p className={`text-sm ${muted}`}>
-              Defaults to local cpal + WebRTC AEC3 (<code>sonora-aec3</code>) + Silero VAD + Smart
-              Turn + idle-reclaimable <code>sherpa-onnx</code> speculative STT (140–250 ms
-              pre-pause), with optional Gemini Live / OpenAI Realtime / Qwen Omni WebSockets.
-            </p>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className={`rounded-xl border p-4 space-y-1.5 ${cardBg}`}>
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <CheckCircle2 className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
-                  VoiceGuard Completion Gate
-                </div>
-                <p className={`text-xs ${muted}`}>
-                  Buffers assistant completion audio while actions execute or await confirmation.
-                  Automatically drops hallucinated &ldquo;Done!&rdquo; utterances on failure, denial,
-                  or preemption.
-                </p>
-              </div>
-              <div className={`rounded-xl border p-4 space-y-1.5 ${cardBg}`}>
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <Lock className="h-4 w-4" style={{ color: "var(--lg-accent)" }} />
-                  Idle Worker Reclamation
-                </div>
-                <p className={`text-xs ${muted}`}>
-                  Local <code>sherpa-onnx</code> STT worker releases model buffers after inactivity
-                  to preserve desktop RAM while keeping wake latency minimal.
-                </p>
-              </div>
-            </div>
-          </div>
+          <VoicePanel
+            voiceState={voiceState}
+            waveformBars={waveformBars}
+            onSetVoiceMode={onSetVoiceMode}
+            onToggleListening={async () => onToggleVoice()}
+            onSubmitTranscript={onSubmitVoiceTranscript}
+            isLight={isLight}
+          />
         )}
 
         {activeTab === "safety" && (
-          <div className="space-y-5">
-            <div>
-              <h2 className="text-lg font-semibold tracking-tight">
-                Safety Boundary &amp; Pending Approvals (Read-Only)
-              </h2>
-              <p className={`text-sm ${muted}`}>
-                Compile-time sealed <code>ReviewApproval</code>, L0 <code>SafetyGate</code>,
-                user-only <code>ScopeGuard</code>, <code>PrivacyRedactor</code>, and isolated{" "}
-                <code>symbiosis-approval</code> pill.
-              </p>
-            </div>
-
-            <div className={`rounded-xl border p-4 space-y-3 ${cardBg}`}>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-semibold flex items-center gap-1.5">
-                  <Lock className="h-3.5 w-3.5" style={{ color: "var(--lg-accent)" }} />
-                  GET /v1/approvals/pending (Read-Only)
-                </span>
-                <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-400">
-                  API Approval Structurally Disabled
-                </span>
-              </div>
-              <p className={`text-xs ${muted}`}>{approvals.security_notice}</p>
-
-              {approvals.pending.length === 0 ? (
-                <div className={`text-xs italic ${muted}`}>No pending approvals in queue.</div>
-              ) : (
-                <div className="space-y-2">
-                  {approvals.pending.map((item) => (
-                    <div
-                      key={item.action_id}
-                      className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-3 text-xs space-y-1"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold">{item.summary}</span>
-                        <span className="font-mono opacity-75">{item.action_id}</span>
-                      </div>
-                      <div className={muted}>
-                        Window: <code className="font-mono">{item.target_window_id}</code> ·{" "}
-                        {item.requires_scroll ? "Scroll-to-bottom required · " : ""}
-                        {item.require_f8_2fa ? "F8 2FA required · " : ""}
-                        {item.note}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
+          <SafetyApprovalsPanel
+            settings={safetySettings}
+            approvals={approvals}
+            lastResolution={lastApprovalResolution}
+            onUpdateSettings={onUpdateSafetySettings}
+            onTriggerTestApproval={onTriggerTestApproval}
+            onOpenPendingApproval={onOpenPendingApproval}
+            isLight={isLight}
+          />
         )}
 
         {activeTab === "appearance" && (
