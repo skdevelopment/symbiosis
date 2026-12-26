@@ -516,7 +516,21 @@ impl CliBridgeSandboxSpec {
     pub fn filter_env<'a>(&self, ambient: &'a [(String, String)]) -> Vec<(&'a str, &'a str)> {
         ambient
             .iter()
-            .filter(|(k, _)| self.env_allowlist.contains(k) && !is_forbidden_secret_env_name(k))
+            .filter(|(k, _)| {
+                let allowed = {
+                    #[cfg(windows)]
+                    {
+                        self.env_allowlist
+                            .iter()
+                            .any(|entry| entry.eq_ignore_ascii_case(k))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.env_allowlist.contains(k)
+                    }
+                };
+                allowed && !is_forbidden_secret_env_name(k)
+            })
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect()
     }

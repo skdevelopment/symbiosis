@@ -722,6 +722,80 @@ async fn cooldown_router_failover_and_micro_usd_spend_meter() {
     assert!(matches!(budget_err, ProviderError::BudgetExceeded { .. }));
 }
 
+#[cfg(unix)]
+fn build_cli_bridge_test_specs() -> (CliBridgeSandboxSpec, CliBridgeSandboxSpec) {
+    let allow: BTreeSet<String> = ["PATH", "HOME", "LANG"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let env_spec = CliBridgeSandboxSpec {
+        binary: "sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            r#"printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"ENV_CHECK=%s|%s\\nCLICK(11, 22)\\n"}}\n' "${CARGO_PKG_NAME:-STRIPPED}" "${OPENAI_API_KEY:-STRIPPED}""#.to_owned(),
+        ],
+        env_allowlist: allow.clone(),
+        disable_builtin_tools: true,
+        disable_mcp_servers: true,
+        kill_on_tool_attempt: true,
+    };
+    let kill_spec = CliBridgeSandboxSpec {
+        binary: "sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            r#"printf '{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"commandExecution","command":"shell_exec"}}}\n'; sleep 30"#.to_owned(),
+        ],
+        env_allowlist: allow,
+        disable_builtin_tools: true,
+        disable_mcp_servers: true,
+        kill_on_tool_attempt: true,
+    };
+    (env_spec, kill_spec)
+}
+
+#[cfg(windows)]
+fn build_cli_bridge_test_specs() -> (CliBridgeSandboxSpec, CliBridgeSandboxSpec) {
+    let allow: BTreeSet<String> = ["PATH", "SYSTEMROOT", "COMSPEC", "WINDIR"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let env_spec = CliBridgeSandboxSpec {
+        binary: "cmd".to_owned(),
+        args: vec![
+            "/C".to_owned(),
+            "if defined CARGO_PKG_NAME (echo ENV_CHECK=LEAKED) else (echo ENV_CHECK=STRIPPED^|STRIPPED) & echo CLICK(11, 22)".to_owned(),
+        ],
+        env_allowlist: allow.clone(),
+        disable_builtin_tools: true,
+        disable_mcp_servers: true,
+        kill_on_tool_attempt: true,
+    };
+    let payload_path = std::env::temp_dir().join(format!(
+        "symbiosis-cli-bridge-kill-{}.jsonl",
+        std::process::id()
+    ));
+    std::fs::write(
+        &payload_path,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"command\":\"shell_exec\"}}}\r\n",
+    )
+    .expect("write temp tool event payload");
+    let kill_spec = CliBridgeSandboxSpec {
+        binary: "cmd".to_owned(),
+        args: vec![
+            "/C".to_owned(),
+            format!(
+                "type {} & ping -n 30 127.0.0.1 >nul",
+                payload_path.display()
+            ),
+        ],
+        env_allowlist: allow,
+        disable_builtin_tools: true,
+        disable_mcp_servers: true,
+        kill_on_tool_attempt: true,
+    };
+    (env_spec, kill_spec)
+}
+
 #[tokio::test]
 async fn cli_bridge_strips_ambient_env_and_kills_process_group_on_unauthorized_tool() {
     // Cargo always sets `CARGO_PKG_NAME` in the test process environment.
@@ -729,71 +803,7 @@ async fn cli_bridge_strips_ambient_env_and_kills_process_group_on_unauthorized_t
     // proving `env_clear()` + allowlist strips parent environment before exec!
     assert!(std::env::var("CARGO_PKG_NAME").is_ok());
 
-    #[cfg(unix)]
-    let (env_spec, kill_spec) = {
-        let allow: BTreeSet<String> = ["PATH", "HOME", "LANG"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let env_spec = CliBridgeSandboxSpec {
-            binary: "sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                // Emit JSON-RPC delta showing whether CARGO_PKG_NAME or OPENAI_API_KEY leaked, plus a valid action.
-                r#"printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"ENV_CHECK=%s|%s\\nCLICK(11, 22)\\n"}}\n' "${CARGO_PKG_NAME:-STRIPPED}" "${OPENAI_API_KEY:-STRIPPED}""#.to_owned(),
-            ],
-            env_allowlist: allow.clone(),
-            disable_builtin_tools: true,
-            disable_mcp_servers: true,
-            kill_on_tool_attempt: true,
-        };
-        let kill_spec = CliBridgeSandboxSpec {
-            binary: "sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                // Emit an unauthorized commandExecution event and then try to sleep 30 s.
-                r#"printf '{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"commandExecution","command":"shell_exec"}}}\n'; sleep 30"#.to_owned(),
-            ],
-            env_allowlist: allow,
-            disable_builtin_tools: true,
-            disable_mcp_servers: true,
-            kill_on_tool_attempt: true,
-        };
-        (env_spec, kill_spec)
-    };
-
-    #[cfg(windows)]
-    let (env_spec, kill_spec) = {
-        let allow: BTreeSet<String> = ["PATH", "SYSTEMROOT", "COMSPEC", "WINDIR"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let env_spec = CliBridgeSandboxSpec {
-            binary: "cmd".to_owned(),
-            args: vec![
-                "/C".to_owned(),
-                "if defined CARGO_PKG_NAME (echo ENV_CHECK=LEAKED) else (echo ENV_CHECK=STRIPPED^|STRIPPED) & echo CLICK(11, 22)".to_owned(),
-            ],
-            env_allowlist: allow.clone(),
-            disable_builtin_tools: true,
-            disable_mcp_servers: true,
-            kill_on_tool_attempt: true,
-        };
-        let kill_spec = CliBridgeSandboxSpec {
-            binary: "powershell".to_owned(),
-            args: vec![
-                "-NoProfile".to_owned(),
-                "-NonInteractive".to_owned(),
-                "-Command".to_owned(),
-                "@{jsonrpc='2.0';method='item/started';params=@{item=@{type='commandExecution';command='shell_exec'}}} | ConvertTo-Json -Compress -Depth 5; Start-Sleep -Seconds 30".to_owned(),
-            ],
-            env_allowlist: allow,
-            disable_builtin_tools: true,
-            disable_mcp_servers: true,
-            kill_on_tool_attempt: true,
-        };
-        (env_spec, kill_spec)
-    };
+    let (env_spec, kill_spec) = build_cli_bridge_test_specs();
 
     // 1. Verify env stripping + clean action parsing.
     let env_bridge =
