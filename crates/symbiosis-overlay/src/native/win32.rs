@@ -110,7 +110,7 @@ impl Win32OverlayBackend {
                     lpszClassName: PCWSTR(class_name.as_ptr()),
                     ..WNDCLASSW::default()
                 };
-                let _ = RegisterClassW(&wc);
+                let _ = RegisterClassW(&raw const wc);
             });
 
             let ex_style = WS_EX_LAYERED
