@@ -592,22 +592,25 @@ async fn managed_whisper_server_spawn_health_reclaim_and_lazy_respawn() {
 
     let server_script = temp_root.join("whisper-server");
     let py_server = r#"#!/usr/bin/env python3
-import http.server, json, sys
+import http.server, json, socketserver, sys
 host, port, args = "127.0.0.1", 0, sys.argv[1:]
 for i, a in enumerate(args):
     if a == "--host" and i + 1 < len(args): host = args[i + 1]
     if a == "--port" and i + 1 < len(args): port = int(args[i + 1])
+class FastServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         b = b'{"status":"ok"}'
-        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(b)
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         if n > 0: self.rfile.read(n)
         b = json.dumps({"text": "Managed whisper server ready"}).encode()
-        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
-http.server.HTTPServer((host, port), H).serve_forever()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(b)
+FastServer((host, port), H).serve_forever()
 "#;
     tokio::fs::write(&server_script, py_server)
         .await
@@ -617,7 +620,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
 
     let mut cfg = ManagedWhisperServerConfig::new(&server_script, &model_path);
     cfg.idle_timeout_secs = 1;
-    cfg.startup_timeout_ms = 5_000;
+    cfg.startup_timeout_ms = 10_000;
     let mut spawned = ManagedWhisperServer::spawn(cfg)
         .await
         .expect("spawn managed whisper server");

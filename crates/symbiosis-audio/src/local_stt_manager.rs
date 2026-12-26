@@ -1083,7 +1083,8 @@ async fn wait_for_whisper_health(
     timeout: Duration,
 ) -> Result<(), AudioError> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(400))
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
         .build()
         .map_err(|e| AudioError::Stt(format!("failed creating health-poll client: {e}")))?;
 
