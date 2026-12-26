@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 use symbiosis_protocol::{
     ApprovalAttestation, ApprovalChallenge, ChallengeNonce, MAX_TOCTOU_PIXEL_DIFF_RATIO,
     MIN_APPROVAL_DWELL_MS, ToctouSnapshot,
@@ -68,6 +71,8 @@ pub enum ApprovalError {
     ChallengeExpired { expires_at_ms: u64, now_ms: u64 },
     #[error("challenge nonce mismatch")]
     NonceMismatch,
+    #[error("challenge nonce '{nonce}' was already consumed (replay blocked)")]
+    NonceReplayed { nonce: String },
     #[error("action digest mismatch")]
     DigestMismatch,
     #[error("anti-clickjacking dwell too short: {actual_ms} ms < {required_ms} ms")]
@@ -87,11 +92,20 @@ pub enum ApprovalError {
 }
 
 /// Sole authority permitted to verify a challenge/attestation/TOCTOU triple and mint [`ReviewApproval`].
-#[derive(Debug, Default, Clone)]
+///
+/// Tracks previously consumed nonces to reject replay attacks (OWASP Agentic ASI07).
+#[derive(Debug, Clone)]
 pub struct ApprovalAuthority {
     min_dwell_ms: u64,
     max_pixel_diff_ratio: f32,
     max_bounds_drift_px: u32,
+    consumed_nonces: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Default for ApprovalAuthority {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ApprovalAuthority {
@@ -100,7 +114,15 @@ impl ApprovalAuthority {
             min_dwell_ms: MIN_APPROVAL_DWELL_MS,
             max_pixel_diff_ratio: MAX_TOCTOU_PIXEL_DIFF_RATIO,
             max_bounds_drift_px: MAX_TOCTOU_BOUNDS_DRIFT_PX,
+            consumed_nonces: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Returns true if the given challenge nonce has already been consumed by this authority.
+    pub fn is_nonce_consumed(&self, nonce: &ChallengeNonce) -> bool {
+        self.consumed_nonces
+            .lock()
+            .map_or(true, |set| set.contains(nonce.as_str()))
     }
 
     /// Verifies every anti-clickjacking, cryptographic binding, and TOCTOU invariant before
@@ -168,6 +190,19 @@ impl ApprovalAuthority {
                 diff_ratio: toctou.pixel_diff_ratio,
                 max_ratio: self.max_pixel_diff_ratio,
             });
+        }
+
+        // Reject nonce replay atomically before minting a sealed approval.
+        {
+            let mut used = self
+                .consumed_nonces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !used.insert(challenge.nonce.as_str().to_owned()) {
+                return Err(ApprovalError::NonceReplayed {
+                    nonce: challenge.nonce.as_str().to_owned(),
+                });
+            }
         }
 
         Ok(ReviewApproval {

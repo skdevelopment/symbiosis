@@ -1,8 +1,11 @@
 //! Security-hardened policy core for Symbiosis (OWASP Agentic ASI01-10).
 //!
 //! This crate enforces:
-//! - Compile-time sealed [`ReviewApproval`] tokens backed by [`ApprovalAuthority`]
+//! - Compile-time sealed [`ReviewApproval`] tokens backed by [`ApprovalAuthority`] (with nonce replay defense)
 //! - Deterministic L0 [`SafetyGate`] risk classification and obfuscation defense
+//! - Multilingual NFKC/homoglyph/zero-width/bidi normalizer and lexicons ([`normalize`])
+//! - [`RecursiveShareAnalyzer`] blocking nested screen-share, OBS preview, and VNC/RDP spoofing
+//! - [`SensitiveSiteGuard`] covering 90+ banking, vault, cloud-IAM, crypto, and auth surfaces
 //! - User-only [`ScopeGuard`] intent scoping
 //! - [`PrivacyRedactor`] (Luhn cards, IBAN mod-97, API/JWT/PEM secrets) & [`SecretString`]
 //! - Stateful [`CommitGuard`] anti-double-submit protection
@@ -11,16 +14,30 @@
 pub mod approval;
 pub mod commit_guard;
 pub mod memory;
+pub mod normalize;
+pub mod recursive_share;
 pub mod redactor;
 pub mod safety_gate;
 pub mod scope;
+pub mod sensitive_sites;
 
 pub use approval::{ApprovalAuthority, ApprovalError, ReviewApproval};
 pub use commit_guard::{CommitError, CommitGuard};
 pub use memory::{MemoryEntry, MemoryError, MemoryProvenanceGate};
+pub use normalize::{
+    HiddenUnicodeReport, LexiconCategory, LexiconMatch, NormalizedViews, has_mixed_script_spoof,
+    match_multilingual_lexicons, normalize_all, normalize_confusables, normalize_unicode_clean,
+    sanitize_for_human_display,
+};
+pub use recursive_share::{
+    RecursiveShareAnalyzer, RecursiveShareVerdict, SharedSurface, SharedSurfaceKind,
+};
 pub use redactor::{PrivacyRedactor, RedactionReport, SecretString};
-pub use safety_gate::{SafetyDecision, SafetyGate};
+pub use safety_gate::{SafetyDecision, SafetyGate, detect_dangerous_uri_scheme};
 pub use scope::{ScopeError, ScopeGuard};
+pub use sensitive_sites::{
+    SensitiveCategory, SensitiveRule, SensitiveSiteDecision, SensitiveSiteGuard,
+};
 
 /// Computes a lowercase hex SHA-256 digest of arbitrary input bytes.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

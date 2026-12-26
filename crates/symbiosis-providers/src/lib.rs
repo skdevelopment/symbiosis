@@ -8,6 +8,7 @@ pub mod http;
 pub mod openai_compat;
 pub mod openai_responses;
 pub mod router;
+pub mod vla;
 
 use std::collections::BTreeSet;
 use std::pin::Pin;
@@ -29,6 +30,16 @@ pub use http::{
 pub use openai_compat::{OpenAiCompatProvider, ProbedModelCaps};
 pub use openai_responses::OpenAiResponsesProvider;
 pub use router::{CooldownRouter, DualModeKvRouter, ModelPricing, SpendMeter};
+pub use vla::{
+    CropCallback, DEFAULT_DEXTER_CHUNK_SIZE, DEFAULT_FRAME_CACHE_CAPACITY,
+    DEFAULT_MAX_COORDINATE_SPREAD_PX, DEFAULT_MAX_ENSEMBLE_DIVERGENCE_PX,
+    DEFAULT_SMALL_CONTROL_AREA_RATIO, DEFAULT_ZOOM_FACTOR, DexterTransport, DexterVlaClient,
+    EnsembleAgreement, EnsembleGrounder, EnsembleOutcome, FrameEncoding, FrameFoveaLruCache,
+    GroundRequest, GroundResult, LabelContradictionGuard, MotorActionStep, MotorStepKind,
+    OpenAiCompatVlaGrounder, VisualGrounder, VlaError, VlaModelFamily,
+    compute_coordinate_spread_px, compute_zoom_crop_rect, euclidean_distance_px,
+    parse_normalized_0_1000_output,
+};
 
 /// Default immutable system prompt used when callers do not supply a custom prefix.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Symbiosis, a precision desktop planner. Emit one desktop action per line as a compact JSON object or DSL command (e.g., CLICK(x, y), TYPE \"text\", KEY_CHORD \"Ctrl+S\") followed by a brief rationale.";

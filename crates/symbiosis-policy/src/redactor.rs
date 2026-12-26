@@ -285,7 +285,9 @@ fn redact_tokens(input: &str) -> (String, usize) {
     while idx < input.len() {
         let slice = &input[idx..];
         let token_len = slice
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | '=' | ':')
+            })
             .unwrap_or(slice.len());
 
         if token_len == 0 {
