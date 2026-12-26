@@ -265,11 +265,17 @@ impl SandboxedCliBridgeProvider {
             match protocol {
                 CliBridgeProtocol::AgyAcp => {
                     let init_msg = build_acp_initialize_message();
-                    write_json_line(writer, &init_msg).await?;
+                    if write_json_line(writer, &init_msg).await.is_err() {
+                        // Child closed stdin early (e.g. non-interactive shim or immediate exit);
+                        // still drain stdout/stderr/exit status and check for unauthorized tool events.
+                        stdin = None;
+                    }
                 }
                 CliBridgeProtocol::CodexAppServerJsonRpc => {
                     let init_msg = build_codex_initialize_message();
-                    write_json_line(writer, &init_msg).await?;
+                    if write_json_line(writer, &init_msg).await.is_err() {
+                        stdin = None;
+                    }
                 }
                 CliBridgeProtocol::CodexExecFallback => {
                     let mut prompt =
@@ -287,7 +293,7 @@ impl SandboxedCliBridgeProvider {
                         options,
                         screenshot_path,
                     );
-                    write_json_line(writer, &payload).await?;
+                    let _ = write_json_line(writer, &payload).await;
                     stdin = None;
                 }
             }
