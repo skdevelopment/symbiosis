@@ -785,7 +785,9 @@ fn extract_bridge_text_delta(val: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use futures_util::StreamExt;
+    #[cfg(unix)]
     use symbiosis_protocol::ActionKind;
 
     use super::*;
