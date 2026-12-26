@@ -35,11 +35,12 @@ pub use recursive_share::{
     RecursiveShareAnalyzer, RecursiveShareVerdict, SharedSurface, SharedSurfaceKind,
 };
 pub use redactor::{PrivacyRedactor, RedactionReport, SecretString};
-pub use safety_gate::{SafetyDecision, SafetyGate, detect_dangerous_uri_scheme};
+pub use safety_gate::{SafetyDecision, SafetyGate, SafetyVerdict, detect_dangerous_uri_scheme};
 pub use scope::{ScopeError, ScopeGuard};
 pub use sensitive_sites::{
     SensitiveCategory, SensitiveRule, SensitiveSiteDecision, SensitiveSiteGuard,
 };
+pub use symbiosis_protocol::{ApprovalProfile, SafetyPolicyConfig};
 pub use updater::{
     ArchiveEntryMeta, PreReleaseIdent, ReleaseManifest, SemVer, SignedReleaseManifest,
     SignedUpdateVerifier, TrustedReleaseKey, UpdateVerificationError, VerifiedUpdate,

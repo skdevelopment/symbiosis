@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use symbiosis_protocol::{Mode, ThemeSpec};
+use symbiosis_protocol::{Mode, SafetyPolicyConfig, ThemeSpec};
 use symbiosis_providers::{ProviderKind, builtin_provider_catalog};
 use thiserror::Error;
 
@@ -68,6 +68,7 @@ pub enum VoiceMode {
     #[default]
     HybridLocal,
     LocalOnly,
+    LocalWhisper,
     GeminiLive,
     OpenAiRealtime,
 }
@@ -77,6 +78,7 @@ impl VoiceMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "hybrid" | "hybrid-local" | "hybrid_local" => Some(Self::HybridLocal),
             "local" | "local-only" | "local_only" => Some(Self::LocalOnly),
+            "whisper" | "local-whisper" | "local_whisper" => Some(Self::LocalWhisper),
             "gemini" | "gemini-live" | "gemini_live" => Some(Self::GeminiLive),
             "openai" | "openai-realtime" | "open_ai_realtime" | "realtime" => {
                 Some(Self::OpenAiRealtime)
@@ -86,12 +88,35 @@ impl VoiceMode {
     }
 }
 
-/// Preset for the opt-in sandboxed CLI subscription bridge.
+/// Microphone trigger mode (`push_to_talk` vs `hands_free_vad`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceInputMode {
+    #[default]
+    HandsFreeVad,
+    PushToTalk,
+}
+
+impl VoiceInputMode {
+    pub fn parse_compat(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hands_free_vad" | "hands-free-vad" | "vad" => Some(Self::HandsFreeVad),
+            "push_to_talk" | "push-to-talk" | "ptt" => Some(Self::PushToTalk),
+            _ => None,
+        }
+    }
+}
+
+/// Preset for the sandboxed CLI subscription bridge.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CliBridgePreset {
+    AgyAcp,
     #[default]
     CodexAppServer,
+    CodexExec,
+    OpencodeAcp,
+    GeminiAcp,
     AcpClaude,
 }
 
@@ -239,6 +264,7 @@ impl DeciderConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct VoiceConfig {
     pub mode: VoiceMode,
+    pub input_mode: VoiceInputMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +277,7 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             mode: VoiceMode::HybridLocal,
+            input_mode: VoiceInputMode::HandsFreeVad,
             api_key_env: None,
             secret_store_key: None,
             triple_clap_stop: true,
@@ -293,6 +320,12 @@ impl Default for CliBridgeSettings {
 #[serde(deny_unknown_fields, default)]
 pub struct SymbiosisConfig {
     pub default_mode: Mode,
+    /// Optional explicit brain identifier (e.g. `"account:agy"`, `"account:codex"`,
+    /// `"byok:gemini"`, `"local:ollama"`). When `None`, auto-selects the first available
+    /// primary provider account or configured provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_brain: Option<String>,
+    pub safety: SafetyPolicyConfig,
     pub provider: ProviderConfig,
     pub decider: DeciderConfig,
     pub voice: VoiceConfig,
@@ -305,6 +338,8 @@ impl Default for SymbiosisConfig {
     fn default() -> Self {
         Self {
             default_mode: Mode::ConfirmRisky,
+            selected_brain: None,
+            safety: SafetyPolicyConfig::default(),
             provider: ProviderConfig::default(),
             decider: DeciderConfig::default(),
             voice: VoiceConfig::default(),
@@ -442,6 +477,15 @@ impl SymbiosisConfig {
                     .to_owned(),
             });
         }
+
+        if let Err(reason) = self.safety.validate() {
+            return Err(ConfigError::Validation {
+                field: "safety".to_owned(),
+                reason,
+            });
+        }
+
+        validate_no_secret_in_text("selected_brain", self.selected_brain.as_deref())?;
 
         if !(50..=5_000).contains(&self.decider.timeout_ms) {
             return Err(ConfigError::Validation {

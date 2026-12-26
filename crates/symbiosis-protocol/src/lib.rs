@@ -10,8 +10,8 @@ pub use session::{
 };
 pub use theme::{GlassParams, ThemeMode, ThemePreset, ThemeSpec};
 pub use types::{
-    Action, ActionKind, ControlNode, ControlRole, DirtyRect, ExecutionSurface, FrameSignature,
-    Mode, Origin, Point, Rect, RiskTier, TargetRef,
+    Action, ActionKind, ApprovalProfile, ControlNode, ControlRole, DirtyRect, ExecutionSurface,
+    FrameSignature, Mode, Origin, Point, Rect, RiskTier, SafetyPolicyConfig, TargetRef,
 };
 
 /// Wire protocol semantic version.

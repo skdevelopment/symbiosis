@@ -17,7 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
 use subtle::ConstantTimeEq;
@@ -29,22 +29,26 @@ use tokio::sync::broadcast::error::RecvError;
 
 pub use config::{
     CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
-    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceMode,
-    default_env_var_for_provider, default_excluded_apps, default_secret_key_for_provider,
-    looks_like_plaintext_secret, parse_provider_preset,
+    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceInputMode,
+    VoiceMode, default_env_var_for_provider, default_excluded_apps,
+    default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
 };
 pub use mcp_connect::{
     McpAgentKind, McpConnectRequest, McpConnectResponse, apply_mcp_config_merge,
     generate_mcp_connect_response, merge_json_config_preserving_bom,
 };
 pub use models::{
-    BridgeDiscovery, BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView,
-    CreateWorkflowRequest, DoctorResponse, LatencyBreakdown, PendingApprovalView,
-    PendingApprovalsResponse, ProviderPatch, ProviderView, ProvidersResponse, ReplayResponse,
-    ReplayStep, SessionCommandRequest, SessionCommandResponse, SessionSpend, StatusResponse,
-    StopResponse, System1DeciderTier, UpdateProvidersRequest, VoiceState, WorkflowDefinition,
+    AccountsResponse, ApprovalAttestRequest, ApprovalAttestResponse, BridgeDiscovery,
+    BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest,
+    DoctorResponse, LatencyBreakdown, PendingApprovalView, PendingApprovalsResponse, ProviderPatch,
+    ProviderView, ProvidersResponse, ReplayResponse, ReplayStep, SafetyResponse, SaveSecretRequest,
+    SaveSecretResponse, SelectAccountRequest, SelectAccountResponse, SessionCommandRequest,
+    SessionCommandResponse, SessionSpend, StatusResponse, StopResponse, System1DeciderTier,
+    TestApprovalResponse, UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest,
+    VoiceState, VoiceStatusResponse, VoiceTranscriptRequest, VoiceTranscriptResponse,
+    WorkflowDefinition,
 };
-pub use store::{BrokerRuntimeState, probe_ollama_loopback};
+pub use store::{BrokerRuntimeState, LiveExecutionHook, probe_ollama_loopback};
 
 /// Security rejection reasons from [`LocalOriginGuard`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -232,6 +236,18 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
             "/v1/providers",
             get(get_providers_handler).put(put_providers_handler),
         )
+        .route("/v1/accounts", get(get_accounts_handler))
+        .route("/v1/accounts/select", put(put_accounts_select_handler))
+        .route("/v1/secrets", post(post_secrets_handler))
+        .route(
+            "/v1/safety",
+            get(get_safety_handler).put(put_safety_handler),
+        )
+        .route("/v1/voice/status", get(get_voice_status_handler))
+        .route("/v1/voice/mode", put(put_voice_mode_handler))
+        .route("/v1/voice/start", post(post_voice_start_handler))
+        .route("/v1/voice/stop", post(post_voice_stop_handler))
+        .route("/v1/voice/transcript", post(post_voice_transcript_handler))
         .route("/v1/replay", get(replay_handler))
         .route(
             "/v1/workflows",
@@ -241,6 +257,8 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
             "/v1/approvals/pending",
             get(get_pending_approvals_handler).post(forbid_api_approval_handler),
         )
+        .route("/v1/approvals/attest", post(post_approvals_attest_handler))
+        .route("/v1/approvals/test", post(post_approvals_test_handler))
         .route("/v1/approvals/{*rest}", any(forbid_api_approval_handler))
         .route("/v1/session/command", post(post_command_handler))
         .route("/v1/session/stop", post(post_stop_handler))
@@ -405,6 +423,119 @@ async fn put_providers_handler(
     Json(req): Json<UpdateProvidersRequest>,
 ) -> Json<ProvidersResponse> {
     Json(state.runtime.update_providers(req))
+}
+
+async fn get_accounts_handler(State(state): State<Arc<ApiState>>) -> Json<AccountsResponse> {
+    Json(state.runtime.accounts_snapshot().await)
+}
+
+async fn put_accounts_select_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<SelectAccountRequest>,
+) -> Response {
+    match state.runtime.select_account(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_secrets_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<SaveSecretRequest>,
+) -> Response {
+    match state.runtime.save_secret(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_safety_handler(State(state): State<Arc<ApiState>>) -> Json<SafetyResponse> {
+    Json(state.runtime.safety())
+}
+
+async fn put_safety_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<UpdateSafetyRequest>,
+) -> Response {
+    match state.runtime.update_safety(req) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_voice_status_handler(State(state): State<Arc<ApiState>>) -> Json<VoiceStatusResponse> {
+    Json(state.runtime.voice_status())
+}
+
+async fn put_voice_mode_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<UpdateVoiceModeRequest>,
+) -> Response {
+    match state.runtime.update_voice_mode(req) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_voice_start_handler(State(state): State<Arc<ApiState>>) -> Json<VoiceStatusResponse> {
+    Json(state.runtime.set_voice_listening(true))
+}
+
+async fn post_voice_stop_handler(State(state): State<Arc<ApiState>>) -> Json<VoiceStatusResponse> {
+    Json(state.runtime.set_voice_listening(false))
+}
+
+async fn post_voice_transcript_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<VoiceTranscriptRequest>,
+) -> Response {
+    match state.runtime.submit_voice_transcript(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_approvals_test_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Json<TestApprovalResponse> {
+    Json(state.runtime.create_test_approval_challenge())
+}
+
+async fn post_approvals_attest_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<ApprovalAttestRequest>,
+) -> Response {
+    match state.runtime.attest_approval(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "approval_attestation_rejected",
+                "message": msg
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn replay_handler(State(state): State<Arc<ApiState>>) -> Json<ReplayResponse> {
@@ -1178,6 +1309,375 @@ mod tests {
             let _: serde_json::Value =
                 serde_json::from_str(&parsed.snippet_json).expect("snippet valid json");
         }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn m4_accounts_secrets_safety_voice_and_approval_attest_endpoints_work_end_to_end() {
+        use symbiosis_os::{FakeDesktop, SecretStore};
+        use symbiosis_protocol::{ApprovalAttestation, ApprovalProfile, ToctouSnapshot};
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("symbiosis-api-m4-test-{}", Uuid::new_v4()));
+        let state = test_state(Some(temp_dir.clone()));
+        let vault = Arc::new(FakeDesktop::default());
+        state.runtime.set_secret_store(vault.clone());
+        let app = build_loopback_router(Arc::clone(&state));
+
+        // 1. GET /v1/accounts + PUT /v1/accounts/select
+        let acct_req = HttpRequest::builder()
+            .uri("/v1/accounts")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let acct_resp = app.clone().oneshot(acct_req).await.expect("accounts");
+        assert_eq!(acct_resp.status(), StatusCode::OK);
+        let accounts_body: AccountsResponse = serde_json::from_slice(
+            &to_bytes(acct_resp.into_body(), 65_536)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(accounts_body.accounts.len(), 5);
+        assert!(accounts_body.accounts.iter().any(|a| a.id == "agy"));
+        assert!(accounts_body.accounts.iter().any(|a| a.id == "codex"));
+        assert!(
+            accounts_body
+                .accounts
+                .iter()
+                .any(|a| a.id == "claude" && a.opt_in_tos_warning)
+        );
+
+        let select_req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/accounts/select")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&SelectAccountRequest {
+                    brain: "account:agy".to_owned(),
+                    model: None,
+                    base_url: None,
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let select_resp = app.clone().oneshot(select_req).await.expect("select");
+        assert_eq!(select_resp.status(), StatusCode::OK);
+        let selected: SelectAccountResponse = serde_json::from_slice(
+            &to_bytes(select_resp.into_body(), 65_536)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(selected.selected_brain, "account:agy");
+        assert!(selected.persisted);
+
+        // 2. POST /v1/secrets vaults into OS SecretStore and NEVER writes plaintext to config.toml or response!
+        let raw_secret = "AIzaSyLiveTestSecretKey9876543210";
+        let secret_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/secrets")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&SaveSecretRequest {
+                    provider: "gemini".to_owned(),
+                    api_key: raw_secret.to_owned(),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let secret_resp = app.clone().oneshot(secret_req).await.expect("secret");
+        assert_eq!(secret_resp.status(), StatusCode::OK);
+        let secret_raw_body = String::from_utf8(
+            to_bytes(secret_resp.into_body(), 65_536)
+                .await
+                .expect("bytes")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(
+            !secret_raw_body.contains(raw_secret),
+            "POST /v1/secrets must NEVER echo raw secret"
+        );
+        let saved_secret: SaveSecretResponse =
+            serde_json::from_str(&secret_raw_body).expect("json");
+        assert!(saved_secret.saved);
+        assert_eq!(saved_secret.provider, "gemini");
+        assert_eq!(saved_secret.masked_hint, "AIza...3210");
+        assert_eq!(
+            vault
+                .get_secret("provider.gemini.api_key")
+                .await
+                .expect("vaulted"),
+            raw_secret
+        );
+        let config_toml =
+            std::fs::read_to_string(temp_dir.join("config.toml")).expect("read config.toml");
+        assert!(
+            !config_toml.contains(raw_secret),
+            "config.toml must NEVER contain plaintext secret"
+        );
+
+        // 3. GET /v1/safety & PUT /v1/safety (HandsFreeAuto + immutable lock rejection)
+        let put_hf = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/safety")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&UpdateSafetyRequest {
+                    mode: Some(ApprovalProfile::HandsFreeAuto),
+                    confirm_send: Some(false),
+                    ..UpdateSafetyRequest::default()
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let hf_resp = app.clone().oneshot(put_hf).await.expect("put safety");
+        assert_eq!(hf_resp.status(), StatusCode::OK);
+        let safety_body: SafetyResponse =
+            serde_json::from_slice(&to_bytes(hf_resp.into_body(), 65_536).await.expect("bytes"))
+                .expect("json");
+        assert_eq!(safety_body.safety.mode, ApprovalProfile::HandsFreeAuto);
+        assert_eq!(safety_body.runtime_mode, Mode::Assist);
+        assert!(!safety_body.safety.confirm_send);
+        assert!(safety_body.safety.lock_delete);
+
+        // Reject attempts to disable delete / pay / shell / credentials!
+        for bad_json in [
+            serde_json::json!({ "lock_delete": false }),
+            serde_json::json!({ "confirm_pay": false }),
+            serde_json::json!({ "lock_shell": false }),
+            serde_json::json!({ "confirm_credentials": false }),
+        ] {
+            let bad_req = HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/v1/safety")
+                .header(header::HOST, "127.0.0.1:47777")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&bad_json).expect("ser")))
+                .expect("req");
+            let bad_resp = app.clone().oneshot(bad_req).await.expect("bad safety");
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "disabling locked category {bad_json} must be rejected"
+            );
+        }
+
+        // 4. Voice endpoints (/v1/voice/status, /v1/voice/mode, /start, /stop, /transcript)
+        let mut rx = state.runtime.subscribe();
+        let mode_req = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/v1/voice/mode")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&UpdateVoiceModeRequest {
+                    voice_mode: Some(VoiceMode::LocalWhisper),
+                    input_mode: Some(VoiceInputMode::PushToTalk),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let mode_resp = app.clone().oneshot(mode_req).await.expect("voice mode");
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+        let voice_status: VoiceStatusResponse = serde_json::from_slice(
+            &to_bytes(mode_resp.into_body(), 65_536)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+        assert_eq!(voice_status.voice_mode, VoiceMode::LocalWhisper);
+        assert_eq!(voice_status.input_mode, VoiceInputMode::PushToTalk);
+
+        let tr_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/voice/transcript")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&VoiceTranscriptRequest {
+                    text: "Click Search button".to_owned(),
+                    is_final: true,
+                    waveform_bars: None,
+                    target_app: Some("Firefox".to_owned()),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let tr_resp = app.clone().oneshot(tr_req).await.expect("transcript");
+        assert_eq!(tr_resp.status(), StatusCode::OK);
+        let tr_body: VoiceTranscriptResponse =
+            serde_json::from_slice(&to_bytes(tr_resp.into_body(), 65_536).await.expect("bytes"))
+                .expect("json");
+        assert!(tr_body.accepted);
+        assert!(tr_body.is_final);
+        assert!(tr_body.command_result.as_ref().is_some_and(|c| c.executed));
+
+        // Verify Transcript event was broadcast over /v1/events.
+        let mut saw_transcript = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, BrokerStreamEvent::Transcript { is_final: true, .. }) {
+                saw_transcript = true;
+            }
+        }
+        assert!(
+            saw_transcript,
+            "Transcript event must broadcast on /v1/events"
+        );
+
+        // 5. POST /v1/approvals/test + POST /v1/approvals/attest (HMAC + dwell >= 350ms)
+        let test_appr_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/approvals/test")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .expect("req");
+        let test_appr_resp = app.clone().oneshot(test_appr_req).await.expect("test appr");
+        assert_eq!(test_appr_resp.status(), StatusCode::OK);
+        let created: TestApprovalResponse = serde_json::from_slice(
+            &to_bytes(test_appr_resp.into_body(), 65_536)
+                .await
+                .expect("bytes"),
+        )
+        .expect("json");
+
+        let valid_toctou = ToctouSnapshot {
+            current_window_id: created.challenge.target_window_id.clone(),
+            current_bounds: created.challenge.target_bounds,
+            pixel_diff_ratio: 0.002,
+            captured_at_ms: created.challenge.issued_at_ms + 450,
+        };
+        let valid_att = ApprovalAttestation {
+            nonce: created.challenge.nonce.clone(),
+            action_digest: created.challenge.action_digest.clone(),
+            approved: true,
+            dwell_ms: 420,
+            scrolled_to_end: true,
+            physical_press_release: true,
+            f8_2fa_verified: false,
+            timed_out: false,
+            decided_at_ms: created.challenge.issued_at_ms + 420,
+        };
+
+        // 5a. Forged signature -> 403 Forbidden!
+        let forged_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/approvals/attest")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&ApprovalAttestRequest {
+                    attestation: valid_att.clone(),
+                    signature_hex: "00".repeat(32),
+                    toctou: valid_toctou.clone(),
+                    now_ms: Some(created.challenge.issued_at_ms + 460),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone()
+                .oneshot(forged_req)
+                .await
+                .expect("forged")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 5b. Sub-350ms dwell (even with valid HMAC!) -> 403 Forbidden!
+        let mut fast_att = valid_att.clone();
+        fast_att.dwell_ms = 200;
+        let fast_sig = state
+            .runtime
+            .approval_ipc_secret()
+            .sign_attestation(&fast_att);
+        let fast_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/approvals/attest")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&ApprovalAttestRequest {
+                    attestation: fast_att,
+                    signature_hex: fast_sig,
+                    toctou: valid_toctou.clone(),
+                    now_ms: Some(created.challenge.issued_at_ms + 460),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(fast_req).await.expect("fast").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 5c. Valid HMAC + dwell >= 350ms + valid TOCTOU -> 200 OK & executed & recorded!
+        let valid_sig = state
+            .runtime
+            .approval_ipc_secret()
+            .sign_attestation(&valid_att);
+        let ok_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/approvals/attest")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&ApprovalAttestRequest {
+                    attestation: valid_att.clone(),
+                    signature_hex: valid_sig.clone(),
+                    toctou: valid_toctou.clone(),
+                    now_ms: Some(created.challenge.issued_at_ms + 460),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        let ok_resp = app.clone().oneshot(ok_req).await.expect("ok attest");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let attested: ApprovalAttestResponse =
+            serde_json::from_slice(&to_bytes(ok_resp.into_body(), 65_536).await.expect("bytes"))
+                .expect("json");
+        assert!(attested.approved);
+        assert!(attested.executed);
+        assert_eq!(attested.action_id, created.action_id);
+
+        // 5d. Replay of the exact same signed attestation -> 403 Forbidden!
+        let replay_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/approvals/attest")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&ApprovalAttestRequest {
+                    attestation: valid_att,
+                    signature_hex: valid_sig,
+                    toctou: valid_toctou,
+                    now_ms: Some(created.challenge.issued_at_ms + 500),
+                })
+                .expect("ser"),
+            ))
+            .expect("req");
+        assert_eq!(
+            app.oneshot(replay_req).await.expect("replay").status(),
+            StatusCode::FORBIDDEN
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

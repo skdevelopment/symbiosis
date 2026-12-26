@@ -1,6 +1,7 @@
 //! Zero-SDK streaming Planner & Verifier providers, KV/cooldown routers, BYOK/local catalog,
 //! and opt-in sandboxed CLI subscription bridge.
 
+pub mod accounts;
 pub mod anthropic;
 pub mod cli_bridge;
 pub mod gemini;
@@ -20,8 +21,12 @@ use serde::{Deserialize, Serialize};
 use symbiosis_protocol::Action;
 use thiserror::Error;
 
+pub use accounts::{
+    DetectedAccount, build_account_bridge_provider, detect_provider_accounts,
+    detect_provider_accounts_in_dirs, primary_available_account, standard_account_search_dirs,
+};
 pub use anthropic::AnthropicMessagesProvider;
-pub use cli_bridge::{CliBridgeProtocol, SandboxedCliBridgeProvider};
+pub use cli_bridge::{CliBridgeProtocol, EphemeralScreenshotGuard, SandboxedCliBridgeProvider};
 pub use gemini::GeminiProvider;
 pub use http::{
     ActionStreamParser, DEFAULT_POOL_IDLE_TIMEOUT_SECS, HttpTransport, HttpTransportConfig,
@@ -475,7 +480,46 @@ pub struct CliBridgeSandboxSpec {
     pub kill_on_tool_attempt: bool,
 }
 
+fn default_safe_cli_env_allowlist() -> BTreeSet<String> {
+    [
+        "PATH",
+        "HOME",
+        "USER",
+        "TERM",
+        "LANG",
+        "XDG_*",
+        "SSL_CERT_*",
+        #[cfg(windows)]
+        "SYSTEMROOT",
+        #[cfg(windows)]
+        "COMSPEC",
+        #[cfg(windows)]
+        "WINDIR",
+        #[cfg(windows)]
+        "USERPROFILE",
+        #[cfg(windows)]
+        "APPDATA",
+        #[cfg(windows)]
+        "LOCALAPPDATA",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 impl CliBridgeSandboxSpec {
+    /// Preset for Antigravity (`agy acp`) with stripped env and tools disabled.
+    pub fn agy_acp() -> Self {
+        Self {
+            binary: "agy".to_owned(),
+            args: vec!["acp".to_owned()],
+            env_allowlist: default_safe_cli_env_allowlist(),
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        }
+    }
+
     /// Preset for `codex app-server --listen stdio://` with stripped env and tools disabled.
     pub fn codex_app_server() -> Self {
         Self {
@@ -488,10 +532,48 @@ impl CliBridgeSandboxSpec {
                 "read-only".to_owned(),
                 "--disable-mcp".to_owned(),
             ],
-            env_allowlist: ["PATH", "HOME", "LANG"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            env_allowlist: default_safe_cli_env_allowlist(),
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        }
+    }
+
+    /// Preset for single-turn `codex exec --ephemeral --sandbox read-only` fallback.
+    pub fn codex_exec() -> Self {
+        Self {
+            binary: "codex".to_owned(),
+            args: vec![
+                "exec".to_owned(),
+                "--ephemeral".to_owned(),
+                "--sandbox".to_owned(),
+                "read-only".to_owned(),
+            ],
+            env_allowlist: default_safe_cli_env_allowlist(),
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        }
+    }
+
+    /// Preset for `opencode acp` with stripped env and tools disabled.
+    pub fn opencode_acp() -> Self {
+        Self {
+            binary: "opencode".to_owned(),
+            args: vec!["acp".to_owned()],
+            env_allowlist: default_safe_cli_env_allowlist(),
+            disable_builtin_tools: true,
+            disable_mcp_servers: true,
+            kill_on_tool_attempt: true,
+        }
+    }
+
+    /// Preset for `gemini acp` with stripped env and tools disabled.
+    pub fn gemini_acp() -> Self {
+        Self {
+            binary: "gemini".to_owned(),
+            args: vec!["acp".to_owned()],
+            env_allowlist: default_safe_cli_env_allowlist(),
             disable_builtin_tools: true,
             disable_mcp_servers: true,
             kill_on_tool_attempt: true,
@@ -512,34 +594,42 @@ impl CliBridgeSandboxSpec {
                 "--tools".to_owned(),
                 String::new(),
             ],
-            env_allowlist: ["PATH", "HOME", "LANG"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            env_allowlist: default_safe_cli_env_allowlist(),
             disable_builtin_tools: true,
             disable_mcp_servers: true,
             kill_on_tool_attempt: true,
         }
     }
 
-    /// Filters ambient environment variables down strictly to `env_allowlist` and NEVER passes
-    /// known secret/API-key variable names.
+    /// Filters ambient environment variables down strictly to `env_allowlist` (supporting
+    /// trailing `*` prefixes like `XDG_*` and `SSL_CERT_*`) and NEVER passes known
+    /// secret/API-key variable names.
     pub fn filter_env<'a>(&self, ambient: &'a [(String, String)]) -> Vec<(&'a str, &'a str)> {
         ambient
             .iter()
             .filter(|(k, _)| {
-                let allowed = {
-                    #[cfg(windows)]
-                    {
-                        self.env_allowlist
-                            .iter()
-                            .any(|entry| entry.eq_ignore_ascii_case(k))
+                let allowed = self.env_allowlist.iter().any(|entry| {
+                    if let Some(prefix) = entry.strip_suffix('*') {
+                        #[cfg(windows)]
+                        {
+                            k.len() >= prefix.len()
+                                && k[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            k.starts_with(prefix)
+                        }
+                    } else {
+                        #[cfg(windows)]
+                        {
+                            entry.eq_ignore_ascii_case(k)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            entry == k
+                        }
                     }
-                    #[cfg(not(windows))]
-                    {
-                        self.env_allowlist.contains(k)
-                    }
-                };
+                });
                 allowed && !is_forbidden_secret_env_name(k)
             })
             .map(|(k, v)| (k.as_str(), v.as_str()))

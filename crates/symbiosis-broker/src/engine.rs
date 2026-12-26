@@ -39,8 +39,9 @@ use symbiosis_overlay::{
 };
 use symbiosis_policy::{ApprovalAuthority, CommitGuard, ReviewApproval, SafetyGate, ScopeGuard};
 use symbiosis_protocol::{
-    Action, ActionKind, ApprovalChallenge, ChallengeNonce, ControlNode, ControlRole,
-    ExecutionSurface, Mode, Origin, Point, Rect, RiskTier, SessionEvent, TargetRef, ToctouSnapshot,
+    Action, ActionKind, ApprovalChallenge, ApprovalProfile, ChallengeNonce, ControlNode,
+    ControlRole, ExecutionSurface, Mode, Origin, Point, Rect, RiskTier, SafetyPolicyConfig,
+    SessionEvent, TargetRef, ToctouSnapshot,
 };
 use symbiosis_providers::{
     KvMode, PlanOptions, PlannerProvider, PlannerRequest, PlannerStreamEvent,
@@ -174,6 +175,7 @@ pub struct TurnReplayRecord {
 #[derive(Debug, Clone)]
 pub struct OrchestratorConfig {
     pub mode: Mode,
+    pub safety_policy: SafetyPolicyConfig,
     pub surface: ExecutionSurface,
     pub commit_cooldown_ms: u64,
     pub max_steps: usize,
@@ -189,6 +191,7 @@ impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
             mode: Mode::ConfirmRisky,
+            safety_policy: SafetyPolicyConfig::default(),
             surface: ExecutionSurface::ForegroundPrimary,
             commit_cooldown_ms: 60_000,
             max_steps: 12,
@@ -217,6 +220,8 @@ pub struct TurnInput {
     pub speculative_completion_speech: Vec<String>,
     /// Optional execution surface override for this turn.
     pub surface: Option<ExecutionSurface>,
+    /// Optional pre-masked JPEG screenshot frame forwarded to multimodal planners / CLI bridges.
+    pub image_jpeg: Option<Vec<u8>>,
     /// Evaluate everything without executing OS inputs.
     pub dry_run: bool,
     /// Highlight targets on HUD (`Mode::Assist` / `--guide`) without sending OS inputs.
@@ -600,6 +605,23 @@ impl<D: DesktopDriver> Orchestrator<D> {
         self.runtime.set_mode(mode);
     }
 
+    const fn effective_dry_run(&self, input_dry_run: bool) -> bool {
+        input_dry_run || matches!(self.config.safety_policy.mode, ApprovalProfile::DryRun)
+    }
+
+    const fn effective_guide_only(&self, input_guide_only: bool) -> bool {
+        if input_guide_only {
+            return true;
+        }
+        match self.config.safety_policy.mode {
+            ApprovalProfile::HandsFreeAuto => false,
+            ApprovalProfile::Guide => true,
+            ApprovalProfile::ConfirmRisky | ApprovalProfile::DryRun => {
+                matches!(self.config.mode, Mode::Assist)
+            }
+        }
+    }
+
     pub fn driver(&self) -> &Arc<D> {
         &self.driver
     }
@@ -711,7 +733,9 @@ impl<D: DesktopDriver> Orchestrator<D> {
             return Err("broker is in Preempted mode; user must resume before acting".to_owned());
         }
 
-        let decision = self.safety_gate.classify(action);
+        let decision = self
+            .safety_gate
+            .evaluate_with_config(action, &self.config.safety_policy);
         self.runtime.publish(BrokerStreamEvent::SafetyVerdict {
             action_id: action.id.clone(),
             risk_tier: decision.risk_tier,
@@ -1035,8 +1059,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
                                 None,
                                 "Tier 0 Instant (<1 ms)",
                                 active_surface,
-                                input.dry_run,
-                                input.guide_only || self.config.mode == Mode::Assist,
+                                self.effective_dry_run(input.dry_run),
+                                self.effective_guide_only(input.guide_only),
                                 &input.speculative_completion_speech,
                                 now_ms,
                                 0,
@@ -1210,8 +1234,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
                                 matched_node.as_ref(),
                                 "Tier 0 Semantic AX Recipe",
                                 step_surface,
-                                input.dry_run,
-                                input.guide_only || self.config.mode == Mode::Assist,
+                                self.effective_dry_run(input.dry_run),
+                                self.effective_guide_only(input.guide_only),
                                 &[],
                                 now_ms,
                                 steps_executed,
@@ -1458,6 +1482,7 @@ impl<D: DesktopDriver> Orchestrator<D> {
             };
             let plan_opts = PlanOptions {
                 kv_mode: Some(KvMode::FastAct),
+                image_jpeg: input.image_jpeg.clone(),
                 screen_size: Some((frame.signature.width, frame.signature.height)),
                 ..PlanOptions::default()
             };
@@ -1641,8 +1666,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
                                 matched_ctrl.as_ref(),
                                 &tier_label,
                                 step_surface,
-                                input.dry_run,
-                                input.guide_only || self.config.mode == Mode::Assist,
+                                self.effective_dry_run(input.dry_run),
+                                self.effective_guide_only(input.guide_only),
                                 now_ms.saturating_add((steps_executed as u64) * 50),
                                 steps_executed,
                                 &mut ledger,
@@ -2066,8 +2091,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
                         res.matched_control.as_ref(),
                         res.tier.label(),
                         step_surface,
-                        input.dry_run,
-                        input.guide_only || self.config.mode == Mode::Assist,
+                        self.effective_dry_run(input.dry_run),
+                        self.effective_guide_only(input.guide_only),
                         &input.speculative_completion_speech,
                         now_ms,
                         0,
@@ -2134,8 +2159,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
                         None,
                         "Offline L0 Synthesis (No Planner Configured)",
                         active_surface,
-                        input.dry_run,
-                        input.guide_only || self.config.mode == Mode::Assist,
+                        self.effective_dry_run(input.dry_run),
+                        self.effective_guide_only(input.guide_only),
                         &input.speculative_completion_speech,
                         now_ms,
                         0,
@@ -2239,7 +2264,9 @@ impl<D: DesktopDriver> Orchestrator<D> {
             return StepOutcome::Blocked(reason);
         }
 
-        let decision = self.safety_gate.classify(action);
+        let decision = self
+            .safety_gate
+            .evaluate_with_config(action, &self.config.safety_policy);
         ledger.safety_gate_us += elapsed_us(t_safety);
 
         self.runtime.publish(BrokerStreamEvent::Session {
@@ -2949,9 +2976,20 @@ fn build_observation_summary(
     let visible: Vec<String> = controls
         .iter()
         .filter(|c| c.enabled && !c.is_password && c.role != ControlRole::PasswordField)
-        .take(24)
+        .take(48)
         .enumerate()
-        .map(|(i, c)| format!("#{} [{:?}] \"{}\"", i + 1, c.role, c.label))
+        .map(|(i, c)| {
+            format!(
+                "#{} [{:?}] \"{}\" ({},{},{}x{})",
+                i + 1,
+                c.role,
+                c.label,
+                c.bounds.x,
+                c.bounds.y,
+                c.bounds.width,
+                c.bounds.height
+            )
+        })
         .collect();
     if !visible.is_empty() {
         out.push_str("\nControls: ");

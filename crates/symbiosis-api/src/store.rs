@@ -3,28 +3,54 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use symbiosis_os::{OsCapabilities, detect_host_diagnostics_async, host_capabilities};
+use async_trait::async_trait;
+use symbiosis_approval::IpcSecretKey;
+use symbiosis_os::{OsCapabilities, SecretStore, detect_host_diagnostics_async, host_capabilities};
 use symbiosis_overlay::DynamicIslandState;
-use symbiosis_policy::{SafetyGate, SecretString};
+use symbiosis_policy::{ApprovalAuthority, CommitGuard, SafetyGate, SecretString};
 use symbiosis_protocol::{
-    Action, ActionKind, ChallengeNonce, ExecutionSurface, Mode, Origin, RiskTier, SessionEvent,
-    TargetRef, ThemeSpec,
+    Action, ActionKind, ApprovalChallenge, ApprovalProfile, ChallengeNonce, ExecutionSurface,
+    FrameSignature, Mode, Origin, Rect, RiskTier, SafetyPolicyConfig, SessionEvent, TargetRef,
+    ThemeSpec,
 };
-use symbiosis_providers::{ProviderKind, ProviderProfile, builtin_provider_catalog};
+use symbiosis_providers::{
+    ProviderKind, ProviderProfile, builtin_provider_catalog, detect_provider_accounts,
+    primary_available_account,
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::config::{ConfigError, ConfigResponse, DeciderKind, SymbiosisConfig};
-use crate::models::{
-    BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest,
-    DoctorResponse, LatencyBreakdown, PendingApprovalView, ProviderView, ProvidersResponse,
-    ReplayResponse, ReplayStep, SessionCommandRequest, SessionCommandResponse, SessionSpend,
-    StatusResponse, StopResponse, System1DeciderTier, UpdateProvidersRequest, VoiceState,
-    WorkflowDefinition,
+use crate::config::{
+    CliBridgePreset, ConfigError, ConfigResponse, DeciderKind, ProviderConfig, SymbiosisConfig,
+    VoiceInputMode, VoiceMode, parse_provider_preset,
 };
+use crate::models::{
+    AccountsResponse, ApprovalAttestRequest, ApprovalAttestResponse, BrokerStreamEvent,
+    CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest, DoctorResponse, LatencyBreakdown,
+    PendingApprovalView, ProviderView, ProvidersResponse, ReplayResponse, ReplayStep,
+    SafetyResponse, SaveSecretRequest, SaveSecretResponse, SelectAccountRequest,
+    SelectAccountResponse, SessionCommandRequest, SessionCommandResponse, SessionSpend,
+    StatusResponse, StopResponse, System1DeciderTier, TestApprovalResponse, UpdateProvidersRequest,
+    UpdateSafetyRequest, UpdateVoiceModeRequest, VoiceState, VoiceStatusResponse,
+    VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
+};
+
+/// Optional async hook wired by `symbiosis-broker` to connect loopback API mutations
+/// (`/v1/accounts/select`, `/v1/secrets`, `/v1/voice/transcript`, `/v1/approvals/attest`)
+/// to live provider hot-reload and `Orchestrator` / `DesktopDriver` execution.
+#[async_trait]
+pub trait LiveExecutionHook: Send + Sync {
+    async fn on_provider_changed(&self, _config: &SymbiosisConfig) {}
+    async fn on_execute_approved_action(&self, _action: &Action) -> Result<(), String> {
+        Ok(())
+    }
+    async fn on_execute_voice_command(&self, _text: &str) -> Option<SessionCommandResponse> {
+        None
+    }
+}
 
 #[derive(Debug)]
 struct InnerState {
@@ -33,22 +59,33 @@ struct InnerState {
     surface: ExecutionSurface,
     capabilities: CapabilitiesView,
     voice: VoiceState,
+    voice_mode: VoiceMode,
+    voice_input_mode: VoiceInputMode,
+    last_partial_transcript: Option<String>,
+    last_final_transcript: Option<String>,
     theme: ThemeSpec,
     island: DynamicIslandState,
     spend: SessionSpend,
+    selected_brain: String,
+    active_provider_name: String,
     active_planner: ProviderKind,
     active_decider: System1DeciderTier,
     decider_timeout_ms: u64,
     bias_cancellation_enabled: bool,
     cli_bridge: CliBridgeConfigView,
+    safety_policy: SafetyPolicyConfig,
     user_config: SymbiosisConfig,
     providers: Vec<ProviderProfile>,
     enabled_providers: HashMap<ProviderKind, bool>,
     /// Vaulted API keys stored as zeroizing `SecretString`; NEVER returned by any GET route.
     api_key_vault: HashMap<ProviderKind, SecretString>,
+    /// Named secrets (including decider keys like `jev`) stored as zeroizing `SecretString`.
+    named_secret_vault: HashMap<String, SecretString>,
     replay_steps: Vec<ReplayStep>,
     workflows: Vec<WorkflowDefinition>,
     pending_approvals: Vec<PendingApprovalView>,
+    /// Active approval challenges keyed by `ChallengeNonce` awaiting HMAC-signed attestation.
+    pending_challenges: HashMap<String, (ApprovalChallenge, Action)>,
     next_epoch: u64,
 }
 
@@ -56,6 +93,10 @@ struct InnerState {
 pub struct BrokerRuntimeState {
     inner: RwLock<InnerState>,
     safety_gate: SafetyGate,
+    approval_authority: ApprovalAuthority,
+    approval_ipc_secret: IpcSecretKey,
+    secret_store: RwLock<Option<Arc<dyn SecretStore>>>,
+    execution_hook: RwLock<Option<Arc<dyn LiveExecutionHook>>>,
     config_dir: Option<PathBuf>,
     events_tx: broadcast::Sender<BrokerStreamEvent>,
 }
@@ -69,6 +110,7 @@ impl std::fmt::Debug for BrokerRuntimeState {
 }
 
 impl BrokerRuntimeState {
+    #[allow(clippy::too_many_lines)]
     pub fn new(mode: Mode, capabilities: &OsCapabilities, config_dir: Option<PathBuf>) -> Self {
         let providers = builtin_provider_catalog();
         let mut enabled_providers = HashMap::new();
@@ -122,6 +164,20 @@ impl BrokerRuntimeState {
             disable_mcp_servers: loaded_config.cli_bridge.disable_mcp_servers,
             kill_on_tool_attempt: loaded_config.cli_bridge.kill_on_tool_attempt,
         };
+        let voice_mode = loaded_config.voice.mode;
+        let voice_input_mode = loaded_config.voice.input_mode;
+        let safety_policy = loaded_config.safety.clone();
+        let (selected_brain, active_provider_name) =
+            infer_initial_brain(&loaded_config, &providers);
+        let approval_ipc_secret = IpcSecretKey::generate().unwrap_or_else(|_| {
+            // Deterministic fallback only if OS CSPRNG ever failed; still 256-bit per process.
+            let id_bytes = Uuid::new_v4().into_bytes();
+            let id_bytes2 = Uuid::new_v4().into_bytes();
+            let mut key = [0_u8; 32];
+            key[..16].copy_from_slice(&id_bytes);
+            key[16..].copy_from_slice(&id_bytes2);
+            IpcSecretKey::from_bytes(key)
+        });
 
         Self {
             inner: RwLock::new(InnerState {
@@ -130,6 +186,10 @@ impl BrokerRuntimeState {
                 surface: ExecutionSurface::ForegroundPrimary,
                 capabilities: CapabilitiesView::from(capabilities),
                 voice: VoiceState::default(),
+                voice_mode,
+                voice_input_mode,
+                last_partial_transcript: None,
+                last_final_transcript: None,
                 theme: loaded_theme,
                 island,
                 spend: SessionSpend {
@@ -138,23 +198,75 @@ impl BrokerRuntimeState {
                     completion_tokens: 162,
                     zero_token_decider_calls: 14,
                 },
+                selected_brain,
+                active_provider_name,
                 active_planner,
                 active_decider,
                 decider_timeout_ms,
                 bias_cancellation_enabled,
                 cli_bridge,
+                safety_policy,
                 user_config: loaded_config,
                 providers,
                 enabled_providers,
                 api_key_vault: HashMap::new(),
+                named_secret_vault: HashMap::new(),
                 replay_steps,
                 workflows: loaded_workflows,
                 pending_approvals: Vec::new(),
+                pending_challenges: HashMap::new(),
                 next_epoch,
             }),
             safety_gate: SafetyGate::new(),
+            approval_authority: ApprovalAuthority::new(),
+            approval_ipc_secret,
+            secret_store: RwLock::new(None),
+            execution_hook: RwLock::new(None),
             config_dir,
             events_tx,
+        }
+    }
+
+    /// Attaches an OS [`SecretStore`] backend for `POST /v1/secrets` persistence.
+    pub fn set_secret_store(&self, store: Arc<dyn SecretStore>) {
+        if let Ok(mut guard) = self.secret_store.write() {
+            *guard = Some(store);
+        }
+    }
+
+    /// Attaches a [`LiveExecutionHook`] wired by `symbiosis-broker` for live provider hot-reload,
+    /// voice transcript execution, and attested approval execution.
+    pub fn set_execution_hook(&self, hook: Arc<dyn LiveExecutionHook>) {
+        if let Ok(mut guard) = self.execution_hook.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Returns the per-session ephemeral 256-bit HMAC-SHA256 signing key shared strictly
+    /// in-process with the broker and isolated `symbiosis-approval` subprocess.
+    ///
+    /// NEVER exposed by any HTTP endpoint.
+    pub fn approval_ipc_secret(&self) -> &IpcSecretKey {
+        &self.approval_ipc_secret
+    }
+
+    /// Returns a stored secret from the in-memory zeroizing vault if present.
+    pub fn get_vaulted_secret(&self, key: &str) -> Option<SecretString> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.named_secret_vault.get(key).cloned())
+    }
+
+    /// Updates the reported active brain / provider label (used during broker startup auto-wiring).
+    pub fn set_active_brain_display(
+        &self,
+        brain: impl Into<String>,
+        provider_name: impl Into<String>,
+    ) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.selected_brain = brain.into();
+            guard.active_provider_name = provider_name.into();
         }
     }
 
@@ -392,6 +504,12 @@ impl BrokerRuntimeState {
                     model.trim().clone_into(&mut profile.default_model);
                 }
             }
+            guard.safety_policy = config.safety.clone();
+            guard.voice_mode = config.voice.mode;
+            guard.voice_input_mode = config.voice.input_mode;
+            if let Some(ref brain) = config.selected_brain {
+                guard.selected_brain.clone_from(brain);
+            }
             guard.user_config = config;
             (
                 theme_changed,
@@ -540,6 +658,720 @@ impl BrokerRuntimeState {
         Ok(wf)
     }
 
+    /// Returns detected provider accounts (`agy`, `codex`, `opencode`, `gemini`, `claude`),
+    /// active brain/provider, active System-1 decider, and local Ollama reachability.
+    pub async fn accounts_snapshot(&self) -> AccountsResponse {
+        let accounts = detect_provider_accounts();
+        let ollama_reachable = probe_ollama_loopback().await;
+        let guard = self.inner.read().expect("runtime state lock");
+        AccountsResponse {
+            accounts,
+            selected_brain: guard.selected_brain.clone(),
+            active_provider_name: guard.active_provider_name.clone(),
+            active_planner: guard.active_planner,
+            active_decider: guard.active_decider,
+            ollama_reachable,
+        }
+    }
+
+    /// Switches active brain immediately (`account:agy`, `account:codex`, `byok:gemini`,
+    /// `byok:openai`, `byok:anthropic`, `byok:openrouter`, `local:ollama`, etc.),
+    /// persists to `0600 config.toml`, and hot-reloads any live broker hook.
+    #[allow(clippy::too_many_lines)]
+    pub async fn select_account(
+        &self,
+        req: SelectAccountRequest,
+    ) -> Result<SelectAccountResponse, String> {
+        let brain = req.brain.trim().to_ascii_lowercase();
+        if brain.is_empty() {
+            return Err("brain identifier must not be empty".to_owned());
+        }
+
+        let detected = detect_provider_accounts();
+        let (next_cfg, active_provider_name) = {
+            let guard = self.inner.read().expect("runtime state lock");
+            let mut cfg = guard.user_config.clone();
+
+            let label = if let Some(acct_id) = brain.strip_prefix("account:") {
+                let (preset, default_bin, display) = match acct_id {
+                    "agy" | "antigravity" => (
+                        CliBridgePreset::AgyAcp,
+                        "agy",
+                        "Antigravity (agy acp)".to_owned(),
+                    ),
+                    "codex" | "chatgpt" => (
+                        CliBridgePreset::CodexAppServer,
+                        "codex",
+                        "Codex (codex app-server)".to_owned(),
+                    ),
+                    "opencode" => (
+                        CliBridgePreset::OpencodeAcp,
+                        "opencode",
+                        "OpenCode (opencode acp)".to_owned(),
+                    ),
+                    "gemini" => (
+                        CliBridgePreset::GeminiAcp,
+                        "gemini",
+                        "Gemini CLI (gemini acp)".to_owned(),
+                    ),
+                    "claude" => (
+                        CliBridgePreset::AcpClaude,
+                        "claude",
+                        "Claude CLI (opt-in stream-json)".to_owned(),
+                    ),
+                    other => {
+                        return Err(format!(
+                            "unknown account brain 'account:{other}' (expected agy, codex, opencode, gemini, or claude)"
+                        ));
+                    }
+                };
+                let resolved_bin = detected
+                    .iter()
+                    .find(|a| a.id == default_bin)
+                    .and_then(|a| a.binary_path.clone())
+                    .unwrap_or_else(|| default_bin.to_owned());
+                cfg.provider = ProviderConfig::for_preset(ProviderKind::CliBridge);
+                cfg.cli_bridge.enabled = true;
+                cfg.cli_bridge.preset = preset;
+                cfg.cli_bridge.binary = resolved_bin;
+                cfg.cli_bridge.disable_builtin_tools = true;
+                cfg.cli_bridge.disable_mcp_servers = true;
+                cfg.cli_bridge.kill_on_tool_attempt = true;
+                display
+            } else if let Some(byok_slug) = brain.strip_prefix("byok:") {
+                let kind = parse_provider_preset(byok_slug)
+                    .ok_or_else(|| format!("unknown BYOK provider 'byok:{byok_slug}'"))?;
+                cfg.provider = ProviderConfig::for_preset(kind);
+                cfg.cli_bridge.enabled = false;
+                format!("BYOK ({kind:?})")
+            } else if let Some(local_slug) = brain.strip_prefix("local:") {
+                let kind = parse_provider_preset(local_slug)
+                    .ok_or_else(|| format!("unknown local provider 'local:{local_slug}'"))?;
+                cfg.provider = ProviderConfig::for_preset(kind);
+                cfg.cli_bridge.enabled = false;
+                format!("Local ({kind:?})")
+            } else {
+                return Err(format!(
+                    "invalid brain '{brain}': expected prefix 'account:', 'byok:', or 'local:'"
+                ));
+            };
+
+            if let Some(ref model) = req.model
+                && !model.trim().is_empty()
+            {
+                cfg.provider.model = Some(model.trim().to_owned());
+            }
+            if let Some(ref base_url) = req.base_url
+                && !base_url.trim().is_empty()
+            {
+                cfg.provider.base_url = Some(base_url.trim().to_owned());
+            }
+            cfg.selected_brain = Some(brain.clone());
+            (cfg, label)
+        };
+
+        next_cfg.validate().map_err(|e| e.to_string())?;
+        let mut persisted = false;
+        if let Some(dir) = self.config_dir.as_deref() {
+            next_cfg
+                .save_to_path(&dir.join("config.toml"))
+                .map_err(|e| e.to_string())?;
+            persisted = true;
+        }
+
+        let active_planner = next_cfg.provider.preset;
+        {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.selected_brain.clone_from(&brain);
+            guard.active_provider_name.clone_from(&active_provider_name);
+            guard.active_planner = active_planner;
+            guard.cli_bridge = CliBridgeConfigView {
+                enabled: next_cfg.cli_bridge.enabled,
+                binary: next_cfg.cli_bridge.binary.clone(),
+                disable_builtin_tools: next_cfg.cli_bridge.disable_builtin_tools,
+                disable_mcp_servers: next_cfg.cli_bridge.disable_mcp_servers,
+                kill_on_tool_attempt: next_cfg.cli_bridge.kill_on_tool_attempt,
+            };
+            guard.user_config = next_cfg.clone();
+        }
+
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        if let Some(h) = hook {
+            h.on_provider_changed(&next_cfg).await;
+        }
+
+        self.publish(BrokerStreamEvent::AccountSelected {
+            brain: brain.clone(),
+            provider_name: active_provider_name.clone(),
+            timestamp_ms: now_ms(),
+        });
+
+        Ok(SelectAccountResponse {
+            selected_brain: brain,
+            active_provider_name,
+            active_planner,
+            persisted,
+        })
+    }
+
+    /// Vaults a BYOK API key (`gemini`, `openai`, `anthropic`, `openrouter`, `deepseek`, `jev`)
+    /// directly into the OS `SecretStore` (or in-memory zeroizing vault fallback when headless)
+    /// and hot-reloads the live provider/decider. NEVER writes raw secrets to `config.toml`!
+    pub async fn save_secret(&self, req: SaveSecretRequest) -> Result<SaveSecretResponse, String> {
+        let provider_slug = req.provider.trim().to_ascii_lowercase();
+        let trimmed_key = req.api_key.trim();
+        if trimmed_key.is_empty() {
+            return Err("api_key must not be empty".to_owned());
+        }
+
+        let (canonical_slug, secret_key, mapped_kind) = match provider_slug.as_str() {
+            "gemini" | "google" => (
+                "gemini",
+                "provider.gemini.api_key",
+                Some(ProviderKind::Gemini),
+            ),
+            "openai" => (
+                "openai",
+                "provider.openai.api_key",
+                Some(ProviderKind::OpenAi),
+            ),
+            "anthropic" | "claude" => (
+                "anthropic",
+                "provider.anthropic.api_key",
+                Some(ProviderKind::Anthropic),
+            ),
+            "openrouter" | "openrouter_zdr" => (
+                "openrouter",
+                "provider.openrouter_zdr.api_key",
+                Some(ProviderKind::OpenRouterZdr),
+            ),
+            "deepseek" => (
+                "deepseek",
+                "provider.deepseek.api_key",
+                Some(ProviderKind::DeepSeek),
+            ),
+            "jev" | "system_one_jev" => ("jev", "decider.systemone_jev.api_key", None),
+            other => {
+                return Err(format!(
+                    "unsupported secret provider '{other}' (expected gemini, openai, anthropic, openrouter, deepseek, or jev)"
+                ));
+            }
+        };
+
+        let store_opt = self.secret_store.read().ok().and_then(|g| g.clone());
+        if let Some(store) = store_opt {
+            // Best-effort OS SecretStore write; if headless/no keychain, still hold in zeroizing RAM vault.
+            let _ = store.put_secret(secret_key, trimmed_key).await;
+            if canonical_slug == "gemini" {
+                let _ = store
+                    .put_secret("decider.gemini_decision2.api_key", trimmed_key)
+                    .await;
+            }
+        }
+
+        let masked_hint = mask_secret_hint(trimmed_key);
+        let cfg_snapshot = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            let secret = SecretString::new(trimmed_key.to_owned());
+            guard
+                .named_secret_vault
+                .insert(secret_key.to_owned(), secret.clone());
+            if canonical_slug == "gemini" {
+                guard.named_secret_vault.insert(
+                    "decider.gemini_decision2.api_key".to_owned(),
+                    secret.clone(),
+                );
+            }
+            if let Some(kind) = mapped_kind {
+                guard.api_key_vault.insert(kind, secret);
+                guard.enabled_providers.insert(kind, true);
+            }
+            guard.user_config.clone()
+        };
+
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        if let Some(h) = hook {
+            h.on_provider_changed(&cfg_snapshot).await;
+        }
+
+        Ok(SaveSecretResponse {
+            saved: true,
+            provider: canonical_slug.to_owned(),
+            masked_hint,
+        })
+    }
+
+    /// Returns the current [`SafetyPolicyConfig`] and immutable locked categories.
+    pub fn safety(&self) -> SafetyResponse {
+        let guard = self.inner.read().expect("runtime state lock");
+        SafetyResponse {
+            safety: guard.safety_policy.clone(),
+            runtime_mode: guard.mode,
+            locked_categories: vec![
+                "delete".to_owned(),
+                "pay".to_owned(),
+                "shell".to_owned(),
+                "credentials".to_owned(),
+                "hard_forbidden".to_owned(),
+            ],
+        }
+    }
+
+    /// Updates editable [`SafetyPolicyConfig`], persists to `0600 config.toml`, and updates
+    /// runtime [`Mode`]. Rejects any attempt to disable `delete`, `pay`, `shell`, or `credentials`.
+    pub fn update_safety(&self, req: UpdateSafetyRequest) -> Result<SafetyResponse, String> {
+        let mut next_safety = {
+            let guard = self.inner.read().expect("runtime state lock");
+            guard.safety_policy.clone()
+        };
+
+        if let Some(mode) = req.mode {
+            next_safety.mode = mode;
+        }
+        if let Some(v) = req.confirm_send {
+            next_safety.confirm_send = v;
+        }
+        if let Some(v) = req.confirm_new_recipient {
+            next_safety.confirm_new_recipient = v;
+        }
+        if let Some(v) = req.confirm_system_settings {
+            next_safety.confirm_system_settings = v;
+        }
+        if let Some(v) = req.lock_delete {
+            next_safety.lock_delete = v;
+        }
+        if let Some(v) = req.lock_pay {
+            next_safety.lock_pay = v;
+        }
+        if let Some(v) = req.lock_shell {
+            next_safety.lock_shell = v;
+        }
+        if let Some(v) = req.lock_credentials {
+            next_safety.lock_credentials = v;
+        }
+
+        next_safety.validate()?;
+
+        let runtime_mode = next_safety.mode.to_runtime_mode();
+        let (session_id, island, ts, cfg_to_save) = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.safety_policy = next_safety.clone();
+            guard.mode = runtime_mode;
+            guard.island.mode = runtime_mode;
+            guard.island.status_text = match next_safety.mode {
+                ApprovalProfile::HandsFreeAuto => "Hands-Free Auto · Risky Locks Armed".to_owned(),
+                ApprovalProfile::ConfirmRisky => "Ready · Foreground Voice".to_owned(),
+                ApprovalProfile::Guide => "Guide HUD · Highlights Only".to_owned(),
+                ApprovalProfile::DryRun => "Dry-Run · Read-Only".to_owned(),
+            };
+            guard.user_config.safety = next_safety.clone();
+            guard.user_config.default_mode = runtime_mode;
+            (
+                guard.session_id.clone(),
+                guard.island.clone(),
+                now_ms(),
+                guard.user_config.clone(),
+            )
+        };
+
+        if let Some(dir) = self.config_dir.as_deref() {
+            cfg_to_save
+                .save_to_path(&dir.join("config.toml"))
+                .map_err(|e| e.to_string())?;
+        }
+
+        self.publish(BrokerStreamEvent::SafetyPolicyUpdated {
+            safety: next_safety,
+            mode: runtime_mode,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::Session {
+            event: SessionEvent::ModeChanged {
+                session_id,
+                mode: runtime_mode,
+                timestamp_ms: ts,
+            },
+        });
+        self.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: ts,
+        });
+
+        Ok(self.safety())
+    }
+
+    /// Returns live voice pipeline status for `GET /v1/voice/status`.
+    pub fn voice_status(&self) -> VoiceStatusResponse {
+        let guard = self.inner.read().expect("runtime state lock");
+        VoiceStatusResponse {
+            listening: guard.voice.listening,
+            voice_mode: guard.voice_mode,
+            input_mode: guard.voice_input_mode,
+            pipeline: guard.voice.pipeline.clone(),
+            voice_guard_armed: guard.voice.voice_guard_armed,
+            waveform_bars: guard.voice.waveform_bars.clone(),
+            last_partial_transcript: guard.last_partial_transcript.clone(),
+            last_final_transcript: guard.last_final_transcript.clone(),
+        }
+    }
+
+    /// Updates voice STT/realtime mode and trigger mode (`PUT /v1/voice/mode`).
+    pub fn update_voice_mode(
+        &self,
+        req: UpdateVoiceModeRequest,
+    ) -> Result<VoiceStatusResponse, String> {
+        let cfg_to_save = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            if let Some(vm) = req.voice_mode {
+                guard.voice_mode = vm;
+                guard.user_config.voice.mode = vm;
+                guard.voice.pipeline = match vm {
+                    VoiceMode::LocalWhisper => "cpal + Silero VAD + Local Whisper STT".to_owned(),
+                    VoiceMode::GeminiLive => "cpal + Gemini Live Bidirectional Audio".to_owned(),
+                    VoiceMode::OpenAiRealtime => {
+                        "cpal + OpenAI Realtime WebSocket Audio".to_owned()
+                    }
+                    VoiceMode::LocalOnly => "cpal + Local VAD + Offline STT".to_owned(),
+                    VoiceMode::HybridLocal => {
+                        "cpal + AEC3 + Silero VAD + Smart Turn + sherpa-onnx".to_owned()
+                    }
+                };
+            }
+            if let Some(im) = req.input_mode {
+                guard.voice_input_mode = im;
+                guard.user_config.voice.input_mode = im;
+            }
+            guard.user_config.clone()
+        };
+
+        if let Some(dir) = self.config_dir.as_deref() {
+            cfg_to_save
+                .save_to_path(&dir.join("config.toml"))
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(self.voice_status())
+    }
+
+    /// Starts or stops live voice listening (`POST /v1/voice/start`, `POST /v1/voice/stop`).
+    pub fn set_voice_listening(&self, listening: bool) -> VoiceStatusResponse {
+        let ts = now_ms();
+        let (bars, island) = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.voice.listening = listening;
+            let bars = if listening {
+                vec![24, 52, 78, 60, 40, 68, 50, 26]
+            } else {
+                vec![8, 8, 8, 8, 8, 8, 8, 8]
+            };
+            guard.voice.waveform_bars.clone_from(&bars);
+            guard.island.voice_active = listening;
+            guard.island.waveform_bars.clone_from(&bars);
+            guard.island.status_text = if listening {
+                "Listening · Speak Anytime".to_owned()
+            } else {
+                "Mic Muted · Idle".to_owned()
+            };
+            (bars, guard.island.clone())
+        };
+
+        self.publish(BrokerStreamEvent::Waveform {
+            levels: bars,
+            voice_active: listening,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: ts,
+        });
+
+        self.voice_status()
+    }
+
+    /// Ingests live partial or final speech transcripts (`POST /v1/voice/transcript`),
+    /// broadcasts waveform/transcript events over `/v1/events`, and executes finalized speech.
+    pub async fn submit_voice_transcript(
+        &self,
+        req: VoiceTranscriptRequest,
+    ) -> Result<VoiceTranscriptResponse, String> {
+        let text = req.text.trim().to_owned();
+        if text.is_empty() {
+            return Err("transcript text must not be empty".to_owned());
+        }
+        let ts = now_ms();
+        let bars = req
+            .waveform_bars
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| {
+                if req.is_final {
+                    vec![20, 48, 72, 54, 32, 60, 42, 22]
+                } else {
+                    vec![34, 66, 92, 74, 52, 84, 62, 38]
+                }
+            });
+
+        {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.voice.listening = true;
+            guard.voice.waveform_bars.clone_from(&bars);
+            guard.island.voice_active = true;
+            guard.island.waveform_bars.clone_from(&bars);
+            if req.is_final {
+                guard.last_final_transcript = Some(text.clone());
+                guard.last_partial_transcript = None;
+            } else {
+                guard.last_partial_transcript = Some(text.clone());
+            }
+        }
+
+        self.publish(BrokerStreamEvent::Waveform {
+            levels: bars,
+            voice_active: true,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::Transcript {
+            text: text.clone(),
+            is_final: req.is_final,
+            timestamp_ms: ts,
+        });
+
+        let command_result = if req.is_final {
+            let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+            let from_hook = match hook {
+                Some(h) => h.on_execute_voice_command(&text).await,
+                None => None,
+            };
+            Some(from_hook.unwrap_or_else(|| {
+                self.submit_command(&SessionCommandRequest {
+                    text: text.clone(),
+                    target_app: req.target_app.clone(),
+                    surface: None,
+                })
+            }))
+        } else {
+            None
+        };
+
+        Ok(VoiceTranscriptResponse {
+            accepted: true,
+            is_final: req.is_final,
+            text,
+            command_result,
+        })
+    }
+
+    /// Queues a harmless mock `"delete temporary test file"` approval challenge so the owner
+    /// can verify the clickable isolated Approval Popup directly from Settings (`POST /v1/approvals/test`).
+    pub fn create_test_approval_challenge(&self) -> TestApprovalResponse {
+        let ts = now_ms();
+        let action_id = format!("act-test-{}", &Uuid::new_v4().to_string()[..8]);
+        let summary =
+            "Delete temporary test file (/tmp/symbiosis-approval-selftest.tmp)".to_owned();
+        let bounds = Rect {
+            x: 320,
+            y: 260,
+            width: 160,
+            height: 44,
+        };
+        let action = Action {
+            id: action_id.clone(),
+            kind: ActionKind::Delete,
+            target: Some(TargetRef {
+                window_id: "win-symbiosis-settings".to_owned(),
+                app_name: "Symbiosis Settings".to_owned(),
+                domain: None,
+                control_id: Some("btn-test-delete".to_owned()),
+                label: Some(summary.clone()),
+                bounds: Some(bounds),
+                is_password_field: false,
+            }),
+            payload: Some("/tmp/symbiosis-approval-selftest.tmp".to_owned()),
+            origin: Origin::User,
+            semantic_tags: vec!["delete".to_owned(), "approval_selftest".to_owned()],
+        };
+        let challenge = ApprovalChallenge {
+            nonce: ChallengeNonce::generate(),
+            action_id: action_id.clone(),
+            action_digest: CommitGuard::fingerprint(&action),
+            summary: summary.clone(),
+            requires_scroll: false,
+            require_f8_2fa: false,
+            target_window_id: "win-symbiosis-settings".to_owned(),
+            target_bounds: bounds,
+            frame_signature: FrameSignature {
+                epoch: 1,
+                width: 1920,
+                height: 1080,
+                pixel_hash: "selftest-frame".to_owned(),
+                dirty_rects: vec![],
+                captured_at_ms: ts,
+            },
+            issued_at_ms: ts,
+            expires_at_ms: ts.saturating_add(60_000),
+        };
+
+        let session_id = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.pending_approvals.push(PendingApprovalView {
+                action_id: action_id.clone(),
+                summary: summary.clone(),
+                target_window_id: challenge.target_window_id.clone(),
+                requires_scroll: false,
+                require_f8_2fa: false,
+                issued_at_ms: ts,
+                expires_at_ms: challenge.expires_at_ms,
+                note: "Settings self-test approval challenge (350ms dwell)".to_owned(),
+            });
+            guard.pending_challenges.insert(
+                challenge.nonce.as_str().to_owned(),
+                (challenge.clone(), action),
+            );
+            guard.session_id.clone()
+        };
+
+        self.publish(BrokerStreamEvent::Session {
+            event: SessionEvent::ApprovalRequested {
+                session_id,
+                action_id: action_id.clone(),
+                nonce: challenge.nonce.clone(),
+                timestamp_ms: ts,
+            },
+        });
+
+        TestApprovalResponse {
+            action_id,
+            summary,
+            challenge,
+        }
+    }
+
+    /// Verifies a cryptographically HMAC-SHA256-signed [`ApprovalAttestRequest`] against the
+    /// broker's per-session [`IpcSecretKey`] and [`ApprovalAuthority`] (dwell >= 350 ms,
+    /// physical press-release, single-use nonce, fresh TOCTOU snapshot), then executes the
+    /// waiting action and logs it into the Replay Timeline!
+    #[allow(clippy::too_many_lines)]
+    pub async fn attest_approval(
+        &self,
+        req: ApprovalAttestRequest,
+    ) -> Result<ApprovalAttestResponse, String> {
+        // 1. Constant-time HMAC-SHA256 verification against broker's per-session secret.
+        if req.signature_hex.trim().is_empty()
+            || !self
+                .approval_ipc_secret
+                .verify_attestation_signature(&req.attestation, &req.signature_hex)
+        {
+            return Err("forged or missing HMAC-SHA256 attestation signature rejected".to_owned());
+        }
+
+        // 2. Locate pending challenge by nonce.
+        let nonce_key = req.attestation.nonce.as_str().to_owned();
+        let Some((challenge, action)) = self
+            .inner
+            .read()
+            .expect("runtime state lock")
+            .pending_challenges
+            .get(&nonce_key)
+            .cloned()
+        else {
+            return Err(format!(
+                "no active approval challenge matches nonce '{nonce_key}'"
+            ));
+        };
+
+        // 3. Enforce dwell >= 350ms, physical press-release, digest, expiry, TOCTOU, and
+        //    atomic single-use nonce replay defense via sealed ApprovalAuthority.
+        let verify_now = req
+            .now_ms
+            .unwrap_or_else(|| req.attestation.decided_at_ms.max(now_ms()));
+        let sealed = self
+            .approval_authority
+            .issue_approval(&challenge, &req.attestation, &req.toctou, verify_now)
+            .map_err(|err| format!("approval verification failed: {err}"))?;
+
+        // 4. Execute waiting action via live execution hook (if wired).
+        let hook = self.execution_hook.read().ok().and_then(|g| g.clone());
+        let exec_res = match hook {
+            Some(h) => h.on_execute_approved_action(&action).await,
+            None => Ok(()),
+        };
+        let succeeded = exec_res.is_ok();
+        let verdict = match &exec_res {
+            Ok(()) => format!(
+                "Executed after verified HMAC attestation (nonce {}, dwell {} ms)",
+                sealed.nonce().as_str(),
+                req.attestation.dwell_ms
+            ),
+            Err(err) => format!("Attested but execution failed: {err}"),
+        };
+
+        // 5. Clear pending approval & record in Replay Timeline.
+        let ts = now_ms();
+        let (session_id, island) = {
+            let mut guard = self.inner.write().expect("runtime state lock");
+            guard.pending_challenges.remove(&nonce_key);
+            guard
+                .pending_approvals
+                .retain(|p| p.action_id != challenge.action_id);
+            let epoch = guard.next_epoch;
+            guard.next_epoch = guard.next_epoch.saturating_add(1);
+            let active_surface = guard.surface;
+            let app = action
+                .target
+                .as_ref()
+                .map_or_else(|| "Desktop".to_owned(), |t| t.app_name.clone());
+            guard.replay_steps.push(ReplayStep {
+                epoch,
+                action_id: challenge.action_id.clone(),
+                timestamp_ms: ts,
+                app,
+                surface: active_surface,
+                action_summary: challenge.summary.clone(),
+                grounding_tier: "Isolated Approval Attestation (HMAC-SHA256)".to_owned(),
+                risk_tier: RiskTier::Consequential,
+                safety_verdict: verdict.clone(),
+                masked_password_boxes: 0,
+                status: if succeeded {
+                    "Executed (Attested)".to_owned()
+                } else {
+                    "Failed".to_owned()
+                },
+                latency: LatencyBreakdown {
+                    capture_ms: 1.2,
+                    grounding_ms: 0.4,
+                    safety_gate_ms: 0.3,
+                    decider_ms: 0.0,
+                    execution_ms: 2.1,
+                },
+            });
+            guard.island.status_text = if succeeded {
+                "Executed · Approval Verified".to_owned()
+            } else {
+                "Approval Executed · Error".to_owned()
+            };
+            (guard.session_id.clone(), guard.island.clone())
+        };
+
+        self.publish(BrokerStreamEvent::Session {
+            event: SessionEvent::ActionExecuted {
+                session_id,
+                action_id: challenge.action_id.clone(),
+                succeeded,
+                timestamp_ms: ts,
+            },
+        });
+        self.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: ts,
+        });
+
+        Ok(ApprovalAttestResponse {
+            approved: true,
+            action_id: challenge.action_id,
+            executed: succeeded,
+            verdict,
+        })
+    }
+
     pub fn pending_approvals(&self) -> Vec<PendingApprovalView> {
         self.inner
             .read()
@@ -561,7 +1393,15 @@ impl BrokerRuntimeState {
             .filter(|a| !a.trim().is_empty())
             .unwrap_or_else(|| "Desktop".to_owned());
         let action = synthesize_action_from_command(&action_id, &trimmed, &app_name);
-        let decision = self.safety_gate.classify(&action);
+        let safety_policy = self
+            .inner
+            .read()
+            .expect("runtime state lock")
+            .safety_policy
+            .clone();
+        let decision = self
+            .safety_gate
+            .evaluate_with_config(&action, &safety_policy);
 
         let allowed = decision.risk_tier != RiskTier::HardForbidden;
         let requires_human_approval = decision.requires_human_approval;
@@ -589,18 +1429,50 @@ impl BrokerRuntimeState {
 
             let pending_nonce = if requires_human_approval {
                 let nonce = ChallengeNonce::generate();
+                let target_window_id = format!("win-{}", app_name.to_ascii_lowercase());
+                let requires_scroll = trimmed.contains('\n') || trimmed.len() > 120;
+                let require_f8_2fa =
+                    decision.risk_tier == RiskTier::Consequential && action.kind == ActionKind::Pay;
+                let expires_at_ms = ts.saturating_add(30_000);
                 guard.pending_approvals.push(PendingApprovalView {
                     action_id: action_id.clone(),
                     summary: trimmed.clone(),
-                    target_window_id: format!("win-{}", app_name.to_ascii_lowercase()),
-                    requires_scroll: trimmed.contains('\n') || trimmed.len() > 120,
-                    require_f8_2fa: decision.risk_tier == RiskTier::Consequential
-                        && action.kind == ActionKind::Pay,
+                    target_window_id: target_window_id.clone(),
+                    requires_scroll,
+                    require_f8_2fa,
                     issued_at_ms: ts,
-                    expires_at_ms: ts.saturating_add(30_000),
+                    expires_at_ms,
                     note: "Physical confirmation required in isolated symbiosis-approval pill"
                         .to_owned(),
                 });
+                let challenge = ApprovalChallenge {
+                    nonce: nonce.clone(),
+                    action_id: action_id.clone(),
+                    action_digest: CommitGuard::fingerprint(&action),
+                    summary: trimmed.clone(),
+                    requires_scroll,
+                    require_f8_2fa,
+                    target_window_id,
+                    target_bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 120,
+                        height: 36,
+                    },
+                    frame_signature: FrameSignature {
+                        epoch,
+                        width: 1920,
+                        height: 1080,
+                        pixel_hash: format!("cmd-{epoch}"),
+                        dirty_rects: vec![],
+                        captured_at_ms: ts,
+                    },
+                    issued_at_ms: ts,
+                    expires_at_ms,
+                };
+                guard
+                    .pending_challenges
+                    .insert(nonce.as_str().to_owned(), (challenge, action.clone()));
                 "Awaiting Approval Pill · 350ms Dwell".clone_into(&mut guard.island.status_text);
                 Some(nonce)
             } else if !allowed {
@@ -950,6 +1822,59 @@ fn default_workflows() -> Vec<WorkflowDefinition> {
             created_at_ms: ts,
         },
     ]
+}
+
+fn infer_initial_brain(
+    config: &SymbiosisConfig,
+    providers: &[ProviderProfile],
+) -> (String, String) {
+    if let Some(brain) = &config.selected_brain
+        && !brain.trim().is_empty()
+    {
+        return (brain.clone(), brain.clone());
+    }
+    if config.provider.preset == ProviderKind::CliBridge && config.cli_bridge.enabled {
+        let slug = match config.cli_bridge.preset {
+            CliBridgePreset::AgyAcp => "agy",
+            CliBridgePreset::CodexAppServer | CliBridgePreset::CodexExec => "codex",
+            CliBridgePreset::OpencodeAcp => "opencode",
+            CliBridgePreset::GeminiAcp => "gemini",
+            CliBridgePreset::AcpClaude => "claude",
+        };
+        return (
+            format!("account:{slug}"),
+            format!("Account Bridge ({slug})"),
+        );
+    }
+    let detected = detect_provider_accounts();
+    if let Some(primary) = primary_available_account(&detected) {
+        return (
+            format!("account:{}", primary.id),
+            primary.display_name.clone(),
+        );
+    }
+    let preset = config.provider.preset;
+    let display = providers
+        .iter()
+        .find(|p| p.kind == preset)
+        .map_or_else(|| format!("{preset:?}"), |p| p.display_name.clone());
+    let prefix = if providers.iter().any(|p| p.kind == preset && p.is_local) {
+        "local"
+    } else {
+        "byok"
+    };
+    let slug = format!("{preset:?}").to_ascii_lowercase();
+    (format!("{prefix}:{slug}"), display)
+}
+
+fn mask_secret_hint(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 8 {
+        return "****".to_owned();
+    }
+    let prefix: String = chars.iter().take(4).collect();
+    let suffix: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{prefix}...{suffix}")
 }
 
 fn map_decider_kind_to_tier(kind: DeciderKind) -> System1DeciderTier {

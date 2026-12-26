@@ -50,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = LiveBrokerOptions {
         bind_port: cli.port,
         mode_override: None,
+        safety_profile_override: None,
         bearer_token: cli
             .token
             .filter(|s| !s.trim().is_empty())
@@ -68,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             driver = info.driver_kind.as_str(),
             mode = ?info.mode,
             planner_configured = info.planner_configured,
+            planner_name = info.planner_name.as_deref().unwrap_or("none"),
             decider = info.decider_name,
             supervisor_active = info.supervisor_active,
             "starting symbiosis-broker loopback API (127.0.0.1-only)"

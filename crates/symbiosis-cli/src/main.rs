@@ -14,7 +14,8 @@ use symbiosis_audio::{
 use symbiosis_broker::{
     Broker, BrokerConfig, DeciderConfig, DeciderKind, LATENCY_LEDGER_STAGE_COUNT,
     LiveBrokerOptions, ProviderConfig, SymbiosisConfig, TurnInput, TurnReport,
-    build_configured_orchestrator, default_config_path, parse_provider_preset, run_live_broker,
+    build_configured_orchestrator_with_auto_accounts, default_config_path, parse_provider_preset,
+    run_live_broker,
 };
 use symbiosis_decider::{CompositeDecider, Decider, DecisionQuery, LocalDecider};
 use symbiosis_mcp::McpServer;
@@ -24,18 +25,22 @@ use symbiosis_os::{
 };
 use symbiosis_policy::{CommitGuard, SafetyGate, ScopeGuard, SecretString};
 use symbiosis_protocol::{
-    Action, ActionKind, ControlNode, ControlRole, MIN_APPROVAL_DWELL_MS, Mode,
+    Action, ActionKind, ApprovalProfile, ControlNode, ControlRole, MIN_APPROVAL_DWELL_MS, Mode,
     OBSERVE_TOKEN_TTL_MS, Origin, PROTOCOL_VERSION, Rect, RiskTier, TargetRef,
 };
-use symbiosis_providers::builtin_provider_catalog;
+use symbiosis_providers::{
+    builtin_provider_catalog, detect_provider_accounts, primary_available_account,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliMode {
-    #[value(name = "confirm-risky")]
+    #[value(name = "hands-free-auto", alias = "hands_free_auto")]
+    HandsFreeAuto,
+    #[value(name = "confirm-risky", alias = "confirm_risky")]
     ConfirmRisky,
     #[value(name = "guide")]
     Guide,
-    #[value(name = "dry-run")]
+    #[value(name = "dry-run", alias = "dry_run")]
     DryRun,
     #[value(name = "observe")]
     Observe,
@@ -47,8 +52,17 @@ impl CliMode {
     const fn to_protocol_mode(self) -> Mode {
         match self {
             Self::ConfirmRisky => Mode::ConfirmRisky,
-            Self::Guide | Self::Assist => Mode::Assist,
+            Self::HandsFreeAuto | Self::Guide | Self::Assist => Mode::Assist,
             Self::DryRun | Self::Observe => Mode::Observe,
+        }
+    }
+
+    const fn to_approval_profile(self) -> ApprovalProfile {
+        match self {
+            Self::HandsFreeAuto => ApprovalProfile::HandsFreeAuto,
+            Self::ConfirmRisky => ApprovalProfile::ConfirmRisky,
+            Self::Guide | Self::Assist => ApprovalProfile::Guide,
+            Self::DryRun | Self::Observe => ApprovalProfile::DryRun,
         }
     }
 
@@ -121,12 +135,18 @@ enum Command {
         /// Run in deterministic `FakeDesktop` dry/demo mode without touching host OS input.
         #[arg(long)]
         fake_desktop: bool,
-        /// Initial operating autonomy mode (`confirm-risky`, `guide`, `dry-run`, `observe`, `assist`).
-        #[arg(long, value_enum, default_value_t = CliMode::ConfirmRisky)]
-        mode: CliMode,
+        /// Initial operating autonomy mode (`hands-free-auto`, `confirm-risky`, `guide`, `dry-run`, `observe`, `assist`).
+        #[arg(long, value_enum)]
+        mode: Option<CliMode>,
         /// Disable automatic spawning of sibling `symbiosis-supervisor` watchdog process.
         #[arg(long)]
         no_supervisor: bool,
+    },
+    /// List detected signed-in provider accounts (`agy`, `codex`, `opencode`, `gemini`, `claude`) and active brain.
+    Accounts {
+        /// Optional explicit path to `config.toml`.
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Run a single voice/text command through the live Symbiosis Orchestrator.
     Run {
@@ -289,7 +309,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let options = LiveBrokerOptions {
                 bind_port: port,
-                mode_override: Some(mode.to_protocol_mode()),
+                mode_override: mode.map(CliMode::to_protocol_mode),
+                safety_profile_override: mode.map(CliMode::to_approval_profile),
                 bearer_token: token
                     .filter(|s| !s.trim().is_empty())
                     .map(SecretString::new),
@@ -304,6 +325,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?;
         }
+        Command::Accounts { config } => {
+            let cfg_path = config.unwrap_or_else(default_config_path);
+            handle_accounts_command(&cfg_path, cli.json).await?;
+        }
         Command::Run {
             command,
             mode,
@@ -317,7 +342,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config,
         } => {
             let cfg_path = config.unwrap_or_else(default_config_path);
-            let user_cfg = SymbiosisConfig::load_or_default(&cfg_path)?;
+            let mut user_cfg = SymbiosisConfig::load_or_default(&cfg_path)?;
+            if let Some(m) = mode {
+                user_cfg.safety.mode = m.to_approval_profile();
+            }
             let (resolved_mode, effective_dry_run, effective_guide) =
                 resolve_run_flags(mode, confirm_risky, guide, observe, dry_run, &user_cfg);
             let report = execute_cli_run(
@@ -456,12 +484,18 @@ fn emit_up_banner(as_json: bool, info: &symbiosis_broker::LiveBrokerReadyInfo) {
                 "driver_mode": info.driver_kind.as_str(),
                 "mode": info.mode,
                 "planner_configured": info.planner_configured,
+                "planner_name": info.planner_name,
                 "decider": info.decider_name,
                 "supervisor_active": info.supervisor_active,
                 "bind_policy": "127.0.0.1-only"
             })
         );
     } else {
+        let planner_label = match (&info.planner_configured, &info.planner_name) {
+            (true, Some(name)) => format!("true ({name})"),
+            (true, None) => "true".to_owned(),
+            (false, _) => "false (run `symbiosis accounts` or configure BYOK/Ollama)".to_owned(),
+        };
         println!(
             "Symbiosis broker is up on http://{} (127.0.0.1-only)",
             info.addr
@@ -469,11 +503,59 @@ fn emit_up_banner(as_json: bool, info: &symbiosis_broker::LiveBrokerReadyInfo) {
         println!("  Mode:        {:?}", info.mode);
         println!("  Driver:      {}", info.driver_kind.as_str());
         println!("  Decider:     {}", info.decider_name);
-        println!("  Planner:     {}", info.planner_configured);
+        println!("  Planner:     {planner_label}");
         println!("  Supervisor:  {}", info.supervisor_active);
         println!("  Discovery:   {} (0600)", info.bridge_path.display());
         println!("  Press Ctrl-C to stop cleanly.");
     }
+}
+
+async fn handle_accounts_command(
+    cfg_path: &Path,
+    as_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = SymbiosisConfig::load_or_default(cfg_path).unwrap_or_default();
+    let accounts = detect_provider_accounts();
+    let ollama_reachable = probe_ollama_loopback().await;
+    let active_brain = cfg.selected_brain.clone().unwrap_or_else(|| {
+        primary_available_account(&accounts).map_or_else(
+            || format!("byok:{:?}", cfg.provider.preset).to_ascii_lowercase(),
+            |acct| format!("account:{}", acct.id),
+        )
+    });
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "active_brain": active_brain,
+                "active_decider": cfg.decider.kind,
+                "safety_profile": cfg.safety.mode,
+                "ollama_reachable": ollama_reachable,
+                "accounts": accounts
+            }))?
+        );
+    } else {
+        println!("Symbiosis Provider Accounts (Zero-API-Key Subscriptions)");
+        println!("  Active Brain:   {active_brain}");
+        println!("  Active Decider: {}", cfg.decider.kind);
+        println!("  Safety Mode:    {}", cfg.safety.mode.as_str());
+        println!("  Local Ollama:   {ollama_reachable}");
+        println!();
+        for acct in &accounts {
+            let status = if acct.available { "READY" } else { "not found" };
+            let path = acct.binary_path.as_deref().unwrap_or("-");
+            let note = acct.opt_in_warning.as_deref().unwrap_or("");
+            println!(
+                "  - {:<10} [{:<9}] {:<32} transport={} path={}",
+                acct.id, status, acct.display_name, acct.transport, path
+            );
+            if !note.is_empty() {
+                println!("      WARNING: {note}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn print_run_human(report: &TurnReport) {
@@ -644,6 +726,7 @@ fn handle_config_command(
         ConfigSubcommand::SetMode { mode } => {
             let mut cfg = SymbiosisConfig::load_or_default(cfg_path)?;
             cfg.default_mode = mode.to_protocol_mode();
+            cfg.safety.mode = mode.to_approval_profile();
             cfg.save_to_path(cfg_path)?;
             emit_config_updated(cfg_path, "set-mode", &cfg, as_json)?;
         }
@@ -779,11 +862,13 @@ async fn execute_cli_run(
     };
 
     if !force_fake && let Ok(native) = create_native_driver() {
-        return run_turn_with_driver(Arc::new(native), user_cfg, mode, max_steps, input).await;
+        return run_turn_with_driver(Arc::new(native), user_cfg, mode, max_steps, input, true)
+            .await;
     }
 
     let desktop = Arc::new(demo_fake_desktop(app_hint.unwrap_or("Firefox")));
-    run_turn_with_driver(desktop, user_cfg, mode, max_steps, input).await
+    let auto_detect = !force_fake || user_cfg.selected_brain.is_some();
+    run_turn_with_driver(desktop, user_cfg, mode, max_steps, input, auto_detect).await
 }
 
 async fn run_turn_with_driver<D: DesktopDriver>(
@@ -792,9 +877,17 @@ async fn run_turn_with_driver<D: DesktopDriver>(
     mode: Mode,
     max_steps: usize,
     input: TurnInput,
+    auto_detect_accounts: bool,
 ) -> Result<TurnReport, Box<dyn std::error::Error>> {
-    let mut orchestrator =
-        build_configured_orchestrator(driver, user_cfg, Some(mode), max_steps, None).await?;
+    let mut orchestrator = build_configured_orchestrator_with_auto_accounts(
+        driver,
+        user_cfg,
+        Some(mode),
+        max_steps,
+        None,
+        auto_detect_accounts,
+    )
+    .await?;
     Ok(orchestrator.run_turn(input).await)
 }
 

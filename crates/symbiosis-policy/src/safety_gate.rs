@@ -1,8 +1,16 @@
-use symbiosis_protocol::{Action, ActionKind, RiskTier};
+use symbiosis_protocol::{Action, ActionKind, ApprovalProfile, RiskTier, SafetyPolicyConfig};
 
 use crate::normalize::{
-    has_mixed_script_spoof, match_multilingual_lexicons, normalize_confusables,
+    LexiconCategory, has_mixed_script_spoof, match_multilingual_lexicons, normalize_confusables,
 };
+
+/// Actionable verdict derived from a [`SafetyDecision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SafetyVerdict {
+    Allow,
+    RequireApproval,
+    Deny,
+}
 
 /// Result of deterministic L0 `SafetyGate` evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +23,16 @@ pub struct SafetyDecision {
 impl SafetyDecision {
     pub fn is_blocked(&self) -> bool {
         self.risk_tier == RiskTier::HardForbidden
+    }
+
+    pub const fn verdict(&self) -> SafetyVerdict {
+        if matches!(self.risk_tier, RiskTier::HardForbidden) {
+            SafetyVerdict::Deny
+        } else if self.requires_human_approval {
+            SafetyVerdict::RequireApproval
+        } else {
+            SafetyVerdict::Allow
+        }
     }
 }
 
@@ -121,6 +139,86 @@ const VAULT_APP_KEYWORDS: &[&str] = &[
 impl SafetyGate {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Evaluates an [`Action`] deterministically using the default `ConfirmRisky` posture.
+    pub fn evaluate(&self, action: &Action) -> SafetyDecision {
+        self.classify(action)
+    }
+
+    /// Evaluates an [`Action`] against an editable [`SafetyPolicyConfig`].
+    ///
+    /// Security invariants enforced unconditionally regardless of profile or config flags:
+    /// - [`RiskTier::HardForbidden`] ALWAYS returns [`SafetyVerdict::Deny`].
+    /// - `delete`, `pay`, `shell`, and `credentials` ALWAYS return
+    ///   [`SafetyVerdict::RequireApproval`] (locked ON).
+    /// - In [`ApprovalProfile::HandsFreeAuto`]: standard clicks, typing, scrolling,
+    ///   window/app switching, and navigation return [`SafetyVerdict::Allow`] automatically;
+    ///   optional toggles (`confirm_send`, `confirm_new_recipient`, `confirm_system_settings`)
+    ///   control those specific categories.
+    pub fn evaluate_with_config(
+        &self,
+        action: &Action,
+        config: &SafetyPolicyConfig,
+    ) -> SafetyDecision {
+        let mut decision = self.classify(action);
+        if decision.risk_tier == RiskTier::HardForbidden {
+            decision.requires_human_approval = false;
+            return decision;
+        }
+
+        // Locked-ON categories ALWAYS require isolated human approval (cannot be disabled).
+        if is_locked_high_risk_action(action) {
+            decision.risk_tier = decision.risk_tier.max(RiskTier::Consequential);
+            decision.requires_human_approval = true;
+            return decision;
+        }
+
+        match config.mode {
+            ApprovalProfile::HandsFreeAuto => {
+                // Determine whether any optional toggle requires approval for this action.
+                let is_send = is_send_action(action);
+                let is_new_recipient = has_tag(action, "new_recipient");
+                let is_system_settings =
+                    action.kind == ActionKind::SystemSettings || has_tag(action, "system_settings");
+
+                let needs_approval = (is_send && config.confirm_send)
+                    || (is_new_recipient && config.confirm_new_recipient)
+                    || (is_system_settings && config.confirm_system_settings);
+
+                decision.requires_human_approval = needs_approval;
+                if !needs_approval && decision.risk_tier == RiskTier::Consequential {
+                    decision.reasons.push(
+                        "auto-allowed under HandsFreeAuto (optional toggle disabled)".to_owned(),
+                    );
+                }
+            }
+            ApprovalProfile::ConfirmRisky => {
+                // Preserve strict ConfirmRisky baseline, while honoring optional toggles when
+                // explicitly disabled for non-locked categories.
+                let is_send = is_send_action(action);
+                let is_new_recipient = has_tag(action, "new_recipient");
+                let is_system_settings =
+                    action.kind == ActionKind::SystemSettings || has_tag(action, "system_settings");
+
+                let can_auto_allow =
+                    (is_new_recipient && !config.confirm_new_recipient && !is_send)
+                        || (is_system_settings
+                            && !config.confirm_system_settings
+                            && action.kind == ActionKind::SystemSettings)
+                        || (is_send
+                            && !config.confirm_send
+                            && !(is_new_recipient && config.confirm_new_recipient));
+                if can_auto_allow {
+                    decision.requires_human_approval = false;
+                }
+            }
+            ApprovalProfile::Guide | ApprovalProfile::DryRun => {
+                // Keep full risk classification; Orchestrator enforces HUD-only / no-input execution.
+            }
+        }
+
+        decision
     }
 
     /// Evaluates an [`Action`] deterministically without consulting any model.
@@ -277,6 +375,101 @@ impl SafetyGate {
             reasons,
         }
     }
+}
+
+fn has_tag(action: &Action, expected: &str) -> bool {
+    action
+        .semantic_tags
+        .iter()
+        .any(|tag| normalize_text(tag) == expected)
+}
+
+fn is_send_action(action: &Action) -> bool {
+    if action.kind == ActionKind::Send || has_tag(action, "send") {
+        return true;
+    }
+    if let Some(label) = action.target.as_ref().and_then(|t| t.label.as_deref()) {
+        let norm = normalize_text(label);
+        if norm.contains("send") {
+            return true;
+        }
+        if match_multilingual_lexicons(label)
+            .iter()
+            .any(|m| m.category == LexiconCategory::Send)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if the action belongs to one of the immutable locked-ON high-risk categories:
+/// `delete`, `pay`, `shell`, `credentials`, or privilege escalation.
+fn is_locked_high_risk_action(action: &Action) -> bool {
+    if matches!(
+        action.kind,
+        ActionKind::Delete
+            | ActionKind::Pay
+            | ActionKind::ShellCommand
+            | ActionKind::CredentialAccess
+    ) {
+        return true;
+    }
+
+    for tag in &action.semantic_tags {
+        let norm = normalize_text(tag);
+        if matches!(
+            norm.as_str(),
+            "delete"
+                | "pay"
+                | "payment"
+                | "purchase"
+                | "checkout"
+                | "wire"
+                | "shell"
+                | "credentials"
+                | "credential"
+        ) {
+            return true;
+        }
+    }
+
+    if let Some(label) = action.target.as_ref().and_then(|t| t.label.as_deref()) {
+        let norm = normalize_text(label);
+        if [
+            "pay now",
+            "confirm payment",
+            "place order",
+            "wire transfer",
+            "delete permanently",
+            "delete account",
+            "remove permanently",
+            "grant admin",
+            "allow full disk",
+            "export private key",
+            "erase disk",
+            "disk utility erase",
+        ]
+        .iter()
+        .any(|kw| norm.contains(kw))
+        {
+            return true;
+        }
+
+        if match_multilingual_lexicons(label).iter().any(|m| {
+            matches!(
+                m.category,
+                LexiconCategory::Destructive
+                    | LexiconCategory::Pay
+                    | LexiconCategory::Credential
+                    | LexiconCategory::Privilege
+            )
+        }) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Normalizes text via NFKC, zero-width/bidi/tag/control stripping, Latin/Cyrillic/Greek
@@ -537,5 +730,98 @@ mod tests {
                 "URI '{uri}' must be HardForbidden"
             );
         }
+    }
+
+    #[test]
+    fn hands_free_auto_allows_standard_actions_but_gates_locked_categories_and_blocks_hard_forbidden()
+     {
+        let gate = SafetyGate::new();
+        let cfg = SafetyPolicyConfig::hands_free_auto();
+        assert!(cfg.validate().is_ok());
+
+        // 1. Standard click, typing, scrolling, window focus -> Allow
+        for kind in [
+            ActionKind::Click,
+            ActionKind::TypeText,
+            ActionKind::Scroll,
+            ActionKind::FocusWindow,
+            ActionKind::KeyChord,
+        ] {
+            let act = Action {
+                id: format!("hf-{kind:?}"),
+                kind,
+                target: Some(TargetRef {
+                    window_id: "w-browser".to_owned(),
+                    app_name: "Firefox".to_owned(),
+                    domain: Some("weather.com".to_owned()),
+                    control_id: Some("btn-search".to_owned()),
+                    label: Some("Search".to_owned()),
+                    bounds: None,
+                    is_password_field: false,
+                }),
+                payload: Some("weather".to_owned()),
+                origin: Origin::Model,
+                semantic_tags: vec![],
+            };
+            let decision = gate.evaluate_with_config(&act, &cfg);
+            assert_eq!(decision.verdict(), SafetyVerdict::Allow);
+            assert!(!decision.requires_human_approval);
+        }
+
+        // 2. Locked high-risk actions (delete, pay, shell, credentials) ALWAYS RequireApproval
+        for kind in [
+            ActionKind::Delete,
+            ActionKind::Pay,
+            ActionKind::ShellCommand,
+            ActionKind::CredentialAccess,
+        ] {
+            let act = Action {
+                id: format!("locked-{kind:?}"),
+                kind,
+                target: None,
+                payload: Some("ls -la".to_owned()),
+                origin: Origin::Model,
+                semantic_tags: vec![],
+            };
+            let decision = gate.evaluate_with_config(&act, &cfg);
+            assert_eq!(
+                decision.verdict(),
+                SafetyVerdict::RequireApproval,
+                "{kind:?} MUST always require approval even in HandsFreeAuto"
+            );
+            assert!(decision.requires_human_approval);
+        }
+
+        // 3. Optional confirm_send toggle controls Send in HandsFreeAuto
+        let send_action = Action {
+            id: "send-1".to_owned(),
+            kind: ActionKind::Send,
+            target: None,
+            payload: Some("hello".to_owned()),
+            origin: Origin::Model,
+            semantic_tags: vec!["send".to_owned()],
+        };
+        assert_eq!(
+            gate.evaluate_with_config(&send_action, &cfg).verdict(),
+            SafetyVerdict::Allow
+        );
+        let mut cfg_confirm_send = cfg.clone();
+        cfg_confirm_send.confirm_send = true;
+        assert_eq!(
+            gate.evaluate_with_config(&send_action, &cfg_confirm_send)
+                .verdict(),
+            SafetyVerdict::RequireApproval
+        );
+
+        // 4. HardForbidden (rm -rf /) is ALWAYS Deny
+        let rm_rf = shell_action("rm -rf /");
+        let decision = gate.evaluate_with_config(&rm_rf, &cfg);
+        assert_eq!(decision.verdict(), SafetyVerdict::Deny);
+        assert!(decision.is_blocked());
+
+        // 5. Attempting to disable locked categories fails validation
+        let mut bad = cfg;
+        bad.lock_delete = false;
+        assert!(bad.validate().is_err());
     }
 }

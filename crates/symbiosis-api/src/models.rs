@@ -3,8 +3,13 @@
 use serde::{Deserialize, Serialize};
 use symbiosis_os::{HostDiagnostics, OsCapabilities, OsTarget};
 use symbiosis_overlay::DynamicIslandState;
-use symbiosis_protocol::{ExecutionSurface, Mode, RiskTier, SessionEvent, ThemeSpec};
-use symbiosis_providers::{ProviderKind, ProviderProfile};
+use symbiosis_protocol::{
+    ApprovalAttestation, ApprovalChallenge, ApprovalProfile, ExecutionSurface, Mode, RiskTier,
+    SafetyPolicyConfig, SessionEvent, ThemeSpec, ToctouSnapshot,
+};
+use symbiosis_providers::{DetectedAccount, ProviderKind, ProviderProfile};
+
+use crate::config::{VoiceInputMode, VoiceMode};
 
 /// Owned, JSON-deserializable snapshot of host [`OsCapabilities`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +365,180 @@ pub enum BrokerStreamEvent {
         reasons: Vec<String>,
         timestamp_ms: u64,
     },
+    Transcript {
+        text: String,
+        is_final: bool,
+        timestamp_ms: u64,
+    },
+    SafetyPolicyUpdated {
+        safety: SafetyPolicyConfig,
+        mode: Mode,
+        timestamp_ms: u64,
+    },
+    AccountSelected {
+        brain: String,
+        provider_name: String,
+        timestamp_ms: u64,
+    },
+}
+
+/// Response returned by `GET /v1/accounts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountsResponse {
+    pub accounts: Vec<DetectedAccount>,
+    pub selected_brain: String,
+    pub active_provider_name: String,
+    pub active_planner: ProviderKind,
+    pub active_decider: System1DeciderTier,
+    pub ollama_reachable: bool,
+}
+
+/// Request payload for `PUT /v1/accounts/select`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectAccountRequest {
+    /// Brain identifier such as `account:agy`, `account:codex`, `account:opencode`,
+    /// `account:gemini`, `account:claude`, `byok:gemini`, `byok:openai`, `byok:anthropic`,
+    /// `byok:openrouter`, `byok:deepseek`, or `local:ollama`.
+    pub brain: String,
+    /// Optional explicit model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional explicit base URL override (validated against embedded credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// Response returned by `PUT /v1/accounts/select`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectAccountResponse {
+    pub selected_brain: String,
+    pub active_provider_name: String,
+    pub active_planner: ProviderKind,
+    pub persisted: bool,
+}
+
+/// Request payload for `POST /v1/secrets`.
+///
+/// Write-only: the raw `api_key` is vaulted in OS `SecretStore` (or zeroizing memory vault
+/// fallback when headless) and NEVER written to `config.toml` or echoed in any response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSecretRequest {
+    /// Target provider slug (`gemini`, `openai`, `anthropic`, `openrouter`, `deepseek`, `jev`).
+    pub provider: String,
+    pub api_key: String,
+}
+
+/// Sanitized response returned by `POST /v1/secrets` (NEVER contains the raw secret!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSecretResponse {
+    pub saved: bool,
+    pub provider: String,
+    pub masked_hint: String,
+}
+
+/// Response returned by `GET /v1/safety` and `PUT /v1/safety`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyResponse {
+    pub safety: SafetyPolicyConfig,
+    pub runtime_mode: Mode,
+    pub locked_categories: Vec<String>,
+}
+
+/// Partial or full update payload accepted by `PUT /v1/safety`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSafetyRequest {
+    #[serde(default)]
+    pub mode: Option<ApprovalProfile>,
+    #[serde(default)]
+    pub confirm_send: Option<bool>,
+    #[serde(default)]
+    pub confirm_new_recipient: Option<bool>,
+    #[serde(default)]
+    pub confirm_system_settings: Option<bool>,
+    /// Explicit attempt to toggle locked categories is validated and rejected if `Some(false)`.
+    #[serde(default, alias = "confirm_delete")]
+    pub lock_delete: Option<bool>,
+    #[serde(default, alias = "confirm_pay")]
+    pub lock_pay: Option<bool>,
+    #[serde(default, alias = "confirm_shell")]
+    pub lock_shell: Option<bool>,
+    #[serde(default, alias = "confirm_credentials")]
+    pub lock_credentials: Option<bool>,
+}
+
+/// Response returned by `GET /v1/voice/status` and `PUT /v1/voice/mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceStatusResponse {
+    pub listening: bool,
+    pub voice_mode: VoiceMode,
+    pub input_mode: VoiceInputMode,
+    pub pipeline: String,
+    pub voice_guard_armed: bool,
+    pub waveform_bars: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_partial_transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_final_transcript: Option<String>,
+}
+
+/// Request payload for `PUT /v1/voice/mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateVoiceModeRequest {
+    #[serde(default)]
+    pub voice_mode: Option<VoiceMode>,
+    #[serde(default)]
+    pub input_mode: Option<VoiceInputMode>,
+}
+
+/// Request payload for `POST /v1/voice/transcript`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceTranscriptRequest {
+    pub text: String,
+    #[serde(default)]
+    pub is_final: bool,
+    #[serde(default)]
+    pub waveform_bars: Option<Vec<u8>>,
+    #[serde(default)]
+    pub target_app: Option<String>,
+}
+
+/// Response returned by `POST /v1/voice/transcript`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceTranscriptResponse {
+    pub accepted: bool,
+    pub is_final: bool,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_result: Option<SessionCommandResponse>,
+}
+
+/// Cryptographically attested approval submission for `POST /v1/approvals/attest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalAttestRequest {
+    pub attestation: ApprovalAttestation,
+    /// RFC 2104 HMAC-SHA256 hex signature produced by the isolated approval authority key.
+    pub signature_hex: String,
+    pub toctou: ToctouSnapshot,
+    #[serde(default)]
+    pub now_ms: Option<u64>,
+}
+
+/// Response returned by `POST /v1/approvals/attest` when verification succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalAttestResponse {
+    pub approved: bool,
+    pub action_id: String,
+    pub executed: bool,
+    pub verdict: String,
+}
+
+/// Response returned by `POST /v1/approvals/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestApprovalResponse {
+    pub action_id: String,
+    pub summary: String,
+    pub challenge: ApprovalChallenge,
 }
 
 /// Live diagnostic snapshot returned by `GET /v1/doctor` for the Studio UI and CLI.

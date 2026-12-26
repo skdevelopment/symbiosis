@@ -67,21 +67,45 @@ impl ScopeGuard {
             "firefox",
             "chrome",
             "chromium",
+            "brave",
+            "edge",
             "safari",
             "slack",
+            "discord",
             "mail",
             "thunderbird",
             "terminal",
+            "alacritty",
+            "kitty",
+            "ghostty",
+            "iterm",
             "vscode",
             "code",
+            "cursor",
             "finder",
+            "nautilus",
+            "dolphin",
+            "files",
             "notes",
+            "obsidian",
             "calendar",
             "linear",
             "figma",
+            "spotify",
+            "calculator",
+            "settings",
+            "system settings",
         ] {
             if lower.contains(known_app) {
                 allowed_apps.insert(known_app.to_owned());
+            }
+        }
+
+        // Also authorize explicit "open <app>" / "launch <app>" / "focus <app>" / "switch to <app>"
+        // targets for hands-free desktop navigation (never authorizing password vaults here).
+        for app_target in extract_explicit_app_targets(&lower) {
+            if !is_sensitive_app_name(&app_target) {
+                allowed_apps.insert(app_target);
             }
         }
 
@@ -147,9 +171,37 @@ impl ScopeGuard {
         }
 
         if let Some(target) = &action.target {
+            let app_lower = target.app_name.to_lowercase();
+
+            // Always block sensitive credential/banking apps unless explicitly authorized by user intent.
+            if is_sensitive_app_name(&app_lower)
+                && !self.allowed_apps.iter().any(|a| app_lower.contains(a))
+            {
+                return Err(ScopeError::AppOutOfScope {
+                    app: target.app_name.clone(),
+                });
+            }
+
             if !self.allowed_apps.is_empty() {
-                let app_lower = target.app_name.to_lowercase();
-                if !self.allowed_apps.iter().any(|a| app_lower.contains(a)) {
+                let is_allowed_app = self.allowed_apps.iter().any(|a| app_lower.contains(a));
+                // In hands-free desktop workflows (e.g. "open Firefox and search for weather"),
+                // the initial focused window may still be the compositor/desktop shell or terminal
+                // before the requested app opens/focuses. Permit non-sensitive window-focus /
+                // launcher / standard actions on generic compositor/desktop surfaces, while still
+                // strictly rejecting untrusted/other apps and sensitive targets!
+                let is_transition_surface = is_desktop_shell_or_compositor(&app_lower)
+                    && matches!(
+                        action.kind,
+                        ActionKind::Observe
+                            | ActionKind::FocusWindow
+                            | ActionKind::KeyChord
+                            | ActionKind::Click
+                            | ActionKind::TypeText
+                            | ActionKind::Scroll
+                    )
+                    && target.domain.is_none();
+
+                if !is_allowed_app && !is_transition_surface {
                     return Err(ScopeError::AppOutOfScope {
                         app: target.app_name.clone(),
                     });
@@ -173,6 +225,82 @@ impl ScopeGuard {
 
         Ok(())
     }
+}
+
+fn extract_explicit_app_targets(lower: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let next_idx = if matches!(tokens[i], "open" | "launch" | "focus" | "start") {
+            Some(i + 1)
+        } else if tokens[i] == "switch" && tokens.get(i + 1) == Some(&"to") {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(idx) = next_idx
+            && let Some(raw_next) = tokens.get(idx)
+        {
+            let cleaned =
+                raw_next.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+            if cleaned.len() >= 2
+                && !matches!(
+                    cleaned,
+                    "the" | "a" | "an" | "my" | "up" | "in" | "on" | "to" | "for" | "and" | "tab"
+                )
+            {
+                out.push(cleaned.to_owned());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_desktop_shell_or_compositor(app_lower: &str) -> bool {
+    app_lower.is_empty()
+        || matches!(
+            app_lower,
+            "desktop"
+                | "compositor"
+                | "hyprland"
+                | "sway"
+                | "wayland"
+                | "gnome-shell"
+                | "gnome shell"
+                | "plasmashell"
+                | "explorer"
+                | "explorer.exe"
+                | "dock"
+                | "spotlight"
+                | "symbiosis"
+                | "launcher"
+                | "walker"
+                | "rofi"
+                | "wofi"
+        )
+        || app_lower.contains("hyprland")
+        || app_lower.contains("compositor")
+        || app_lower.contains("desktop")
+}
+
+fn is_sensitive_app_name(app_lower: &str) -> bool {
+    [
+        "1password",
+        "bitwarden",
+        "keepass",
+        "keychain",
+        "proton pass",
+        "dashlane",
+        "banking",
+        "bank",
+        "wallet",
+        "metamask",
+        "ledger",
+    ]
+    .iter()
+    .any(|kw| app_lower.contains(kw))
 }
 
 fn is_plausible_domain(host: &str) -> bool {
@@ -263,5 +391,73 @@ mod tests {
                 kind: ActionKind::ShellCommand
             })
         );
+    }
+
+    #[test]
+    fn hands_free_scope_authorizes_named_apps_and_compositor_transitions_but_blocks_sensitive_apps()
+    {
+        let scope =
+            ScopeGuard::from_user_intent(Origin::User, "open Firefox and search for weather")
+                .expect("valid hands-free intent");
+
+        // Transitioning via compositor/desktop shell to launch Firefox is permitted.
+        let launch_on_compositor = Action {
+            id: "t1".to_owned(),
+            kind: ActionKind::FocusWindow,
+            target: Some(TargetRef {
+                window_id: "w-comp".to_owned(),
+                app_name: "Hyprland".to_owned(),
+                domain: None,
+                control_id: None,
+                label: Some("Firefox".to_owned()),
+                bounds: None,
+                is_password_field: false,
+            }),
+            payload: None,
+            origin: Origin::Model,
+            semantic_tags: vec![],
+        };
+        assert!(scope.check_action(&launch_on_compositor).is_ok());
+
+        // Acting in Firefox is permitted.
+        let in_firefox = Action {
+            id: "t2".to_owned(),
+            kind: ActionKind::TypeText,
+            target: Some(TargetRef {
+                window_id: "w-ff".to_owned(),
+                app_name: "Firefox".to_owned(),
+                domain: None,
+                control_id: None,
+                label: Some("Search".to_owned()),
+                bounds: None,
+                is_password_field: false,
+            }),
+            payload: Some("weather".to_owned()),
+            origin: Origin::Model,
+            semantic_tags: vec![],
+        };
+        assert!(scope.check_action(&in_firefox).is_ok());
+
+        // Sensitive vault / banking apps remain strictly blocked!
+        let vault_escape = Action {
+            id: "t3".to_owned(),
+            kind: ActionKind::Click,
+            target: Some(TargetRef {
+                window_id: "w-vault".to_owned(),
+                app_name: "1Password".to_owned(),
+                domain: None,
+                control_id: None,
+                label: Some("Copy".to_owned()),
+                bounds: None,
+                is_password_field: false,
+            }),
+            payload: None,
+            origin: Origin::Model,
+            semantic_tags: vec![],
+        };
+        assert!(matches!(
+            scope.check_action(&vault_escape),
+            Err(ScopeError::AppOutOfScope { .. })
+        ));
     }
 }
