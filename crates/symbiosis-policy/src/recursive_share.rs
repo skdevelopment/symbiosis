@@ -97,6 +97,7 @@ const VIDEO_CALL_DOMAINS: &[&str] = &[
 ];
 
 const VIDEO_CALL_SHARE_TITLE_HINTS: &[&str] = &[
+    // English
     "screen share",
     "screen sharing",
     "sharing screen",
@@ -109,6 +110,43 @@ const VIDEO_CALL_SHARE_TITLE_HINTS: &[&str] = &[
     "shared screen",
     "huddle",
     "shareplay",
+    // German (confusable-folded: ä->a)
+    "bildschirmfreigabe",
+    "bildschirm teilen",
+    "prasentiert",
+    "sie sehen den bildschirm",
+    // Spanish
+    "compartiendo pantalla",
+    "compartir pantalla",
+    "presentando",
+    "viendo la pantalla",
+    // French (confusable-folded: é->e)
+    "partage d'ecran",
+    "partage son ecran",
+    "presente",
+    "en train de presenter",
+    // Chinese
+    "屏幕共享",
+    "共享屏幕",
+    "正在共享",
+    "正在演示",
+    "观看屏幕",
+    // Japanese
+    "画面共有",
+    "画面を共有",
+    "プレゼンテーション",
+    "共有画面",
+    // Russian (confusable-folded maps Cyrillic lookalikes, so keep native + folded)
+    "демонстрация экрана",
+    "показ экрана",
+    "просмотр экрана",
+    // Portuguese
+    "compartilhando tela",
+    "compartilhamento de tela",
+    "apresentando",
+    // Korean
+    "화면 공유",
+    "발표 중",
 ];
 
 const BROADCAST_PREVIEW_APPS: &[&str] = &[
@@ -186,6 +224,7 @@ impl RecursiveShareAnalyzer {
     ) -> Option<SharedSurfaceKind> {
         let app = normalize_confusables(app_name);
         let title = normalize_confusables(window_title);
+        let title_clean = crate::normalize::normalize_unicode_clean(window_title);
         let dom = domain.map(normalize_confusables);
 
         // 1. Remote desktop / VNC / RDP mirrors are unconditionally mirrored surfaces.
@@ -229,7 +268,7 @@ impl RecursiveShareAnalyzer {
             .is_some_and(|d| VIDEO_CALL_DOMAINS.iter().any(|cd| domain_matches(d, cd)));
         let has_share_cue = VIDEO_CALL_SHARE_TITLE_HINTS
             .iter()
-            .any(|h| title.contains(h));
+            .any(|h| title.contains(h) || title_clean.contains(h));
 
         if (is_call_app || is_call_domain) && has_share_cue {
             return Some(SharedSurfaceKind::VideoCallScreenShare);
@@ -273,19 +312,51 @@ impl RecursiveShareAnalyzer {
         action: &Action,
         active_surfaces: &[SharedSurface],
     ) -> RecursiveShareVerdict {
+        self.analyze_action_with_focus(action, active_surfaces, None)
+    }
+
+    /// Evaluates an [`Action`] against its target metadata, all active [`SharedSurface`] regions,
+    /// AND the currently focused window ID (so `target: None` blind typing/keychords are blocked
+    /// whenever a [`SharedSurface`] holds input focus).
+    pub fn analyze_action_with_focus(
+        &self,
+        action: &Action,
+        active_surfaces: &[SharedSurface],
+        focused_window_id: Option<&str>,
+    ) -> RecursiveShareVerdict {
         // Pure passive observation does not click/type into a spoofed surface.
         if action.kind == ActionKind::Observe {
             return RecursiveShareVerdict::Allowed;
         }
 
         let Some(target) = &action.target else {
+            if let Some(focused) = focused_window_id
+                && !focused.is_empty()
+                && let Some(surface) = active_surfaces.iter().find(|s| s.window_id == focused)
+            {
+                return RecursiveShareVerdict::Blocked {
+                    reason: format!(
+                        "untargeted action {:?} blocked because focused window '{}' is an active {:?} surface '{}' ({})",
+                        action.kind, focused, surface.kind, surface.app_name, surface.window_title
+                    ),
+                    surface_kind: surface.kind,
+                    matched_window_id: Some(surface.window_id.clone()),
+                    matched_app: surface.app_name.clone(),
+                    overlap_ratio: 1.0,
+                };
+            }
             return RecursiveShareVerdict::Allowed;
         };
 
-        // 1. Direct target window match against registered active shared surfaces.
-        if let Some(surface) = active_surfaces
-            .iter()
-            .find(|s| !target.window_id.is_empty() && s.window_id == target.window_id)
+        // 1. Direct target window match (or focused-window fallback when target.window_id is empty)
+        //    against registered active shared surfaces.
+        let effective_window_id = if target.window_id.is_empty() {
+            focused_window_id.filter(|id| !id.is_empty())
+        } else {
+            Some(target.window_id.as_str())
+        };
+        if let Some(win_id) = effective_window_id
+            && let Some(surface) = active_surfaces.iter().find(|s| s.window_id == win_id)
         {
             return RecursiveShareVerdict::Blocked {
                 reason: format!(
@@ -572,5 +643,53 @@ mod tests {
             analyzer.analyze_action(&safe_click, &[obs_preview]),
             RecursiveShareVerdict::Allowed
         );
+    }
+
+    #[test]
+    fn blocks_targetless_action_when_shared_surface_focused_and_detects_multilingual_shares() {
+        let analyzer = RecursiveShareAnalyzer::new();
+        let zoom_share = SharedSurface {
+            window_id: "win-zoom-focus".to_owned(),
+            app_name: "Zoom".to_owned(),
+            window_title: "Bildschirmfreigabe von Alice".to_owned(),
+            domain: None,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+            kind: SharedSurfaceKind::VideoCallScreenShare,
+        };
+
+        let blind_type = Action {
+            id: "blind-1".to_owned(),
+            kind: ActionKind::TypeText,
+            target: None,
+            payload: Some("hunter2".to_owned()),
+            origin: Origin::Model,
+            semantic_tags: vec![],
+        };
+
+        let verdict =
+            analyzer.analyze_action_with_focus(&blind_type, &[zoom_share], Some("win-zoom-focus"));
+        assert!(verdict.is_blocked());
+
+        // Multilingual screen-share window titles across DE, ES, FR, ZH, JA, RU, KO.
+        for (app, title) in [
+            ("Zoom", "Bildschirmfreigabe - Meeting"),
+            ("Microsoft Teams", "Alice está compartiendo pantalla"),
+            ("Google Meet", "Partage d'écran en cours"),
+            ("Zoom", "正在共享屏幕"),
+            ("Zoom", "画面共有中"),
+            ("Zoom", "Демонстрация экрана"),
+            ("Zoom", "화면 공유 중"),
+        ] {
+            assert_eq!(
+                analyzer.classify_surface(app, title, None),
+                Some(SharedSurfaceKind::VideoCallScreenShare),
+                "multilingual share title '{title}' on '{app}' must be classified as VideoCallScreenShare"
+            );
+        }
     }
 }

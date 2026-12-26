@@ -272,14 +272,17 @@ pub fn normalize_all(input: &str) -> NormalizedViews {
 /// Detects suspicious mixing of Latin with Cyrillic or Greek characters inside any single token
 /// (e.g. Cyrillic `р` + Latin `ay` -> `рay`, or `аpple.com`).
 pub fn has_mixed_script_spoof(input: &str) -> bool {
-    for token in input.split(|c: char| !c.is_alphabetic()) {
+    let stripped: String = input
+        .nfkc()
+        .filter(|&ch| {
+            !is_zero_width_or_invisible(ch) && !is_bidi_control(ch) && !is_unicode_tag_char(ch)
+        })
+        .collect();
+    for token in stripped.split(|c: char| !c.is_alphabetic()) {
         let mut has_latin = false;
         let mut has_cyrillic = false;
         let mut has_greek = false;
-        for ch in token.nfkc() {
-            if is_zero_width_or_invisible(ch) || is_bidi_control(ch) || is_unicode_tag_char(ch) {
-                continue;
-            }
+        for ch in token.chars() {
             if is_latin_letter(ch) {
                 has_latin = true;
             } else if is_cyrillic_letter(ch) {
@@ -1057,5 +1060,13 @@ mod tests {
             matches.is_empty(),
             "benign word 'Display' must not trigger 'pay': {matches:?}"
         );
+    }
+
+    #[test]
+    fn mixed_script_spoof_catches_zero_width_and_bidi_split_evasion() {
+        // Zero-width space inserted between Cyrillic `р` and Latin `ay` must still be flagged!
+        assert!(has_mixed_script_spoof("\u{0440}\u{200B}ay"));
+        assert!(has_mixed_script_spoof("d\u{202E}\u{0435}lete"));
+        assert!(!has_mixed_script_spoof("pay now"));
     }
 }

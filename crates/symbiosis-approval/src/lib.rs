@@ -21,13 +21,16 @@ use thiserror::Error;
 
 pub use ipc::{
     ApprovalIpcClient, ApprovalIpcError, ApprovalIpcRequest, ApprovalIpcResponse,
-    ApprovalIpcServer, ApprovalKeyWire, ApprovalVisualStyle, IpcAddress, IpcSecretKey,
-    PillInteraction, SignedApprovalEnvelope, constant_time_eq_nonce, constant_time_eq_str,
-    process_ipc_request, process_ipc_request_with_presenter, verify_signed_envelope,
+    ApprovalIpcServer, ApprovalKeyWire, ApprovalVisualStyle, FailClosedNativeDriver, IpcAddress,
+    IpcSecretKey, NativeApprovalDriver, NativeApprovalRequest, PillInteraction,
+    SignedApprovalEnvelope, constant_time_eq_nonce, constant_time_eq_str, process_ipc_request,
+    process_ipc_request_with_presenter, process_native_approval_request,
+    process_native_approval_request_with_driver, read_secret_from_reader, verify_signed_envelope,
 };
 pub use presenter::{
     ApprovalCaptureExclusion, ApprovalPillViewModel, ApprovalPresenter, ApprovalPresenterError,
-    ApprovalRenderedCard, LiquidGlassApprovalPresenter, render_approval_pill_card,
+    ApprovalRenderedCard, LiquidGlassApprovalPresenter, NS_WINDOW_SHARING_NONE,
+    WDA_EXCLUDEFROMCAPTURE, render_approval_pill_card,
 };
 
 /// Machine-readable security invariants verified during `--check-self`.
@@ -123,6 +126,8 @@ pub enum PillError {
     MissingFreshPress,
     #[error("confirm blocked: F8 hardware 2FA key required before approving")]
     F8TwoFactorRequired,
+    #[error("approval challenge expired; timeouts always deny")]
+    Expired,
     #[error("approval session already settled")]
     AlreadySettled,
 }
@@ -223,10 +228,16 @@ impl ApprovalPillMachine {
         }
     }
 
-    /// Records physical pointer press on the Confirm button (only accepted once armed).
+    /// Records physical pointer press on the Confirm button (only accepted once armed and
+    /// before expiration). Checks expiration before dwell so expired challenges never report
+    /// `NotArmedYet`.
     pub fn handle_confirm_press(&mut self, now_ms: u64) -> Result<(), PillError> {
         if self.settled.is_some() {
             return Err(PillError::AlreadySettled);
+        }
+        if now_ms > self.challenge.expires_at_ms {
+            let _ = self.finalize_deny(now_ms, true);
+            return Err(PillError::Expired);
         }
         let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
         if elapsed_ms < MIN_APPROVAL_DWELL_MS {
@@ -243,6 +254,44 @@ impl ApprovalPillMachine {
         }
         self.armed_press_active = true;
         Ok(())
+    }
+
+    /// Confirms via hardware `F8` without a pointer press-release, honestly setting
+    /// `physical_press_release: false` and `f8_2fa_verified: true`.
+    pub fn handle_f8_confirm(&mut self, now_ms: u64) -> Result<ApprovalAttestation, PillError> {
+        if self.settled.is_some() {
+            return Err(PillError::AlreadySettled);
+        }
+        if now_ms > self.challenge.expires_at_ms {
+            return Ok(self.finalize_deny(now_ms, true));
+        }
+        let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
+        if elapsed_ms < MIN_APPROVAL_DWELL_MS {
+            return Err(PillError::NotArmedYet {
+                elapsed_ms,
+                required_ms: MIN_APPROVAL_DWELL_MS,
+            });
+        }
+        if !self.scrolled_to_end {
+            return Err(PillError::ScrollRequired);
+        }
+        if !self.f8_2fa_verified {
+            return Err(PillError::F8TwoFactorRequired);
+        }
+
+        let attestation = ApprovalAttestation {
+            nonce: self.challenge.nonce.clone(),
+            action_digest: self.challenge.action_digest.clone(),
+            approved: true,
+            dwell_ms: elapsed_ms,
+            scrolled_to_end: self.scrolled_to_end,
+            physical_press_release: false,
+            f8_2fa_verified: true,
+            timed_out: false,
+            decided_at_ms: now_ms,
+        };
+        self.settled = Some(attestation.clone());
+        Ok(attestation)
     }
 
     /// Records physical pointer release on the Confirm button, emitting a signed attestation.
@@ -341,14 +390,22 @@ pub fn sign_approval_attestation(
     machine.record_scroll_progress(input.scrolled_to_end);
 
     let attestation = if input.approved {
-        if !input.physical_press_release && !input.via_f8 {
+        // Check expiration BEFORE dwell/F8/press checks so expired challenges always produce
+        // a signed timeout denial rather than `Err(NotArmedYet)`.
+        if let Some(timed_out) = machine.tick(input.decided_at_ms) {
+            timed_out
+        } else if input.physical_press_release {
+            if input.via_f8 {
+                let _ = machine.handle_key(ApprovalKey::F8, input.decided_at_ms)?;
+            }
+            machine.handle_confirm_press(input.decided_at_ms)?;
+            machine.handle_confirm_release(input.decided_at_ms)?
+        } else if input.via_f8 {
+            let _ = machine.handle_key(ApprovalKey::F8, input.decided_at_ms)?;
+            machine.handle_f8_confirm(input.decided_at_ms)?
+        } else {
             return Err(PillError::MissingFreshPress);
         }
-        if input.via_f8 {
-            let _ = machine.handle_key(ApprovalKey::F8, input.decided_at_ms)?;
-        }
-        machine.handle_confirm_press(input.decided_at_ms)?;
-        machine.handle_confirm_release(input.decided_at_ms)?
     } else {
         machine
             .handle_key(ApprovalKey::Escape, input.decided_at_ms)?
@@ -456,9 +513,11 @@ mod tests {
     fn self_check_report_serializes_capture_exclusion_and_dwell_2fa_invariants() {
         let report = build_self_check_report();
         assert_eq!(report.binary, "symbiosis-approval");
-        assert_eq!(report.status, "ok");
-        assert!(report.capture_excluded);
-        assert!(report.capture_exclusion.is_enforced());
+        // Without a live native window handle passing OS readback verification,
+        // `readback_verified` MUST remain false (never hardcoded true from cfg!).
+        assert!(!report.capture_exclusion.readback_verified);
+        assert!(!report.capture_excluded);
+        assert_eq!(report.status, "degraded");
         assert_eq!(report.invariants.min_dwell_ms, MIN_APPROVAL_DWELL_MS);
         assert!(report.invariants.enter_space_confirm_blocked);
         assert!(report.invariants.f8_hardware_2fa_supported);
@@ -563,7 +622,7 @@ mod tests {
         assert_eq!(envelope.attestation.dwell_ms, 450);
         assert!(envelope.attestation.f8_2fa_verified);
         assert!(envelope.attestation.physical_press_release);
-        assert!(envelope.capture_exclusion.is_enforced());
+        assert!(!envelope.capture_exclusion.readback_verified);
         assert!(
             secret.verify_attestation_signature(&envelope.attestation, &envelope.signature_hex)
         );
@@ -600,5 +659,44 @@ mod tests {
             &timed_out_env.attestation,
             &timed_out_env.signature_hex
         ));
+    }
+
+    #[test]
+    fn expiry_takes_precedence_over_dwell_and_f8_without_pointer_keeps_press_release_false() {
+        let secret = IpcSecretKey::from_bytes([0x6b; 32]);
+
+        // 1. Challenge already expired BEFORE 350ms dwell elapsed -> MUST return signed timeout
+        //    denial (NOT Err(PillError::NotArmedYet)).
+        let mut short_expiry = sample_challenge(false, false);
+        short_expiry.issued_at_ms = 1_000;
+        short_expiry.expires_at_ms = 1_100;
+        let expired_early = PhysicalApprovalInput {
+            challenge: short_expiry,
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_200, // < 1_350 dwell, but > 1_100 expires_at_ms!
+            approved: true,
+            scrolled_to_end: true,
+            via_f8: false,
+            physical_press_release: true,
+        };
+        let env = sign_approval_attestation(&expired_early, &secret)
+            .expect("expired challenge must yield signed timeout denial");
+        assert!(!env.attestation.approved);
+        assert!(env.attestation.timed_out);
+
+        // 2. via_f8 == true && physical_press_release == false MUST NOT fabricate physical_press_release = true.
+        let f8_only = PhysicalApprovalInput {
+            challenge: sample_challenge(false, true),
+            shown_at_ms: 1_000,
+            decided_at_ms: 1_500,
+            approved: true,
+            scrolled_to_end: true,
+            via_f8: true,
+            physical_press_release: false,
+        };
+        let f8_env = sign_approval_attestation(&f8_only, &secret).expect("f8 confirm");
+        assert!(f8_env.attestation.approved);
+        assert!(f8_env.attestation.f8_2fa_verified);
+        assert!(!f8_env.attestation.physical_press_release);
     }
 }

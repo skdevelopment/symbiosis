@@ -62,11 +62,19 @@ const API_TOKEN_PREFIXES: &[&str] = &[
     "sk-proj-",
     "sk_live_",
     "rk_live_",
+    "pk_live_",
     "sk-",
+    "gsk_",
+    "xai-",
+    "hf_",
+    "csk-",
     "ghp_",
     "gho_",
+    "ghu_",
+    "ghs_",
     "github_pat_",
     "AKIA",
+    "ASIA",
     "AIza",
     "xoxb-",
     "xoxp-",
@@ -115,11 +123,13 @@ pub fn is_valid_luhn(digits: &str) -> bool {
     sum % 10 == 0
 }
 
-/// Validates an IBAN string (spaces stripped) using ISO 13616 mod-97 checksum.
+/// Validates an IBAN string (spaces/hyphens stripped, ASCII case-insensitive) using ISO 13616
+/// mod-97 checksum.
 pub fn is_valid_iban(candidate: &str) -> bool {
     let compact: String = candidate
         .chars()
-        .filter(|c| !c.is_ascii_whitespace())
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
         .collect();
     if !(15..=34).contains(&compact.len()) {
         return false;
@@ -152,6 +162,13 @@ pub fn is_valid_iban(candidate: &str) -> bool {
     rem == 1
 }
 
+fn find_complete_pem_end(after_begin: &str) -> Option<usize> {
+    let end_start = after_begin.find("-----END ")?;
+    let after_end_prefix = end_start + "-----END ".len();
+    let close_dashes = after_begin[after_end_prefix..].find("-----")?;
+    Some(after_end_prefix + close_dashes + 5)
+}
+
 fn redact_pem_blocks(input: &str) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -161,27 +178,23 @@ fn redact_pem_blocks(input: &str) -> (String, usize) {
         out.push_str(&rest[..start]);
         let after_begin = &rest[start..];
         let is_private_or_ssh = after_begin.starts_with("-----BEGIN PRIVATE KEY-----")
+            || after_begin.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----")
             || after_begin.starts_with("-----BEGIN RSA PRIVATE KEY-----")
+            || after_begin.starts_with("-----BEGIN DSA PRIVATE KEY-----")
             || after_begin.starts_with("-----BEGIN EC PRIVATE KEY-----")
-            || after_begin.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----");
+            || after_begin.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+            || after_begin.starts_with("-----BEGIN PGP PRIVATE KEY BLOCK-----");
 
         if is_private_or_ssh {
-            if let Some(end_marker) = after_begin.find("-----END ") {
-                let tail = &after_begin[end_marker..];
-                if let Some(close_rel) = tail.find("-----")
-                    && let Some(end_dashes) = tail[close_rel + 5..].find("-----")
-                {
-                    let block_len = end_marker + close_rel + 5 + end_dashes + 5;
-                    out.push_str("[REDACTED_PEM_KEY]");
-                    count += 1;
-                    rest = &after_begin[block_len..];
-                    continue;
-                }
-            } else {
-                // No closing PEM footer exists anywhere in the remainder; copy verbatim in O(n).
-                out.push_str(after_begin);
-                return (out, count);
+            if let Some(block_len) = find_complete_pem_end(after_begin) {
+                out.push_str("[REDACTED_PEM_KEY]");
+                count += 1;
+                rest = &after_begin[block_len..];
+                continue;
             }
+            // No complete closing PEM footer exists anywhere in the remainder; copy verbatim in O(n).
+            out.push_str(after_begin);
+            return (out, count);
         }
 
         out.push_str("-----BEGIN ");
@@ -249,35 +262,41 @@ fn redact_ibans(input: &str) -> (String, usize) {
 
     while i < bytes.len() {
         if i + 4 <= bytes.len()
-            && bytes[i].is_ascii_uppercase()
-            && bytes[i + 1].is_ascii_uppercase()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1].is_ascii_alphabetic()
             && bytes[i + 2].is_ascii_digit()
             && bytes[i + 3].is_ascii_digit()
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
             let mut j = i;
             let mut compact_len = 0;
-            let mut last_alnum_end = i;
+            let mut best_valid_end: Option<usize> = None;
             while j < bytes.len() && compact_len <= 34 {
                 let b = bytes[j];
-                if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                if b.is_ascii_alphanumeric() {
                     compact_len += 1;
-                    last_alnum_end = j + 1;
+                    let last_alnum_end = j + 1;
                     j += 1;
-                } else if b == b' '
+                    if compact_len >= 15
+                        && (last_alnum_end == bytes.len()
+                            || !bytes[last_alnum_end].is_ascii_alphanumeric())
+                        && is_valid_iban(&input[i..last_alnum_end])
+                    {
+                        best_valid_end = Some(last_alnum_end);
+                    }
+                } else if (b == b' ' || b == b'-')
                     && j + 1 < bytes.len()
-                    && (bytes[j + 1].is_ascii_uppercase() || bytes[j + 1].is_ascii_digit())
+                    && bytes[j + 1].is_ascii_alphanumeric()
                 {
                     j += 1;
                 } else {
                     break;
                 }
             }
-            let candidate = &input[i..last_alnum_end];
-            if is_valid_iban(candidate) {
+            if let Some(valid_end) = best_valid_end {
                 out.push_str("[REDACTED_IBAN]");
                 count += 1;
-                i = last_alnum_end;
+                i = valid_end;
                 continue;
             }
         }
@@ -293,17 +312,38 @@ fn redact_tokens(input: &str) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
     let mut count = 0;
     let mut idx = 0;
+    let mut expect_bearer_token = false;
 
     while idx < input.len() {
         let slice = &input[idx..];
         let token_len = slice
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | '=' | ':')
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\''
+                            | ','
+                            | ';'
+                            | ')'
+                            | '}'
+                            | ']'
+                            | '>'
+                            | '<'
+                            | '='
+                            | ':'
+                            | '&'
+                            | '@'
+                            | '?'
+                            | '#'
+                    )
             })
             .unwrap_or(slice.len());
 
         if token_len == 0 {
             let ch = slice.chars().next().expect("char");
+            if !ch.is_whitespace() {
+                expect_bearer_token = false;
+            }
             out.push(ch);
             idx += ch.len_utf8();
             continue;
@@ -313,17 +353,30 @@ fn redact_tokens(input: &str) -> (String, usize) {
         let cleaned = token.trim_start_matches(['(', '{', '[']);
         let prefix_pad = token.len() - cleaned.len();
 
-        if looks_like_secret_token(cleaned) {
+        let is_opaque_bearer = expect_bearer_token && looks_like_opaque_bearer(cleaned);
+        if looks_like_secret_token(cleaned) || is_opaque_bearer {
             out.push_str(&token[..prefix_pad]);
             out.push_str("[REDACTED_TOKEN]");
             count += 1;
+            expect_bearer_token = false;
         } else {
             out.push_str(token);
+            expect_bearer_token = cleaned.eq_ignore_ascii_case("bearer");
         }
         idx += token_len;
     }
 
     (out, count)
+}
+
+fn looks_like_opaque_bearer(token: &str) -> bool {
+    token.len() >= 16
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '~'))
+        && token
+            .chars()
+            .any(|c| c.is_ascii_digit() || c == '_' || c == '-' || c == '.')
 }
 
 fn looks_like_secret_token(token: &str) -> bool {
@@ -397,5 +450,60 @@ mod tests {
         assert!(!report.redacted_text.contains("sk-proj-"));
         assert!(!report.redacted_text.contains("eyJhbGciOi"));
         assert!(!report.redacted_text.contains("MIIEvQIB"));
+    }
+
+    #[test]
+    fn redacts_url_query_tokens_synced_prefixes_lowercase_ibans_extra_pems_and_avoids_quadratic_pem()
+     {
+        let redactor = PrivacyRedactor::new();
+
+        // 1. URL query, userinfo, and bracket delimiters must not leak tokens.
+        let url_text = "https://api.example/v1?key=AIzaSyAbCdEfGhIjKlMnOpQr&foo=1 \
+                        https://user:ghp_AbCdEfGhIjKlMnOpQrStUv@github.com \
+                        [gsk_1234567890abcdef] <xai-1234567890abcdef> #hf_1234567890abcdef \
+                        Authorization: Bearer opaque_token_1234567890abcd";
+        let report = redactor.redact(url_text);
+        assert_eq!(report.tokens_redacted, 6);
+        assert!(!report.redacted_text.contains("AIzaSy"));
+        assert!(!report.redacted_text.contains("ghp_"));
+        assert!(!report.redacted_text.contains("gsk_"));
+        assert!(!report.redacted_text.contains("xai-"));
+        assert!(!report.redacted_text.contains("hf_"));
+        assert!(!report.redacted_text.contains("opaque_token_"));
+
+        // 2. Synced prefixes (ghu_, ghs_, ASIA, pk_live_, csk-).
+        let prefixes = "ghu_1234567890abcdef ghs_1234567890abcdef ASIA1234567890ABCDEF \
+                        pk_live_1234567890abcdef csk-1234567890abcdef";
+        let pref_report = redactor.redact(prefixes);
+        assert_eq!(pref_report.tokens_redacted, 5);
+
+        // 3. Lowercase & hyphenated IBANs.
+        let iban_report = redactor.redact("Account de89-3704-0044-0532-0130-00 confirmed");
+        assert_eq!(iban_report.ibans_redacted, 1);
+        assert!(!iban_report.redacted_text.contains("de89"));
+
+        // 4. ENCRYPTED PRIVATE KEY, DSA PRIVATE KEY, PGP PRIVATE KEY BLOCK.
+        let pems = concat!(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+            "-----BEGIN DSA PRIVATE KEY-----\nBBB\n-----END DSA PRIVATE KEY-----\n",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nCCC\n-----END PGP PRIVATE KEY BLOCK-----",
+        );
+        let pem_report = redactor.redact(pems);
+        assert_eq!(pem_report.pem_blocks_redacted, 3);
+        assert!(!pem_report.redacted_text.contains("AAA"));
+        assert!(!pem_report.redacted_text.contains("BBB"));
+        assert!(!pem_report.redacted_text.contains("CCC"));
+
+        // 5. O(n) linear time on pathological repeated BEGIN + single malformed END (no closing dashes).
+        let mut pathological = "-----BEGIN PRIVATE KEY-----\n".repeat(2_000);
+        pathological.push_str("-----END PRIVATE KEY");
+        let t0 = std::time::Instant::now();
+        let path_report = redactor.redact(&pathological);
+        assert_eq!(path_report.pem_blocks_redacted, 0);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "malformed PEM scan must remain linear O(n), took {:?}",
+            t0.elapsed()
+        );
     }
 }

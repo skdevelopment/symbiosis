@@ -10,6 +10,7 @@
 //!   `NSWindowSharingNone` on macOS, isolated surface on Linux) before rendering or signing.
 
 use serde::{Deserialize, Serialize};
+use symbiosis_policy::sanitize_for_human_display;
 use symbiosis_protocol::{ApprovalChallenge, MIN_APPROVAL_DWELL_MS, Rect};
 use thiserror::Error;
 use tiny_skia::{
@@ -34,15 +35,80 @@ pub struct ApprovalCaptureExclusion {
     pub readback_verified: bool,
 }
 
+/// Windows `GetWindowDisplayAffinity` value for `WDA_EXCLUDEFROMCAPTURE`.
+pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
+/// macOS `NSWindowSharingType` value for `NSWindowSharingNone`.
+pub const NS_WINDOW_SHARING_NONE: u64 = 0;
+
 impl ApprovalCaptureExclusion {
-    /// Returns the host platform's enforced capture-exclusion metadata.
+    /// Returns the host platform's capture-exclusion capability descriptor with
+    /// `readback_verified: false`.
+    ///
+    /// Security invariant (CRIT-02): `readback_verified` is NEVER hardcoded to `true` from
+    /// compile-time `cfg!` flags; it becomes `true` ONLY after a real native OS window handle
+    /// passes OS readback verification via [`Self::from_verified_window_readback`],
+    /// [`Self::verify_windows_affinity_readback`], [`Self::verify_macos_sharing_readback`], or
+    /// [`Self::verify_linux_surface_readback`].
     pub fn host_enforced() -> Self {
         Self {
             wda_exclude_from_capture: cfg!(target_os = "windows"),
             ns_window_sharing_none: cfg!(target_os = "macos"),
             compositor_isolated_surface: !cfg!(any(target_os = "windows", target_os = "macos")),
-            readback_verified: true,
+            readback_verified: false,
         }
+    }
+
+    /// Constructs capture-exclusion metadata from an actual OS readback verification result on
+    /// a live native window handle.
+    #[allow(clippy::fn_params_excessive_bools)]
+    pub fn from_verified_window_readback(
+        wda_exclude_from_capture: bool,
+        ns_window_sharing_none: bool,
+        compositor_isolated_surface: bool,
+        readback_passed: bool,
+    ) -> Self {
+        let has_mechanism =
+            wda_exclude_from_capture || ns_window_sharing_none || compositor_isolated_surface;
+        Self {
+            wda_exclude_from_capture,
+            ns_window_sharing_none,
+            compositor_isolated_surface,
+            readback_verified: readback_passed && has_mechanism,
+        }
+    }
+
+    /// Verifies Windows `GetWindowDisplayAffinity` readback equals `WDA_EXCLUDEFROMCAPTURE`.
+    pub fn verify_windows_affinity_readback(actual_affinity: u32) -> Self {
+        let ok = actual_affinity == WDA_EXCLUDEFROMCAPTURE;
+        Self::from_verified_window_readback(ok, false, false, ok)
+    }
+
+    /// Verifies macOS `-[NSWindow sharingType]` readback equals `NSWindowSharingNone` (`0`).
+    pub fn verify_macos_sharing_readback(actual_sharing_type: u64) -> Self {
+        let ok = actual_sharing_type == NS_WINDOW_SHARING_NONE;
+        Self::from_verified_window_readback(false, ok, false, ok)
+    }
+
+    /// Verifies Linux isolated compositor surface readback confirmation.
+    pub fn verify_linux_surface_readback(isolated_surface_confirmed: bool) -> Self {
+        Self::from_verified_window_readback(
+            false,
+            false,
+            isolated_surface_confirmed,
+            isolated_surface_confirmed,
+        )
+    }
+
+    /// Offscreen test-harness-only descriptor simulating verified capture-exclusion readback
+    /// for deterministic CI tests where no real display server window exists.
+    pub fn for_test_harness() -> Self {
+        Self::from_verified_window_readback(
+            cfg!(target_os = "windows"),
+            cfg!(target_os = "macos"),
+            !cfg!(any(target_os = "windows", target_os = "macos")),
+            true,
+        )
     }
 
     /// Returns an explicitly disabled/unverified descriptor (for negative security tests).
@@ -55,7 +121,7 @@ impl ApprovalCaptureExclusion {
         }
     }
 
-    /// Returns `true` only when capture exclusion is actively enforced and verified.
+    /// Returns `true` only when capture exclusion is actively enforced and verified by OS readback.
     pub fn is_enforced(&self) -> bool {
         self.readback_verified
             && (self.wda_exclude_from_capture
@@ -119,10 +185,12 @@ impl ApprovalPillViewModel {
         let confirm_unlocked =
             is_armed && scrolled_to_end && (!challenge.require_f8_2fa || f8_2fa_verified);
 
+        let sanitized = sanitize_for_human_display(&challenge.summary);
+
         Self {
             action_id: challenge.action_id.clone(),
             target_window_id: challenge.target_window_id.clone(),
-            summary: challenge.summary.clone(),
+            summary: sanitized.escaped_display,
             dwell_elapsed_ms: elapsed,
             dwell_required_ms: MIN_APPROVAL_DWELL_MS,
             arming_progress: machine.arming_progress(now_ms),
@@ -221,6 +289,11 @@ impl LiquidGlassApprovalPresenter {
             last_card: None,
             dismissed: false,
         }
+    }
+
+    /// Creates an offscreen test-harness presenter with simulated readback verification.
+    pub fn for_test_harness() -> Self {
+        Self::new(480, 240).with_capture_exclusion(ApprovalCaptureExclusion::for_test_harness())
     }
 
     #[must_use]
@@ -769,7 +842,7 @@ mod tests {
         let challenge = sample_challenge(true, true);
         let style = ApprovalVisualStyle::default();
         let mut machine = ApprovalPillMachine::new(challenge.clone(), 1_000);
-        let mut presenter = LiquidGlassApprovalPresenter::default();
+        let mut presenter = LiquidGlassApprovalPresenter::for_test_harness();
 
         // Frame 1: t = 1000 ms (0% armed, unscrolled, F8 not verified).
         let view0 = ApprovalPillViewModel::from_machine(
@@ -852,5 +925,40 @@ mod tests {
             render_approval_pill_card(&good_view, &bad_style, 480, 240),
             Err(ApprovalPresenterError::CaptureExclusionUnenforced)
         );
+
+        // Default host_enforced() MUST NOT hardcode readback_verified = true!
+        assert!(!ApprovalCaptureExclusion::host_enforced().readback_verified);
+        assert!(!ApprovalCaptureExclusion::host_enforced().is_enforced());
+
+        // OS readback helpers only pass when actual readback matches the exclusion constant.
+        assert!(
+            ApprovalCaptureExclusion::verify_windows_affinity_readback(WDA_EXCLUDEFROMCAPTURE)
+                .is_enforced()
+        );
+        assert!(!ApprovalCaptureExclusion::verify_windows_affinity_readback(0).is_enforced());
+        assert!(
+            ApprovalCaptureExclusion::verify_macos_sharing_readback(NS_WINDOW_SHARING_NONE)
+                .is_enforced()
+        );
+        assert!(!ApprovalCaptureExclusion::verify_macos_sharing_readback(1).is_enforced());
+        assert!(ApprovalCaptureExclusion::verify_linux_surface_readback(true).is_enforced());
+        assert!(!ApprovalCaptureExclusion::verify_linux_surface_readback(false).is_enforced());
+    }
+
+    #[test]
+    fn view_model_sanitizes_bidi_rtl_and_zero_width_summary_spoofing() {
+        let mut challenge = sample_challenge(false, false);
+        challenge.summary = "Pay \u{202E}001$\u{202C}\u{200B} to Alice".to_owned();
+        let machine = ApprovalPillMachine::new(challenge.clone(), 1_000);
+        let view = ApprovalPillViewModel::from_machine(
+            &challenge,
+            &machine,
+            1_400,
+            ApprovalCaptureExclusion::for_test_harness(),
+            vec![],
+        );
+        assert!(view.summary.contains("[U+202E]"));
+        assert!(view.summary.contains("[U+200B]"));
+        assert!(!view.summary.contains('\u{202E}'));
     }
 }

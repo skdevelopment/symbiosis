@@ -746,8 +746,15 @@ fn normalize_host(raw: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or(trimmed);
-    let host_port = without_scheme.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("");
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_part)| host_part);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
     host.trim_matches('.').to_owned()
 }
 
@@ -829,5 +836,26 @@ mod tests {
             guard.evaluate(Some("docs.rs"), Some("tokio")),
             SensitiveSiteDecision::Allow
         );
+    }
+
+    #[test]
+    fn normalizes_userinfo_query_fragment_and_bracketed_ipv6_urls() {
+        let guard = SensitiveSiteGuard::new();
+
+        for url in [
+            "https://user@chase.com/",
+            "https://user:pass@chase.com:443/transfer",
+            "https://chase.com?next=/transfer",
+            "https://chase.com#login",
+            "https://alice@accounts.google.com?continue=1",
+        ] {
+            assert!(
+                guard.evaluate(Some(url), None).requires_blackout(),
+                "sensitive URL '{url}' must trigger capture blackout"
+            );
+        }
+
+        // Bracketed IPv6 literal with port parses cleanly without panicking.
+        assert_eq!(normalize_host("http://[::1]:8080/health"), "::1");
     }
 }

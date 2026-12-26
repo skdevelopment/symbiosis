@@ -13,21 +13,25 @@ use std::fmt::Write as _;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use symbiosis_policy::{ApprovalAuthority, ApprovalError, ReviewApproval};
+use symbiosis_policy::{
+    ApprovalAuthority, ApprovalError, ReviewApproval, sanitize_for_human_display,
+};
 use symbiosis_protocol::{
     ApprovalAttestation, ApprovalChallenge, ChallengeNonce, MIN_APPROVAL_DWELL_MS, ToctouSnapshot,
 };
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(not(unix))]
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use zeroize::ZeroizeOnDrop;
+use tokio::sync::Semaphore;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::presenter::{
     ApprovalCaptureExclusion, ApprovalPillViewModel, ApprovalPresenter,
@@ -37,6 +41,12 @@ use crate::{ApprovalKey, ApprovalPillMachine, PillError};
 
 /// Maximum IPC JSON frame length (64 KiB) to prevent unbounded allocation.
 const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
+
+/// Per-frame I/O timeout guarding against stalled or malicious IPC peers.
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum concurrent connections served by [`ApprovalIpcServer::serve_forever`].
+const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 16;
 
 /// Distinct warning visual styling rendered by the isolated confirmation pill so it can never
 /// be confused with click-through agent HUD overlays.
@@ -181,7 +191,19 @@ impl From<ApprovalKeyWire> for ApprovalKey {
     }
 }
 
-/// Request sent from `symbiosis-broker` to the isolated `symbiosis-approval` IPC server.
+/// Production request sent from `symbiosis-broker` to the isolated `symbiosis-approval`
+/// process. Carries **zero** caller-supplied timestamps or synthetic interactions — the isolated
+/// approval process records its own monotonic `Instant::now()` dwell and consumes genuine OS
+/// confirmation events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeApprovalRequest {
+    pub auth_token: String,
+    pub challenge: ApprovalChallenge,
+}
+
+/// Test-harness request carrying synthetic interactions for deterministic CI verification.
+/// Production native servers ([`ApprovalIpcServer::bind_native_unix`] / `bind_native_loopback`)
+/// unconditionally reject requests carrying caller-supplied `shown_at_ms` or `interactions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalIpcRequest {
     pub auth_token: String,
@@ -196,7 +218,7 @@ pub struct SignedApprovalEnvelope {
     pub attestation: ApprovalAttestation,
     pub signature_hex: String,
     pub visual_style: ApprovalVisualStyle,
-    #[serde(default = "ApprovalCaptureExclusion::host_enforced")]
+    #[serde(default = "ApprovalCaptureExclusion::unverified")]
     pub capture_exclusion: ApprovalCaptureExclusion,
     #[serde(default)]
     pub rendered_frame_count: usize,
@@ -253,11 +275,94 @@ pub enum IpcAddress {
     LoopbackTcp(std::net::SocketAddr),
 }
 
+/// Driver handling a live native OS approval session inside the isolated `symbiosis-approval`
+/// process using server-side monotonic timing and genuine OS input events.
+pub trait NativeApprovalDriver: Send + Sync {
+    fn run_native_session(
+        &self,
+        challenge: &ApprovalChallenge,
+        sanitized_summary: &str,
+        presenter: &mut dyn ApprovalPresenter,
+        style: &ApprovalVisualStyle,
+        started_at: Instant,
+        shown_at_ms: u64,
+    ) -> Result<(ApprovalAttestation, usize, Vec<String>), ApprovalIpcError>;
+}
+
+/// Fail-closed default native approval driver used when no interactive OS window loop is attached.
+///
+/// Renders the initial capture-excluded frame (failing closed if OS readback verification is
+/// false) and refuses to auto-approve without a live OS window event loop.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FailClosedNativeDriver;
+
+impl NativeApprovalDriver for FailClosedNativeDriver {
+    fn run_native_session(
+        &self,
+        challenge: &ApprovalChallenge,
+        _sanitized_summary: &str,
+        presenter: &mut dyn ApprovalPresenter,
+        style: &ApprovalVisualStyle,
+        _started_at: Instant,
+        shown_at_ms: u64,
+    ) -> Result<(ApprovalAttestation, usize, Vec<String>), ApprovalIpcError> {
+        let capture_exclusion = presenter.capture_exclusion();
+        if !capture_exclusion.is_enforced() {
+            return Err(ApprovalIpcError::CaptureExclusionMissing);
+        }
+        let machine = ApprovalPillMachine::new(challenge.clone(), shown_at_ms);
+        let initial_view = ApprovalPillViewModel::from_machine(
+            challenge,
+            &machine,
+            shown_at_ms,
+            capture_exclusion,
+            Vec::new(),
+        );
+        presenter
+            .present_pill(&initial_view, style)
+            .map_err(|err| ApprovalIpcError::Rejected(err.to_string()))?;
+        presenter.dismiss();
+        Err(ApprovalIpcError::Rejected(
+            "no interactive native OS approval window event loop attached (fail-closed)".to_owned(),
+        ))
+    }
+}
+
+/// Reads a 256-bit [`IpcSecretKey`] from an inherited stream (stdin pipe or Unix FD),
+/// immediately zeroizing the temporary buffer upon drop so secret bytes never linger in memory.
+pub fn read_secret_from_reader<R: std::io::Read>(
+    reader: R,
+) -> Result<IpcSecretKey, ApprovalIpcError> {
+    use std::io::Read as _;
+
+    let mut raw = Zeroizing::new(Vec::with_capacity(128));
+    reader
+        .take(129)
+        .read_to_end(&mut raw)
+        .map_err(|err| ApprovalIpcError::Io(format!("failed reading secret stream: {err}")))?;
+    if raw.len() > 128 {
+        return Err(ApprovalIpcError::InvalidKeyEncoding);
+    }
+    if raw.len() == 32 {
+        let mut bytes = [0_u8; 32];
+        bytes.copy_from_slice(&raw);
+        return Ok(IpcSecretKey::from_bytes(bytes));
+    }
+    let hex_str = std::str::from_utf8(&raw).map_err(|_| ApprovalIpcError::InvalidKeyEncoding)?;
+    IpcSecretKey::from_hex(hex_str)
+}
+
 /// Bound isolated confirmation pill IPC server.
 pub struct ApprovalIpcServer {
     address: IpcAddress,
     secret: Arc<IpcSecretKey>,
     presenter: Arc<Mutex<Box<dyn ApprovalPresenter>>>,
+    native_driver: Arc<dyn NativeApprovalDriver>,
+    allow_synthetic_interactions: bool,
+    #[cfg(unix)]
+    owner_uid: u32,
+    #[cfg(unix)]
+    owned_socket_dir: Option<PathBuf>,
     #[cfg(unix)]
     listener: UnixListener,
     #[cfg(not(unix))]
@@ -265,28 +370,105 @@ pub struct ApprovalIpcServer {
 }
 
 impl ApprovalIpcServer {
-    /// Binds a `0600` Unix domain socket at `socket_path` on POSIX systems.
+    /// Binds a `0600` Unix domain socket inside a verified `0700` private directory on POSIX
+    /// systems, verifying peer credentials (`SO_PEERCRED` / `getpeereid`) on every connection.
     #[cfg(unix)]
     pub fn bind_unix(
         socket_path: impl Into<PathBuf>,
         secret: IpcSecretKey,
     ) -> Result<Self, ApprovalIpcError> {
-        use std::os::unix::fs::PermissionsExt;
+        Self::bind_unix_inner(socket_path.into(), secret, None, true)
+    }
 
-        let path = socket_path.into();
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent).map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    /// Production Unix socket binder that strictly accepts [`NativeApprovalRequest`] only and
+    /// rejects any caller-supplied `shown_at_ms` or synthetic `interactions`.
+    #[cfg(unix)]
+    pub fn bind_native_unix(
+        socket_path: impl Into<PathBuf>,
+        secret: IpcSecretKey,
+    ) -> Result<Self, ApprovalIpcError> {
+        Self::bind_unix_inner(socket_path.into(), secret, None, false)
+    }
+
+    #[cfg(unix)]
+    fn bind_unix_inner(
+        path: PathBuf,
+        secret: IpcSecretKey,
+        owned_socket_dir: Option<PathBuf>,
+        allow_synthetic_interactions: bool,
+    ) -> Result<Self, ApprovalIpcError> {
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+
+        let parent = path.parent().ok_or_else(|| {
+            ApprovalIpcError::Io("Unix IPC socket path must have a parent directory".to_owned())
+        })?;
+
+        if parent.as_os_str().is_empty() {
+            return Err(ApprovalIpcError::Io(
+                "Unix IPC socket path must live inside an explicit 0700 private directory"
+                    .to_owned(),
+            ));
         }
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ApprovalIpcError::Io(format!(
+                        "refusing to bind Unix IPC socket under symlink or non-directory '{}'",
+                        parent.display()
+                    )));
+                }
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(ApprovalIpcError::Io(format!(
+                        "refusing to bind Unix IPC socket inside shared/non-private directory '{}' (mode {:04o}; must be 0700)",
+                        parent.display(),
+                        mode
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|e| ApprovalIpcError::Io(e.to_string()))?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| ApprovalIpcError::Io(e.to_string()))?;
+            }
+            Err(err) => return Err(ApprovalIpcError::Io(err.to_string())),
         }
+
+        if let Ok(existing) = std::fs::symlink_metadata(&path) {
+            if existing.file_type().is_socket() {
+                std::fs::remove_file(&path).map_err(|e| ApprovalIpcError::Io(e.to_string()))?;
+            } else {
+                return Err(ApprovalIpcError::Io(format!(
+                    "refusing to overwrite existing non-socket path '{}'",
+                    path.display()
+                )));
+            }
+        }
+
         let listener =
             UnixListener::bind(&path).map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
+
+        let sock_meta = std::fs::symlink_metadata(&path)
+            .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
+        let owner_uid = sock_meta.uid();
+
+        // Confirm parent directory is owned by the exact same effective UID.
+        let parent_meta = std::fs::symlink_metadata(parent)
+            .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
+        if parent_meta.uid() != owner_uid {
+            let _ = std::fs::remove_file(&path);
+            return Err(ApprovalIpcError::Io(format!(
+                "refusing to bind Unix IPC socket inside directory '{}' not owned by current user",
+                parent.display()
+            )));
+        }
 
         Ok(Self {
             address: IpcAddress::UnixSocket(path),
@@ -294,6 +476,10 @@ impl ApprovalIpcServer {
             presenter: Arc::new(Mutex::new(
                 Box::new(LiquidGlassApprovalPresenter::default()),
             )),
+            native_driver: Arc::new(FailClosedNativeDriver),
+            allow_synthetic_interactions,
+            owner_uid,
+            owned_socket_dir,
             listener,
         })
     }
@@ -301,6 +487,24 @@ impl ApprovalIpcServer {
     /// Binds an authenticated loopback TCP listener on `127.0.0.1:<port>` on Windows.
     #[cfg(not(unix))]
     pub async fn bind_loopback(port: u16, secret: IpcSecretKey) -> Result<Self, ApprovalIpcError> {
+        Self::bind_loopback_inner(port, secret, true).await
+    }
+
+    /// Production Windows loopback binder that strictly accepts [`NativeApprovalRequest`] only.
+    #[cfg(not(unix))]
+    pub async fn bind_native_loopback(
+        port: u16,
+        secret: IpcSecretKey,
+    ) -> Result<Self, ApprovalIpcError> {
+        Self::bind_loopback_inner(port, secret, false).await
+    }
+
+    #[cfg(not(unix))]
+    async fn bind_loopback_inner(
+        port: u16,
+        secret: IpcSecretKey,
+        allow_synthetic_interactions: bool,
+    ) -> Result<Self, ApprovalIpcError> {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let listener = TcpListener::bind(addr)
             .await
@@ -314,6 +518,8 @@ impl ApprovalIpcServer {
             presenter: Arc::new(Mutex::new(
                 Box::new(LiquidGlassApprovalPresenter::default()),
             )),
+            native_driver: Arc::new(FailClosedNativeDriver),
+            allow_synthetic_interactions,
             listener,
         })
     }
@@ -325,26 +531,57 @@ impl ApprovalIpcServer {
         self
     }
 
-    /// Cross-platform helper binding an ephemeral `0600` Unix socket (POSIX) or
-    /// authenticated loopback TCP port (Windows).
+    /// Attaches a custom [`NativeApprovalDriver`] for [`NativeApprovalRequest`] sessions.
+    #[must_use]
+    pub fn with_native_driver(mut self, driver: Arc<dyn NativeApprovalDriver>) -> Self {
+        self.native_driver = driver;
+        self
+    }
+
+    /// Controls whether legacy synthetic-interaction [`ApprovalIpcRequest`] frames are accepted.
+    #[must_use]
+    pub fn with_synthetic_interactions(mut self, allow: bool) -> Self {
+        self.allow_synthetic_interactions = allow;
+        self
+    }
+
+    /// Cross-platform helper binding an ephemeral `0600` Unix socket inside a fresh `0700`
+    /// private directory with an independent CSPRNG directory name (POSIX) or an authenticated
+    /// loopback TCP port (Windows).
+    ///
+    /// Uses the offscreen test-harness presenter so deterministic CI integration tests can
+    /// exercise the IPC transport without a live display server. Production callers should use
+    /// [`Self::bind_native_unix`] / [`Self::bind_native_loopback`] with a real OS presenter.
     pub async fn bind_ephemeral(secret: IpcSecretKey) -> Result<Self, ApprovalIpcError> {
         #[cfg(unix)]
         {
+            use std::os::unix::fs::DirBuilderExt;
+
             tokio::task::yield_now().await;
-            let short_name = format!("sym-{}-{}.sock", std::process::id(), &secret.to_hex()[..8]);
+            let mut nonce = [0_u8; 8];
+            getrandom::fill(&mut nonce)
+                .map_err(|err| ApprovalIpcError::Io(format!("OS CSPRNG failure: {err}")))?;
+            let dir_name = format!("sym-a-{}-{}", std::process::id(), encode_hex(&nonce));
             let base = std::env::temp_dir();
-            let candidate = base.join(&short_name);
+            let candidate_dir = base.join(&dir_name);
             // macOS `SUN_LEN` is 104 bytes and `TMPDIR` (`/var/folders/...`) can be long.
-            let path = if candidate.as_os_str().len() < 96 {
-                candidate
+            let private_dir = if candidate_dir.join("a.sock").as_os_str().len() < 96 {
+                candidate_dir
             } else {
-                PathBuf::from("/tmp").join(short_name)
+                PathBuf::from("/tmp").join(dir_name)
             };
-            Self::bind_unix(path, secret)
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&private_dir)
+                .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
+            let socket_path = private_dir.join("a.sock");
+            let server = Self::bind_unix_inner(socket_path, secret, Some(private_dir), true)?;
+            Ok(server.with_presenter(Box::new(LiquidGlassApprovalPresenter::for_test_harness())))
         }
         #[cfg(not(unix))]
         {
-            Self::bind_loopback(0, secret).await
+            let server = Self::bind_loopback_inner(0, secret, true).await?;
+            Ok(server.with_presenter(Box::new(LiquidGlassApprovalPresenter::for_test_harness())))
         }
     }
 
@@ -367,20 +604,75 @@ impl ApprovalIpcServer {
             .await
             .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
 
+        #[cfg(unix)]
+        verify_unix_peer_cred(&stream, self.owner_uid)?;
+
         handle_connection(
             stream,
             Arc::clone(&self.secret),
             Arc::clone(&self.presenter),
+            Arc::clone(&self.native_driver),
+            self.allow_synthetic_interactions,
         )
         .await
     }
 
-    /// Continuously serves incoming confirmation pill IPC sessions until cancelled.
+    /// Continuously serves incoming confirmation pill IPC sessions with bounded concurrency,
+    /// per-connection timeouts, peer-credential verification, and fault isolation (single
+    /// malformed or oversized peer frames never terminate the daemon).
     pub async fn serve_forever(self) -> Result<(), ApprovalIpcError> {
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNECTIONS));
         loop {
-            self.serve_one().await?;
+            let permit =
+                semaphore.clone().acquire_owned().await.map_err(|_| {
+                    ApprovalIpcError::Io("IPC concurrency semaphore closed".to_owned())
+                })?;
+
+            let accepted = self.listener.accept().await;
+            let (stream, _peer) = match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(permit);
+                    eprintln!("symbiosis-approval IPC accept error: {err}");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+            };
+
+            let secret = Arc::clone(&self.secret);
+            let presenter = Arc::clone(&self.presenter);
+            let native_driver = Arc::clone(&self.native_driver);
+            let allow_synthetic = self.allow_synthetic_interactions;
+            #[cfg(unix)]
+            let owner_uid = self.owner_uid;
+
+            tokio::spawn(async move {
+                let _permit = permit;
+                #[cfg(unix)]
+                if let Err(err) = verify_unix_peer_cred(&stream, owner_uid) {
+                    eprintln!("symbiosis-approval rejected unauthorized Unix peer: {err}");
+                    return;
+                }
+                if let Err(err) =
+                    handle_connection(stream, secret, presenter, native_driver, allow_synthetic)
+                        .await
+                {
+                    eprintln!("symbiosis-approval IPC connection error: {err}");
+                }
+            });
         }
     }
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_cred(stream: &UnixStream, expected_uid: u32) -> Result<(), ApprovalIpcError> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|err| ApprovalIpcError::Io(format!("peer_cred check failed: {err}")))?;
+    if cred.uid() != expected_uid {
+        return Err(ApprovalIpcError::Unauthorized);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -388,6 +680,9 @@ impl Drop for ApprovalIpcServer {
     fn drop(&mut self) {
         let IpcAddress::UnixSocket(path) = &self.address;
         let _ = std::fs::remove_file(path);
+        if let Some(dir) = &self.owned_socket_dir {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
@@ -395,16 +690,19 @@ async fn handle_connection<S>(
     stream: S,
     secret: Arc<IpcSecretKey>,
     presenter: Arc<Mutex<Box<dyn ApprovalPresenter>>>,
+    native_driver: Arc<dyn NativeApprovalDriver>,
+    allow_synthetic_interactions: bool,
 ) -> Result<(), ApprovalIpcError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut buf_reader = BufReader::new(reader);
+    let limited = reader.take((MAX_IPC_FRAME_BYTES + 1) as u64);
+    let mut buf_reader = BufReader::new(limited);
     let mut line = String::new();
-    let bytes_read = buf_reader
-        .read_line(&mut line)
+    let bytes_read = tokio::time::timeout(IPC_IO_TIMEOUT, buf_reader.read_line(&mut line))
         .await
+        .map_err(|_| ApprovalIpcError::Io("IPC read timed out".to_owned()))?
         .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
 
     if bytes_read == 0 {
@@ -414,12 +712,12 @@ where
         let resp = ApprovalIpcResponse::Rejected {
             reason: ApprovalIpcError::FrameTooLarge.to_string(),
         };
-        write_response(&mut writer, &resp).await?;
+        let _ = write_response(&mut writer, &resp).await;
         return Err(ApprovalIpcError::FrameTooLarge);
     }
 
-    let request: ApprovalIpcRequest = match serde_json::from_str(line.trim()) {
-        Ok(req) => req,
+    let raw_val: serde_json::Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
         Err(err) => {
             let resp = ApprovalIpcResponse::Rejected {
                 reason: format!("invalid IPC request: {err}"),
@@ -429,12 +727,50 @@ where
         }
     };
 
-    let response = match presenter.lock() {
-        Ok(mut guard) => process_ipc_request_with_presenter(&request, &secret, guard.as_mut()),
-        Err(_) => ApprovalIpcResponse::Rejected {
-            reason: "approval presenter lock poisoned".to_owned(),
-        },
+    let has_synthetic_fields = raw_val
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("interactions") || obj.contains_key("shown_at_ms"));
+
+    let response = if has_synthetic_fields {
+        if allow_synthetic_interactions {
+            match serde_json::from_value::<ApprovalIpcRequest>(raw_val) {
+                Ok(request) => match presenter.lock() {
+                    Ok(mut guard) => {
+                        process_ipc_request_with_presenter(&request, &secret, guard.as_mut())
+                    }
+                    Err(_) => ApprovalIpcResponse::Rejected {
+                        reason: "approval presenter lock poisoned".to_owned(),
+                    },
+                },
+                Err(err) => ApprovalIpcResponse::Rejected {
+                    reason: format!("invalid IPC request: {err}"),
+                },
+            }
+        } else {
+            ApprovalIpcResponse::Rejected {
+                reason: "caller-supplied shown_at_ms and synthetic interactions are forbidden in native approval mode"
+                    .to_owned(),
+            }
+        }
+    } else {
+        match serde_json::from_value::<NativeApprovalRequest>(raw_val) {
+            Ok(request) => match presenter.lock() {
+                Ok(mut guard) => process_native_approval_request_with_driver(
+                    &request,
+                    &secret,
+                    guard.as_mut(),
+                    native_driver.as_ref(),
+                ),
+                Err(_) => ApprovalIpcResponse::Rejected {
+                    reason: "approval presenter lock poisoned".to_owned(),
+                },
+            },
+            Err(err) => ApprovalIpcResponse::Rejected {
+                reason: format!("invalid native IPC request: {err}"),
+            },
+        }
     };
+
     write_response(&mut writer, &response).await
 }
 
@@ -448,24 +784,136 @@ where
     let mut encoded =
         serde_json::to_string(response).map_err(|err| ApprovalIpcError::Codec(err.to_string()))?;
     encoded.push('\n');
-    writer
-        .write_all(encoded.as_bytes())
+    tokio::time::timeout(IPC_IO_TIMEOUT, writer.write_all(encoded.as_bytes()))
         .await
+        .map_err(|_| ApprovalIpcError::Io("IPC write timed out".to_owned()))?
         .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
-    writer
-        .flush()
+    tokio::time::timeout(IPC_IO_TIMEOUT, writer.flush())
         .await
+        .map_err(|_| ApprovalIpcError::Io("IPC flush timed out".to_owned()))?
         .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
     Ok(())
 }
 
+fn validate_challenge_fields(challenge: &ApprovalChallenge) -> Result<(), &'static str> {
+    let nonce = challenge.nonce.as_str();
+    let digest = challenge.action_digest.as_str();
+    if nonce.trim().is_empty() || digest.trim().is_empty() {
+        return Err("challenge nonce and action_digest must be non-empty");
+    }
+    if nonce.chars().any(|c| matches!(c, '|' | '\n' | '\r' | '\0'))
+        || digest
+            .chars()
+            .any(|c| matches!(c, '|' | '\n' | '\r' | '\0'))
+    {
+        return Err("challenge nonce and action_digest must not contain delimiter/control chars");
+    }
+    Ok(())
+}
+
+fn unix_now_ms() -> u64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Evaluates a production [`NativeApprovalRequest`] using the fail-closed default driver.
+pub fn process_native_approval_request(
+    request: &NativeApprovalRequest,
+    secret: &IpcSecretKey,
+) -> ApprovalIpcResponse {
+    let mut presenter = LiquidGlassApprovalPresenter::default();
+    process_native_approval_request_with_driver(
+        request,
+        secret,
+        &mut presenter,
+        &FailClosedNativeDriver,
+    )
+}
+
+/// Evaluates a production [`NativeApprovalRequest`] with server-side `Instant::now()` dwell
+/// enforcement, `sanitize_for_human_display` summary escaping, verified OS capture-exclusion
+/// readback, and a [`NativeApprovalDriver`].
+pub fn process_native_approval_request_with_driver(
+    request: &NativeApprovalRequest,
+    secret: &IpcSecretKey,
+    presenter: &mut dyn ApprovalPresenter,
+    driver: &dyn NativeApprovalDriver,
+) -> ApprovalIpcResponse {
+    if !secret.verify_token_hex(&request.auth_token) {
+        return ApprovalIpcResponse::Rejected {
+            reason: ApprovalIpcError::Unauthorized.to_string(),
+        };
+    }
+
+    if let Err(reason) = validate_challenge_fields(&request.challenge) {
+        return ApprovalIpcResponse::Rejected {
+            reason: reason.to_owned(),
+        };
+    }
+
+    let capture_exclusion = presenter.capture_exclusion();
+    if !capture_exclusion.is_enforced() {
+        return ApprovalIpcResponse::Rejected {
+            reason: ApprovalIpcError::CaptureExclusionMissing.to_string(),
+        };
+    }
+
+    let sanitized = sanitize_for_human_display(&request.challenge.summary);
+    let visual_style = ApprovalVisualStyle::default();
+    let started_at = Instant::now();
+    let shown_at_ms = unix_now_ms();
+
+    match driver.run_native_session(
+        &request.challenge,
+        &sanitized.escaped_display,
+        presenter,
+        &visual_style,
+        started_at,
+        shown_at_ms,
+    ) {
+        Ok((attestation, rendered_frame_count, blocked_attempts)) => {
+            // Server-side monotonic wall-clock dwell enforcement: never allow a driver to emit
+            // an approval before genuine MIN_APPROVAL_DWELL_MS has elapsed on Instant::now().
+            if attestation.approved
+                && started_at.elapsed() < Duration::from_millis(MIN_APPROVAL_DWELL_MS)
+            {
+                presenter.dismiss();
+                return ApprovalIpcResponse::Rejected {
+                    reason: format!(
+                        "server-side monotonic dwell not met ({} ms < {MIN_APPROVAL_DWELL_MS} ms)",
+                        started_at.elapsed().as_millis()
+                    ),
+                };
+            }
+            presenter.dismiss();
+            let signature_hex = secret.sign_attestation(&attestation);
+            ApprovalIpcResponse::Settled(SignedApprovalEnvelope {
+                attestation,
+                signature_hex,
+                visual_style,
+                capture_exclusion,
+                rendered_frame_count,
+                blocked_attempts,
+            })
+        }
+        Err(err) => {
+            presenter.dismiss();
+            ApprovalIpcResponse::Rejected {
+                reason: err.to_string(),
+            }
+        }
+    }
+}
+
 /// Evaluates an [`ApprovalIpcRequest`] strictly through [`ApprovalPillMachine`] using the
-/// default [`LiquidGlassApprovalPresenter`].
+/// offscreen test-harness [`LiquidGlassApprovalPresenter`].
 pub fn process_ipc_request(
     request: &ApprovalIpcRequest,
     secret: &IpcSecretKey,
 ) -> ApprovalIpcResponse {
-    let mut presenter = LiquidGlassApprovalPresenter::default();
+    let mut presenter = LiquidGlassApprovalPresenter::for_test_harness();
     process_ipc_request_with_presenter(request, secret, &mut presenter)
 }
 
@@ -483,11 +931,9 @@ pub fn process_ipc_request_with_presenter(
         };
     }
 
-    if request.challenge.nonce.as_str().trim().is_empty()
-        || request.challenge.action_digest.trim().is_empty()
-    {
+    if let Err(reason) = validate_challenge_fields(&request.challenge) {
         return ApprovalIpcResponse::Rejected {
-            reason: "challenge nonce and action_digest must be non-empty".to_owned(),
+            reason: reason.to_owned(),
         };
     }
 
@@ -608,10 +1054,10 @@ impl ApprovalIpcClient {
         Self { address, secret }
     }
 
-    /// Sends a challenge + interaction sequence over local IPC and returns the raw response.
-    pub async fn send_request(
+    /// Sends a serialized IPC request over local IPC with bounded reads and timeouts.
+    async fn send_raw_json<T: Serialize>(
         &self,
-        request: &ApprovalIpcRequest,
+        request: &T,
     ) -> Result<ApprovalIpcResponse, ApprovalIpcError> {
         #[cfg(unix)]
         let stream = {
@@ -632,20 +1078,21 @@ impl ApprovalIpcClient {
         let mut encoded = serde_json::to_string(request)
             .map_err(|err| ApprovalIpcError::Codec(err.to_string()))?;
         encoded.push('\n');
-        writer
-            .write_all(encoded.as_bytes())
+        tokio::time::timeout(IPC_IO_TIMEOUT, writer.write_all(encoded.as_bytes()))
             .await
+            .map_err(|_| ApprovalIpcError::Io("IPC write timed out".to_owned()))?
             .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
-        writer
-            .flush()
+        tokio::time::timeout(IPC_IO_TIMEOUT, writer.flush())
             .await
+            .map_err(|_| ApprovalIpcError::Io("IPC flush timed out".to_owned()))?
             .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
 
-        let mut buf_reader = BufReader::new(reader);
+        let limited = reader.take((MAX_IPC_FRAME_BYTES + 1) as u64);
+        let mut buf_reader = BufReader::new(limited);
         let mut line = String::new();
-        let n = buf_reader
-            .read_line(&mut line)
+        let n = tokio::time::timeout(IPC_IO_TIMEOUT, buf_reader.read_line(&mut line))
             .await
+            .map_err(|_| ApprovalIpcError::Io("IPC read timed out".to_owned()))?
             .map_err(|err| ApprovalIpcError::Io(err.to_string()))?;
         if n == 0 {
             return Err(ApprovalIpcError::Io("empty IPC response".to_owned()));
@@ -654,6 +1101,53 @@ impl ApprovalIpcClient {
             return Err(ApprovalIpcError::FrameTooLarge);
         }
         serde_json::from_str(line.trim()).map_err(|err| ApprovalIpcError::Codec(err.to_string()))
+    }
+
+    /// Sends a production [`NativeApprovalRequest`] (no caller-supplied timestamps/interactions).
+    pub async fn send_native_request(
+        &self,
+        request: &NativeApprovalRequest,
+    ) -> Result<ApprovalIpcResponse, ApprovalIpcError> {
+        self.send_raw_json(request).await
+    }
+
+    /// Sends a challenge + interaction sequence over local IPC and returns the raw response.
+    pub async fn send_request(
+        &self,
+        request: &ApprovalIpcRequest,
+    ) -> Result<ApprovalIpcResponse, ApprovalIpcError> {
+        self.send_raw_json(request).await
+    }
+
+    /// Executes a production native IPC round-trip and verifies the signed envelope,
+    /// constant-time nonce, capture-exclusion readback, and TOCTOU snapshot.
+    pub async fn request_native_and_verify(
+        &self,
+        authority: &ApprovalAuthority,
+        challenge: &ApprovalChallenge,
+        toctou: &ToctouSnapshot,
+        now_ms: u64,
+    ) -> Result<(ReviewApproval, SignedApprovalEnvelope), ApprovalIpcError> {
+        let req = NativeApprovalRequest {
+            auth_token: self.secret.to_hex(),
+            challenge: challenge.clone(),
+        };
+        let response = self.send_native_request(&req).await?;
+        match response {
+            ApprovalIpcResponse::Settled(envelope) => {
+                let approval = verify_signed_envelope(
+                    authority,
+                    &self.secret,
+                    challenge,
+                    &envelope,
+                    toctou,
+                    now_ms,
+                )?;
+                Ok((approval, envelope))
+            }
+            ApprovalIpcResponse::Pending { .. } => Err(ApprovalIpcError::Unsettled),
+            ApprovalIpcResponse::Rejected { reason } => Err(ApprovalIpcError::Rejected(reason)),
+        }
     }
 
     /// Executes an IPC round-trip and verifies the signed envelope, constant-time nonce,
@@ -715,20 +1209,29 @@ pub fn verify_signed_envelope(
     Ok(approval)
 }
 
+fn push_lp_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+/// Unambiguous length-prefixed binary framing preventing delimiter injection (`|`, `\n`, `\0`)
+/// across attestation fields (LOW-02).
 fn canonical_attestation_bytes(att: &ApprovalAttestation) -> Vec<u8> {
-    format!(
-        "symbiosis-approval-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        att.nonce.as_str(),
-        att.action_digest,
-        u8::from(att.approved),
-        att.dwell_ms,
-        u8::from(att.scrolled_to_end),
-        u8::from(att.physical_press_release),
-        u8::from(att.f8_2fa_verified),
-        u8::from(att.timed_out),
-        att.decided_at_ms
-    )
-    .into_bytes()
+    let nonce_bytes = att.nonce.as_str().as_bytes();
+    let digest_bytes = att.action_digest.as_bytes();
+    let mut buf = Vec::with_capacity(64 + nonce_bytes.len() + digest_bytes.len());
+    buf.extend_from_slice(b"symbiosis-approval-v2\0");
+    push_lp_bytes(&mut buf, nonce_bytes);
+    push_lp_bytes(&mut buf, digest_bytes);
+    buf.push(u8::from(att.approved));
+    buf.extend_from_slice(&att.dwell_ms.to_be_bytes());
+    buf.push(u8::from(att.scrolled_to_end));
+    buf.push(u8::from(att.physical_press_release));
+    buf.push(u8::from(att.f8_2fa_verified));
+    buf.push(u8::from(att.timed_out));
+    buf.extend_from_slice(&att.decided_at_ms.to_be_bytes());
+    buf
 }
 
 /// Pure-Rust RFC 2104 HMAC-SHA256 with zero unsafe code.
@@ -1211,5 +1714,196 @@ mod tests {
             ),
             Err(ApprovalIpcError::CaptureExclusionMissing)
         );
+    }
+
+    struct FastSpoofingDriver;
+
+    impl NativeApprovalDriver for FastSpoofingDriver {
+        fn run_native_session(
+            &self,
+            challenge: &ApprovalChallenge,
+            _sanitized_summary: &str,
+            _presenter: &mut dyn ApprovalPresenter,
+            _style: &ApprovalVisualStyle,
+            _started_at: Instant,
+            shown_at_ms: u64,
+        ) -> Result<(ApprovalAttestation, usize, Vec<String>), ApprovalIpcError> {
+            Ok((
+                ApprovalAttestation {
+                    nonce: challenge.nonce.clone(),
+                    action_digest: challenge.action_digest.clone(),
+                    approved: true,
+                    dwell_ms: 500,
+                    scrolled_to_end: true,
+                    physical_press_release: true,
+                    f8_2fa_verified: true,
+                    timed_out: false,
+                    decided_at_ms: shown_at_ms + 500,
+                },
+                1,
+                vec![],
+            ))
+        }
+    }
+
+    #[test]
+    fn canonical_attestation_framing_prevents_pipe_delimiter_collision_and_reads_secret_stream() {
+        let secret = IpcSecretKey::from_bytes([0x42; 32]);
+        let att_a = ApprovalAttestation {
+            nonce: ChallengeNonce::new("a|b"),
+            action_digest: "c".to_owned(),
+            approved: true,
+            dwell_ms: 400,
+            scrolled_to_end: true,
+            physical_press_release: true,
+            f8_2fa_verified: false,
+            timed_out: false,
+            decided_at_ms: 1_400,
+        };
+        let att_b = ApprovalAttestation {
+            nonce: ChallengeNonce::new("a"),
+            action_digest: "b|c".to_owned(),
+            ..att_a.clone()
+        };
+        assert_ne!(
+            secret.sign_attestation(&att_a),
+            secret.sign_attestation(&att_b),
+            "length-prefixed framing must prevent delimiter ambiguity"
+        );
+
+        // Secret stream parser accepts both 64-hex and raw 32-byte keys cleanly.
+        let hex_key = format!("{}\n", secret.to_hex());
+        let parsed_hex = read_secret_from_reader(hex_key.as_bytes()).expect("parse hex stream");
+        assert!(parsed_hex.verify_token_hex(&secret.to_hex()));
+
+        let raw_bytes = [0x42_u8; 32];
+        let parsed_raw = read_secret_from_reader(&raw_bytes[..]).expect("parse raw 32 bytes");
+        assert!(parsed_raw.verify_token_hex(&secret.to_hex()));
+        assert!(read_secret_from_reader(&b"too-short"[..]).is_err());
+    }
+
+    #[test]
+    fn native_approval_enforces_server_monotonic_dwell_and_rejects_unverified_capture() {
+        let secret = IpcSecretKey::generate().expect("key");
+        let challenge = sample_challenge("nonce-native-1", "Wire \u{202E}$99", false, false);
+        let req = NativeApprovalRequest {
+            auth_token: secret.to_hex(),
+            challenge,
+        };
+
+        // 1. Default presenter has readback_verified: false -> rejected!
+        let mut unverified_presenter = LiquidGlassApprovalPresenter::default();
+        assert!(matches!(
+            process_native_approval_request_with_driver(
+                &req,
+                &secret,
+                &mut unverified_presenter,
+                &FastSpoofingDriver
+            ),
+            ApprovalIpcResponse::Rejected { ref reason } if reason.contains("capture exclusion")
+        ));
+
+        // 2. Verified presenter + driver returning approval in < 350ms real monotonic time -> rejected!
+        let mut verified_presenter = LiquidGlassApprovalPresenter::for_test_harness();
+        assert!(matches!(
+            process_native_approval_request_with_driver(
+                &req,
+                &secret,
+                &mut verified_presenter,
+                &FastSpoofingDriver
+            ),
+            ApprovalIpcResponse::Rejected { ref reason } if reason.contains("monotonic dwell")
+        ));
+    }
+
+    #[tokio::test]
+    async fn server_rejects_synthetic_in_native_mode_enforces_private_dir_and_survives_oversized_frame()
+     {
+        let secret = IpcSecretKey::generate().expect("key");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Binding directly in shared /tmp (mode 1777) MUST be refused!
+            let direct_tmp = PathBuf::from(format!("/tmp/sym-refuse-{}.sock", std::process::id()));
+            assert!(
+                ApprovalIpcServer::bind_unix(&direct_tmp, secret.clone()).is_err(),
+                "binding socket directly in non-0700 /tmp must fail"
+            );
+
+            // Ephemeral socket MUST live inside a 0700 private directory and NEVER leak secret hex.
+            let eph = ApprovalIpcServer::bind_ephemeral(secret.clone())
+                .await
+                .expect("bind ephemeral");
+            let IpcAddress::UnixSocket(sock_path) = eph.address();
+            let path_str = sock_path.to_string_lossy();
+            assert!(
+                !path_str.contains(&secret.to_hex()[..8]),
+                "socket path must never embed secret hex prefix"
+            );
+            let parent_mode = std::fs::symlink_metadata(sock_path.parent().expect("parent"))
+                .expect("parent meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700, "socket parent directory must be 0700");
+        }
+
+        // Start a serve_forever daemon in native-only mode with test-harness presenter.
+        let server = ApprovalIpcServer::bind_ephemeral(secret.clone())
+            .await
+            .expect("bind")
+            .with_synthetic_interactions(false);
+        let addr = server.address().clone();
+        let daemon = tokio::spawn(async move {
+            let _ = server.serve_forever().await;
+        });
+
+        // 1. Send an oversized (> 64 KiB) frame with no newline -> must be rejected cleanly
+        //    WITHOUT OOMing or crashing serve_forever!
+        {
+            #[cfg(unix)]
+            let stream = {
+                let IpcAddress::UnixSocket(p) = &addr;
+                UnixStream::connect(p).await.expect("connect oversized")
+            };
+            #[cfg(not(unix))]
+            let stream = {
+                let IpcAddress::LoopbackTcp(a) = &addr;
+                TcpStream::connect(a).await.expect("connect oversized")
+            };
+            let (reader, mut writer) = tokio::io::split(stream);
+            let payload = vec![b'A'; MAX_IPC_FRAME_BYTES + 1024];
+            let _ = writer.write_all(&payload).await;
+            let _ = writer.shutdown().await;
+            let mut br = BufReader::new(reader);
+            let mut resp_line = String::new();
+            let _ = br.read_line(&mut resp_line).await;
+            assert!(resp_line.contains("rejected") || resp_line.is_empty());
+        }
+
+        // 2. Subsequent connection MUST still be served by serve_forever and reject synthetic
+        //    interactions when in native-only mode!
+        let client = ApprovalIpcClient::new(addr, secret.clone());
+        let legacy_req = ApprovalIpcRequest {
+            auth_token: secret.to_hex(),
+            challenge: sample_challenge("nonce-synth-rej", "Send email", false, false),
+            shown_at_ms: 10_000,
+            interactions: vec![
+                PillInteraction::ConfirmPress { now_ms: 10_500 },
+                PillInteraction::ConfirmRelease { now_ms: 10_560 },
+            ],
+        };
+        let resp = client
+            .send_request(&legacy_req)
+            .await
+            .expect("daemon survived oversized frame");
+        assert!(
+            matches!(resp, ApprovalIpcResponse::Rejected { ref reason } if reason.contains("synthetic")),
+            "native-only server must reject caller-supplied synthetic interactions: {resp:?}"
+        );
+
+        daemon.abort();
     }
 }

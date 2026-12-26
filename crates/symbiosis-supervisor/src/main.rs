@@ -23,6 +23,12 @@ struct Cli {
     #[arg(long)]
     watch_pid: Option<u32>,
 
+    /// Watch an inherited Unix pipe read-end FD for instant parent-exit EOF detection
+    /// (immune to unreaped zombies and PID reuse).
+    #[cfg(unix)]
+    #[arg(long)]
+    parent_fd: Option<i32>,
+
     /// Liveness polling interval in milliseconds (Unix `kill(pid, 0)` fallback).
     #[arg(long, default_value_t = 25)]
     poll_ms: u64,
@@ -37,6 +43,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let releaser = PlatformInputReleaser::new(cli.dry_run);
     let watchdog = SupervisorWatchdog::new(cli.journal.clone(), releaser);
+
+    #[cfg(unix)]
+    if let Some(fd) = cli.parent_fd {
+        let report = watchdog
+            .watch_parent_fd_and_recover(fd, cli.watch_pid)
+            .await?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "service": "symbiosis-supervisor",
+                "mode": "parent_fd",
+                "report": report,
+            })
+        );
+        return Ok(());
+    }
 
     if let Some(pid) = cli.watch_pid {
         let report = watchdog

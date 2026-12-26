@@ -3,7 +3,7 @@
 //! key pinning, and zero-zip-slip archive path validation (OWASP Agentic ASI04).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -120,11 +120,13 @@ impl TrustedReleaseKey {
     }
 }
 
-/// Archive entry metadata checked before extracting any file or symlink to disk.
+/// Archive entry metadata checked before extracting any file, symlink, or hardlink to disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveEntryMeta {
     pub path: String,
     pub symlink_target: Option<String>,
+    #[serde(default)]
+    pub hardlink_target: Option<String>,
 }
 
 /// Cryptographically verified update artifact ready for staging/extraction.
@@ -577,17 +579,79 @@ impl SignedUpdateVerifier {
     }
 
     /// Validates every entry in an archive before any byte is written to disk.
+    ///
+    /// Tracks previously declared symlink paths across the entire archive so a 2-entry
+    /// symlink-chain zip-slip (e.g. `sub/link -> ..` followed by `sub/link/escape -> ../outside`)
+    /// is unconditionally rejected, and validates optional `hardlink_target` paths identically.
     pub fn verify_archive_entries(
         extract_root: &Path,
         entries: &[ArchiveEntryMeta],
     ) -> Result<Vec<PathBuf>, UpdateVerificationError> {
         let mut resolved = Vec::with_capacity(entries.len());
+        let mut seen_symlinks: HashSet<Vec<String>> = HashSet::new();
+
         for entry in entries {
-            resolved.push(Self::verify_archive_entry_path(
-                extract_root,
-                &entry.path,
-                entry.symlink_target.as_deref(),
-            )?);
+            let rel_segments = parse_safe_relative_segments(&entry.path)?;
+            if rel_segments.is_empty() {
+                return Err(UpdateVerificationError::UnsafeArchivePath {
+                    path: entry.path.clone(),
+                    reason: "archive entry resolves to root directory".to_owned(),
+                });
+            }
+
+            // Reject any entry whose parent prefix or full path traverses a previously seen symlink.
+            for prefix_len in 1..=rel_segments.len() {
+                if seen_symlinks.contains(&rel_segments[..prefix_len]) {
+                    return Err(UpdateVerificationError::UnsafeArchivePath {
+                        path: entry.path.clone(),
+                        reason:
+                            "archive entry traverses or collides with a previously declared symlink"
+                                .to_owned(),
+                    });
+                }
+            }
+
+            if let Some(target) = entry.symlink_target.as_deref() {
+                let target_stack =
+                    validate_symlink_stays_within_root(&entry.path, &rel_segments, target)?;
+                for prefix_len in 1..=target_stack.len() {
+                    if seen_symlinks.contains(&target_stack[..prefix_len]) {
+                        return Err(UpdateVerificationError::UnsafeArchivePath {
+                            path: entry.path.clone(),
+                            reason: format!(
+                                "symlink target '{target}' chains through a previously declared symlink"
+                            ),
+                        });
+                    }
+                }
+                seen_symlinks.insert(rel_segments.clone());
+            }
+
+            if let Some(hardlink) = entry.hardlink_target.as_deref() {
+                let hardlink_segments = parse_safe_relative_segments(hardlink)?;
+                if hardlink_segments.is_empty() {
+                    return Err(UpdateVerificationError::UnsafeArchivePath {
+                        path: entry.path.clone(),
+                        reason: format!("hardlink target '{hardlink}' resolves to root directory"),
+                    });
+                }
+                for prefix_len in 1..=hardlink_segments.len() {
+                    if seen_symlinks.contains(&hardlink_segments[..prefix_len]) {
+                        return Err(UpdateVerificationError::UnsafeArchivePath {
+                            path: entry.path.clone(),
+                            reason: format!(
+                                "hardlink target '{hardlink}' traverses or targets a previously declared symlink"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            let mut dest = extract_root.to_path_buf();
+            for seg in &rel_segments {
+                dest.push(seg);
+            }
+            resolved.push(dest);
         }
         Ok(resolved)
     }
@@ -689,6 +753,37 @@ fn validate_manifest_field(name: &str, value: &str) -> Result<(), UpdateVerifica
     Ok(())
 }
 
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_artifact_filename(name: &str) -> Result<(), UpdateVerificationError> {
     if name == "."
         || name == ".."
@@ -696,6 +791,7 @@ fn validate_artifact_filename(name: &str) -> Result<(), UpdateVerificationError>
         || name.contains('\\')
         || name.contains('\0')
         || name.contains(':')
+        || is_windows_reserved_device_name(name)
     {
         return Err(UpdateVerificationError::MalformedManifest(format!(
             "artifact_name '{name}' must be a single safe filename"
@@ -752,6 +848,12 @@ fn parse_safe_relative_segments(entry_path: &str) -> Result<Vec<String>, UpdateV
                 reason: "colon in archive path segment is forbidden".to_owned(),
             });
         }
+        if is_windows_reserved_device_name(part) {
+            return Err(UpdateVerificationError::UnsafeArchivePath {
+                path: entry_path.to_owned(),
+                reason: format!("Windows reserved device name '{part}' is forbidden"),
+            });
+        }
         segments.push(part.to_owned());
     }
     Ok(segments)
@@ -761,7 +863,7 @@ fn validate_symlink_stays_within_root(
     entry_path: &str,
     entry_segments: &[String],
     symlink_target: &str,
-) -> Result<(), UpdateVerificationError> {
+) -> Result<Vec<String>, UpdateVerificationError> {
     if symlink_target.is_empty() || symlink_target.contains('\0') {
         return Err(UpdateVerificationError::UnsafeArchivePath {
             path: entry_path.to_owned(),
@@ -794,10 +896,18 @@ fn validate_symlink_stays_within_root(
                 });
             }
         } else {
+            if is_windows_reserved_device_name(part) {
+                return Err(UpdateVerificationError::UnsafeArchivePath {
+                    path: entry_path.to_owned(),
+                    reason: format!(
+                        "symlink target contains Windows reserved device name '{part}'"
+                    ),
+                });
+            }
             stack.push(part.to_owned());
         }
     }
-    Ok(())
+    Ok(stack)
 }
 
 #[cfg(test)]
@@ -1085,5 +1195,114 @@ mod tests {
         )
         .expect("intra-root symlink succeeds");
         assert_eq!(ok_link, root.join("bin").join("symbiosis-current"));
+    }
+
+    #[test]
+    fn blocks_two_entry_symlink_chain_zip_slip_hardlinks_and_windows_reserved_names() {
+        let root = Path::new("/opt/symbiosis/staging");
+
+        // 1. Classic 2-entry symlink-chain zip-slip (HIGH-06):
+        //    Entry 1: sub/link -> .. (inside root)
+        //    Entry 2: sub/link/escape -> ../outside (would escape root on disk!)
+        let symlink_chain = vec![
+            ArchiveEntryMeta {
+                path: "sub/link".to_owned(),
+                symlink_target: Some("..".to_owned()),
+                hardlink_target: None,
+            },
+            ArchiveEntryMeta {
+                path: "sub/link/escape".to_owned(),
+                symlink_target: Some("../outside".to_owned()),
+                hardlink_target: None,
+            },
+        ];
+        assert!(matches!(
+            SignedUpdateVerifier::verify_archive_entries(root, &symlink_chain),
+            Err(UpdateVerificationError::UnsafeArchivePath { .. })
+        ));
+
+        // 2. Regular file extracted through a previously declared symlink is also blocked!
+        let file_through_symlink = vec![
+            ArchiveEntryMeta {
+                path: "sub/link".to_owned(),
+                symlink_target: Some("..".to_owned()),
+                hardlink_target: None,
+            },
+            ArchiveEntryMeta {
+                path: "sub/link/evil.bin".to_owned(),
+                symlink_target: None,
+                hardlink_target: None,
+            },
+        ];
+        assert!(matches!(
+            SignedUpdateVerifier::verify_archive_entries(root, &file_through_symlink),
+            Err(UpdateVerificationError::UnsafeArchivePath { .. })
+        ));
+
+        // 3. Malicious hardlink_target traversal & symlink-targeting hardlink rejected.
+        let bad_hardlink = vec![ArchiveEntryMeta {
+            path: "bin/app".to_owned(),
+            symlink_target: None,
+            hardlink_target: Some("../../etc/passwd".to_owned()),
+        }];
+        assert!(matches!(
+            SignedUpdateVerifier::verify_archive_entries(root, &bad_hardlink),
+            Err(UpdateVerificationError::UnsafeArchivePath { .. })
+        ));
+
+        let hardlink_to_symlink = vec![
+            ArchiveEntryMeta {
+                path: "bin/link".to_owned(),
+                symlink_target: Some("real".to_owned()),
+                hardlink_target: None,
+            },
+            ArchiveEntryMeta {
+                path: "bin/hard".to_owned(),
+                symlink_target: None,
+                hardlink_target: Some("bin/link".to_owned()),
+            },
+        ];
+        assert!(matches!(
+            SignedUpdateVerifier::verify_archive_entries(root, &hardlink_to_symlink),
+            Err(UpdateVerificationError::UnsafeArchivePath { .. })
+        ));
+
+        // 4. Windows reserved device names rejected (bare, lowercased, or with extension).
+        for reserved in [
+            "CON",
+            "prn",
+            "aux.txt",
+            "bin/NUL",
+            "bin/COM1.dll",
+            "sub/LPT9.exe",
+        ] {
+            assert!(
+                matches!(
+                    SignedUpdateVerifier::verify_archive_entry_path(root, reserved, None),
+                    Err(UpdateVerificationError::UnsafeArchivePath { .. })
+                ),
+                "Windows reserved device path '{reserved}' must be rejected"
+            );
+        }
+
+        // Safe archive with regular file + safe intra-root hardlink passes.
+        let safe_entries = vec![
+            ArchiveEntryMeta {
+                path: "bin/symbiosis".to_owned(),
+                symlink_target: None,
+                hardlink_target: None,
+            },
+            ArchiveEntryMeta {
+                path: "bin/symbiosis-alias".to_owned(),
+                symlink_target: None,
+                hardlink_target: Some("bin/symbiosis".to_owned()),
+            },
+        ];
+        assert_eq!(
+            SignedUpdateVerifier::verify_archive_entries(root, &safe_entries)
+                .expect("safe entries pass")
+                .len(),
+            2
+        );
     }
 }

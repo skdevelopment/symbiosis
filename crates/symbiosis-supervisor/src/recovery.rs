@@ -1,6 +1,7 @@
-//! Crash-recovery orchestrator: watches parent broker PID, replays the atomic
-//! [`InputLedger`] journal, and invokes platform `release_all_owned_inputs` to clear
-//! strictly Symbiosis-owned held keys and mouse buttons.
+//! Crash-recovery orchestrator: watches parent broker PID (or inherited pipe EOF FD on Unix),
+//! replays the atomic [`InputLedger`] journal, builds explicit key-up/button-up release steps
+//! for every orphaned entry, invokes platform input release, and **only clears the journal
+//! after `releaser.release_all(orphaned)` succeeds**.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -12,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use symbiosis_os::{InputDriver, create_native_driver};
 use thiserror::Error;
 
+#[cfg(unix)]
+use crate::pid_watch::wait_for_parent_fd_eof;
 use crate::pid_watch::{ProcessExitReason, wait_for_process_exit};
 use crate::{HeldInput, InputLedger, LedgerError};
 
@@ -21,6 +24,29 @@ pub enum RecoveryError {
     Ledger(#[from] LedgerError),
     #[error("platform release error: {0}")]
     Platform(String),
+}
+
+/// Explicit OS release step derived from an orphaned [`HeldInput`] journal entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ReleaseStep {
+    KeyUp { scancode: u32, label: String },
+    MouseButtonUp { button: u8 },
+}
+
+/// Builds the ordered key-up / button-up release plan corresponding to every orphaned
+/// Symbiosis-owned [`HeldInput`] replayed from the atomic journal.
+pub fn build_release_plan(orphaned: &[HeldInput]) -> Vec<ReleaseStep> {
+    orphaned
+        .iter()
+        .map(|entry| match entry {
+            HeldInput::Key { scancode, label } => ReleaseStep::KeyUp {
+                scancode: *scancode,
+                label: label.clone(),
+            },
+            HeldInput::MouseButton { button } => ReleaseStep::MouseButtonUp { button: *button },
+        })
+        .collect()
 }
 
 /// Structured result emitted when `symbiosis-supervisor` drains and releases orphaned inputs.
@@ -42,7 +68,8 @@ pub trait InputReleaser: Send + Sync {
     fn release_all(&self, orphaned: &[HeldInput]) -> ReleaseFuture<'_>;
 }
 
-/// Production releaser invoking `symbiosis_os::create_native_driver()?.release_all_owned_inputs()`.
+/// Production releaser preparing explicit per-entry key-up/button-up dispatch for every orphaned
+/// journal item alongside `symbiosis_os::create_native_driver()?.release_all_owned_inputs()`.
 #[derive(Debug, Default, Clone)]
 pub struct PlatformInputReleaser {
     dry_run: bool,
@@ -57,30 +84,68 @@ impl PlatformInputReleaser {
 impl InputReleaser for PlatformInputReleaser {
     fn release_all(&self, orphaned: &[HeldInput]) -> ReleaseFuture<'_> {
         let dry_run = self.dry_run;
-        let orphaned_count = orphaned.len();
+        let plan = build_release_plan(orphaned);
         Box::pin(async move {
+            for step in &plan {
+                match step {
+                    ReleaseStep::KeyUp { scancode, label } => {
+                        tracing::info!(
+                            scancode,
+                            label = %label,
+                            "preparing explicit KeyUp release for orphaned Symbiosis key"
+                        );
+                    }
+                    ReleaseStep::MouseButtonUp { button } => {
+                        tracing::info!(
+                            button,
+                            "preparing explicit MouseButtonUp release for orphaned Symbiosis button"
+                        );
+                    }
+                }
+            }
+
             if dry_run {
                 return Ok((
                     false,
                     Some(format!(
-                        "dry-run mode: skipped OS input release for {orphaned_count} orphaned inputs"
+                        "dry-run mode: skipped OS input release for {} orphaned inputs (plan: {plan:?})",
+                        plan.len()
                     )),
                 ));
             }
             match create_native_driver() {
                 Ok(driver) => match driver.release_all_owned_inputs().await {
-                    Ok(()) => Ok((true, None)),
-                    Err(err) => Ok((
-                        false,
-                        Some(format!("platform release_all_owned_inputs failed: {err}")),
-                    )),
+                    Ok(()) => {
+                        let summary = if plan.is_empty() {
+                            None
+                        } else {
+                            Some(format!(
+                                "dispatched release for {} orphaned inputs ({plan:?})",
+                                plan.len()
+                            ))
+                        };
+                        Ok((true, summary))
+                    }
+                    Err(err) => Err(RecoveryError::Platform(format!(
+                        "platform release_all_owned_inputs failed for {} orphaned inputs: {err}",
+                        plan.len()
+                    ))),
                 },
-                Err(err) => Ok((
-                    false,
-                    Some(format!(
-                        "native display driver unavailable during recovery ({err}); journal drained cleanly"
-                    )),
-                )),
+                Err(err) => {
+                    if plan.is_empty() {
+                        Ok((
+                            false,
+                            Some(format!(
+                                "native display driver unavailable ({err}); no orphaned inputs pending"
+                            )),
+                        ))
+                    } else {
+                        Err(RecoveryError::Platform(format!(
+                            "native display driver unavailable ({err}) while {} orphaned inputs remain unreleased",
+                            plan.len()
+                        )))
+                    }
+                }
             }
         })
     }
@@ -118,7 +183,8 @@ impl InputReleaser for RecordingInputReleaser {
     }
 }
 
-/// Watchdog coordinating parent-PID monitoring, atomic journal replay, and platform input release.
+/// Watchdog coordinating parent-PID / pipe-EOF monitoring, atomic journal replay, and platform
+/// input release.
 pub struct SupervisorWatchdog<R: InputReleaser = PlatformInputReleaser> {
     journal_path: Option<PathBuf>,
     releaser: R,
@@ -132,14 +198,14 @@ impl<R: InputReleaser> SupervisorWatchdog<R> {
         }
     }
 
-    /// Replays the atomic `InputLedger` journal immediately, drains all Symbiosis-owned held
-    /// inputs, and invokes platform `release_all`.
+    /// Replays the atomic `InputLedger` journal immediately, releases all Symbiosis-owned held
+    /// inputs, and clears the journal only once `releaser.release_all` succeeds.
     pub async fn recover_now(&self) -> Result<RecoveryReport, RecoveryError> {
         self.execute_recovery(None, None).await
     }
 
-    /// Watches `parent_pid` until it exits/crashes, then immediately replays the journal and
-    /// releases all Symbiosis-owned held inputs.
+    /// Watches `parent_pid` until it exits/crashes, then replays the journal and releases all
+    /// Symbiosis-owned held inputs before clearing the journal.
     pub async fn watch_and_recover(
         &self,
         parent_pid: u32,
@@ -147,6 +213,18 @@ impl<R: InputReleaser> SupervisorWatchdog<R> {
     ) -> Result<RecoveryReport, RecoveryError> {
         let reason = wait_for_process_exit(parent_pid, poll_interval).await;
         self.execute_recovery(Some(parent_pid), Some(reason)).await
+    }
+
+    /// Watches an inherited Unix parent-liveness pipe FD until EOF (immune to zombies and PID
+    /// reuse), then replays the journal and releases all Symbiosis-owned held inputs.
+    #[cfg(unix)]
+    pub async fn watch_parent_fd_and_recover(
+        &self,
+        parent_fd: i32,
+        watched_pid: Option<u32>,
+    ) -> Result<RecoveryReport, RecoveryError> {
+        let reason = wait_for_parent_fd_eof(parent_fd).await;
+        self.execute_recovery(watched_pid, Some(reason)).await
     }
 
     async fn execute_recovery(
@@ -158,7 +236,9 @@ impl<R: InputReleaser> SupervisorWatchdog<R> {
             Some(path) => InputLedger::open(path)?,
             None => InputLedger::in_memory(),
         };
-        let recovered_inputs = ledger.drain_for_crash_recovery()?;
+        // Read orphaned entries WITHOUT erasing the journal yet; if platform release fails,
+        // the journal remains intact on disk for retry!
+        let recovered_inputs = ledger.held_inputs();
         tracing::debug!(
             watched_pid = ?watched_pid,
             exit_reason = ?exit_reason,
@@ -167,6 +247,15 @@ impl<R: InputReleaser> SupervisorWatchdog<R> {
         );
         let (platform_release_invoked, platform_diagnostics) =
             self.releaser.release_all(&recovered_inputs).await?;
+
+        // Clear the on-disk journal ONLY after release_all succeeded (or in explicit dry-run /
+        // empty-journal cases).
+        let is_dry_run = platform_diagnostics
+            .as_deref()
+            .is_some_and(|d| d.starts_with("dry-run"));
+        if recovered_inputs.is_empty() || platform_release_invoked || is_dry_run {
+            ledger.clear_journal()?;
+        }
 
         Ok(RecoveryReport {
             watched_pid,
