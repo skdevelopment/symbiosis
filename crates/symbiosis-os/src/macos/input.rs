@@ -134,7 +134,7 @@ struct MacOsInputCore {
 
 impl MacOsInputCore {
     #[allow(unsafe_code)]
-    fn move_cursor_sync(&self, point: Point) -> Result<(), OsError> {
+    fn move_cursor_sync(point: Point) -> Result<(), OsError> {
         let pos = CGPoint {
             x: f64::from(point.x),
             y: f64::from(point.y),
@@ -441,8 +441,7 @@ impl MacOsInput {
     }
 
     pub async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
-        let core = Arc::clone(&self.core);
-        tokio::task::spawn_blocking(move || core.move_cursor_sync(point))
+        tokio::task::spawn_blocking(move || MacOsInputCore::move_cursor_sync(point))
             .await
             .map_err(|e| OsError::Driver(format!("macOS move_cursor task panicked: {e}")))?
     }
@@ -478,7 +477,7 @@ impl MacOsInput {
                     let c = Arc::clone(&core);
                     tokio::task::spawn_blocking(move || {
                         if click_num == 1 {
-                            c.move_cursor_sync(point)?;
+                            MacOsInputCore::move_cursor_sync(point)?;
                         }
                         c.post_mouse_button_sync(point, right, true, click_num)?;
                         c.post_mouse_button_sync(point, right, false, click_num)
@@ -498,7 +497,7 @@ impl MacOsInput {
                 if let Some(bounds) = action.target.as_ref().and_then(|t| t.bounds) {
                     let point = bounds.center();
                     tokio::task::spawn_blocking(move || {
-                        core.move_cursor_sync(point)?;
+                        MacOsInputCore::move_cursor_sync(point)?;
                         core.post_mouse_button_sync(point, false, true, 1)?;
                         core.post_mouse_button_sync(point, false, false, 1)
                     })

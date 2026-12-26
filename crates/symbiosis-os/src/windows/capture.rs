@@ -541,6 +541,15 @@ fn collect_excluded_visible_window_rects() -> Vec<Rect> {
     ctx.rects
 }
 
+struct MaskedWinCapture {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    blackout_rects: Vec<Rect>,
+    active_window_id: String,
+    active_app_name: String,
+}
+
 /// Windows 10/11 persistent DXGI/GDI capture engine with calibrated 65,536-entry HDR LUT.
 pub struct WindowsCapture {
     hdr_lut: HdrToSdrLut,
@@ -595,10 +604,7 @@ impl WindowsCapture {
         capture_gdi_bgra()
     }
 
-    fn capture_masked_pixels(
-        &self,
-        controls: &[ControlNode],
-    ) -> Result<(u32, u32, Vec<u8>, Vec<Rect>, String, String), OsError> {
+    fn capture_masked_pixels(&self, controls: &[ControlNode]) -> Result<MaskedWinCapture, OsError> {
         let (width, height, mut pixels) = self.acquire_raw_bgra()?;
         let stride = (width as usize).saturating_mul(4);
 
@@ -616,21 +622,20 @@ impl WindowsCapture {
         }
 
         blackout_bgra_rects(&mut pixels, width, height, stride, &blackout_rects);
-        Ok((
+        Ok(MaskedWinCapture {
             width,
             height,
             pixels,
             blackout_rects,
             active_window_id,
             active_app_name,
-        ))
+        })
     }
 
     pub fn capture(&self, controls: &[ControlNode]) -> Result<CapturedFrame, OsError> {
-        let (width, height, pixels, blackout_rects, active_window_id, active_app_name) =
-            self.capture_masked_pixels(controls)?;
-        let stride = (width as usize).saturating_mul(4);
-        let grid = LumaGrid::from_bgra(&pixels, width, height, stride);
+        let cap = self.capture_masked_pixels(controls)?;
+        let stride = (cap.width as usize).saturating_mul(4);
+        let grid = LumaGrid::from_bgra(&cap.pixels, cap.width, cap.height, stride);
 
         let dirty_rects = {
             let mut prev = self
@@ -639,7 +644,7 @@ impl WindowsCapture {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dirty = prev
                 .as_ref()
-                .map(|p| grid.dirty_rects(p, width, height, 6))
+                .map(|p| grid.dirty_rects(p, cap.width, cap.height, 6))
                 .unwrap_or_default();
             *prev = Some(grid.clone());
             dirty
@@ -649,22 +654,22 @@ impl WindowsCapture {
         Ok(CapturedFrame {
             signature: FrameSignature {
                 epoch,
-                width,
-                height,
+                width: cap.width,
+                height: cap.height,
                 pixel_hash: grid.sha256_hex(),
                 dirty_rects,
                 captured_at_ms: unix_now_ms(),
             },
-            blackout_rects,
-            active_window_id,
-            active_app_name,
+            blackout_rects: cap.blackout_rects,
+            active_window_id: cap.active_window_id,
+            active_app_name: cap.active_app_name,
         })
     }
 
     pub fn capture_masked_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
-        let (width, height, pixels, _, _, _) = self.capture_masked_pixels(controls)?;
-        let stride = (width as usize).saturating_mul(4);
-        encode_bgra_to_jpeg(&pixels, width, height, stride, 75)
+        let cap = self.capture_masked_pixels(controls)?;
+        let stride = (cap.width as usize).saturating_mul(4);
+        encode_bgra_to_jpeg(&cap.pixels, cap.width, cap.height, stride, 75)
     }
 }
 

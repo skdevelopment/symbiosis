@@ -234,7 +234,7 @@ struct WindowsInputCore {
 }
 
 impl WindowsInputCore {
-    fn move_cursor_sync(&self, point: Point) -> Result<(), OsError> {
+    fn move_cursor_sync(point: Point) -> Result<(), OsError> {
         check_uipi_foreground_integrity()?;
         let (dx, dy) = normalize_virtual_desktop_point(point);
         send_mouse_input(
@@ -257,9 +257,7 @@ impl WindowsInputCore {
             (true, false) => MOUSEEVENTF_RIGHTUP,
         };
         let res = send_mouse_input(0, 0, 0, flags);
-        if res.is_err() && down {
-            self.ledger.record_button_up(btn_num);
-        } else if !down {
+        if !down || res.is_err() {
             self.ledger.record_button_up(btn_num);
         }
         res
@@ -276,9 +274,7 @@ impl WindowsInputCore {
             KEYEVENTF_KEYUP
         };
         let res = send_keyboard_input(vk, 0, flags);
-        if res.is_err() && down {
-            self.ledger.record_key_up(u32::from(vk.0), label);
-        } else if !down {
+        if !down || res.is_err() {
             self.ledger.record_key_up(u32::from(vk.0), label);
         }
         res
@@ -514,8 +510,7 @@ impl WindowsInput {
     }
 
     pub async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
-        let core = Arc::clone(&self.core);
-        tokio::task::spawn_blocking(move || core.move_cursor_sync(point))
+        tokio::task::spawn_blocking(move || WindowsInputCore::move_cursor_sync(point))
             .await
             .map_err(|e| OsError::Driver(format!("Windows move_cursor task panicked: {e}")))?
     }
@@ -551,7 +546,7 @@ impl WindowsInput {
                     let c = Arc::clone(&core);
                     tokio::task::spawn_blocking(move || {
                         if i == 0 {
-                            c.move_cursor_sync(point)?;
+                            WindowsInputCore::move_cursor_sync(point)?;
                         }
                         c.send_mouse_button_sync(right, true)?;
                         c.send_mouse_button_sync(right, false)
@@ -571,7 +566,7 @@ impl WindowsInput {
                 if let Some(bounds) = action.target.as_ref().and_then(|t| t.bounds) {
                     let point = bounds.center();
                     tokio::task::spawn_blocking(move || {
-                        core.move_cursor_sync(point)?;
+                        WindowsInputCore::move_cursor_sync(point)?;
                         core.send_mouse_button_sync(false, true)?;
                         core.send_mouse_button_sync(false, false)
                     })
@@ -854,7 +849,7 @@ fn win_vk_for_logical_key(key: &LogicalKey) -> Result<(VIRTUAL_KEY, bool), OsErr
                 let layout = unsafe { GetKeyboardLayout(0) };
                 let scan = unsafe { VkKeyScanExW(encoded[0], layout) };
                 if scan != -1 {
-                    let vk_low = (scan & 0xFF) as u16;
+                    let vk_low = u16::try_from(scan & 0xFF).unwrap_or(0);
                     let shift_state = (scan >> 8) & 0xFF;
                     let needs_shift = (shift_state & 1) != 0;
                     return Ok((VIRTUAL_KEY(vk_low), needs_shift));
@@ -864,7 +859,7 @@ fn win_vk_for_logical_key(key: &LogicalKey) -> Result<(VIRTUAL_KEY, bool), OsErr
                 "unsupported Windows virtual key for character '{c}'"
             )))
         }
-        other => Err(OsError::Driver(format!(
+        other @ LogicalKey::Function(_) => Err(OsError::Driver(format!(
             "unsupported Windows virtual key {other:?}"
         ))),
     }

@@ -138,7 +138,7 @@ pub fn enumerate_on_screen_windows() -> Vec<MacWindowInfo> {
     result
 }
 
-/// Scales logical AXUIElement blackout rectangles into physical Retina pixel coordinates
+/// Scales logical `AXUIElement` blackout rectangles into physical Retina pixel coordinates
 /// relative to the captured display's logical origin.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn scale_logical_rects_to_backing_pixels(
@@ -167,6 +167,27 @@ pub fn scale_logical_rects_to_backing_pixels(
             height: ((f64::from(r.height) * sy).ceil().max(0.0)) as u32,
         })
         .collect()
+}
+
+struct RawMacCapture {
+    width: u32,
+    height: u32,
+    stride: usize,
+    pixels: Vec<u8>,
+    origin_x: f64,
+    origin_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+}
+
+struct MaskedMacCapture {
+    width: u32,
+    height: u32,
+    stride: usize,
+    pixels: Vec<u8>,
+    blackout_rects: Vec<Rect>,
+    active_window_id: String,
+    active_app_name: String,
 }
 
 /// macOS screen capture engine excluding self-PID & password-manager windows fail-closed.
@@ -204,7 +225,7 @@ impl MacOsCapture {
     fn grab_composite_bgra(
         allowed_window_ids: &[*const c_void],
         has_excluded_windows: bool,
-    ) -> Result<(u32, u32, usize, Vec<u8>, f64, f64, f64, f64), OsError> {
+    ) -> Result<RawMacCapture, OsError> {
         // SAFETY: Captures composite `CGImageRef` excluding self-PID and vault windows; always released.
         unsafe {
             let main_display = CGMainDisplayID();
@@ -224,16 +245,16 @@ impl MacOsCapture {
                 for px in black.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
-                return Ok((
-                    w,
-                    h,
+                return Ok(RawMacCapture {
+                    width: w,
+                    height: h,
                     stride,
-                    black,
-                    bounds.origin.x,
-                    bounds.origin.y,
-                    1.0,
-                    1.0,
-                ));
+                    pixels: black,
+                    origin_x: bounds.origin.x,
+                    origin_y: bounds.origin.y,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                });
             }
 
             let image = if allowed_window_ids.is_empty() {
@@ -296,24 +317,21 @@ impl MacOsCapture {
             };
             let scale_x = f64::from(w) / logical_w;
             let scale_y = f64::from(h) / logical_h;
-            Ok((
-                w,
-                h,
+            Ok(RawMacCapture {
+                width: w,
+                height: h,
                 stride,
-                buf,
-                bounds.origin.x,
-                bounds.origin.y,
+                pixels: buf,
+                origin_x: bounds.origin.x,
+                origin_y: bounds.origin.y,
                 scale_x,
                 scale_y,
-            ))
+            })
         }
     }
 
     #[allow(unsafe_code)]
-    fn capture_masked_pixels(
-        &self,
-        controls: &[ControlNode],
-    ) -> Result<(u32, u32, usize, Vec<u8>, Vec<Rect>, String, String), OsError> {
+    fn capture_masked_pixels(controls: &[ControlNode]) -> Result<MaskedMacCapture, OsError> {
         // SAFETY: `CGPreflightScreenCaptureAccess` checks TCC screen recording entitlement without prompting.
         let permitted = unsafe { CGPreflightScreenCaptureAccess() };
         if !permitted {
@@ -338,18 +356,23 @@ impl MacOsCapture {
             }
         }
 
-        let (width, height, stride, mut pixels, origin_x, origin_y, scale_x, scale_y) =
-            Self::grab_composite_bgra(&allowed_window_ids, has_excluded_windows)?;
+        let mut raw = Self::grab_composite_bgra(&allowed_window_ids, has_excluded_windows)?;
 
         let logical_blackout = password_blackout_rects(controls);
         let scaled_blackout = scale_logical_rects_to_backing_pixels(
             &logical_blackout,
-            origin_x,
-            origin_y,
-            scale_x,
-            scale_y,
+            raw.origin_x,
+            raw.origin_y,
+            raw.scale_x,
+            raw.scale_y,
         );
-        blackout_bgra_rects(&mut pixels, width, height, stride, &scaled_blackout);
+        blackout_bgra_rects(
+            &mut raw.pixels,
+            raw.width,
+            raw.height,
+            raw.stride,
+            &scaled_blackout,
+        );
 
         let (active_window_id, active_app_name) = match active_win {
             Some(w) => (
@@ -359,23 +382,22 @@ impl MacOsCapture {
             None => ("cg:0".to_owned(), "macOS".to_owned()),
         };
 
-        Ok((
-            width,
-            height,
-            stride,
-            pixels,
-            scaled_blackout,
+        Ok(MaskedMacCapture {
+            width: raw.width,
+            height: raw.height,
+            stride: raw.stride,
+            pixels: raw.pixels,
+            blackout_rects: scaled_blackout,
             active_window_id,
             active_app_name,
-        ))
+        })
     }
 
     /// Captures the main display excluding self-PID and password-manager windows, applies
     /// Retina-scaled `+4 px` password blackout to raw BGRA pixels, and downsamples via 64x40 [`LumaGrid`].
     pub fn capture(&self, controls: &[ControlNode]) -> Result<CapturedFrame, OsError> {
-        let (width, height, stride, pixels, blackout_rects, active_window_id, active_app_name) =
-            self.capture_masked_pixels(controls)?;
-        let grid = LumaGrid::from_bgra(&pixels, width, height, stride);
+        let cap = Self::capture_masked_pixels(controls)?;
+        let grid = LumaGrid::from_bgra(&cap.pixels, cap.width, cap.height, cap.stride);
 
         let dirty_rects = {
             let mut prev = self
@@ -384,7 +406,7 @@ impl MacOsCapture {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dirty = prev
                 .as_ref()
-                .map(|p| grid.dirty_rects(p, width, height, 6))
+                .map(|p| grid.dirty_rects(p, cap.width, cap.height, 6))
                 .unwrap_or_default();
             *prev = Some(grid.clone());
             dirty
@@ -394,22 +416,22 @@ impl MacOsCapture {
         Ok(CapturedFrame {
             signature: FrameSignature {
                 epoch,
-                width,
-                height,
+                width: cap.width,
+                height: cap.height,
                 pixel_hash: grid.sha256_hex(),
                 dirty_rects,
                 captured_at_ms: unix_now_ms(),
             },
-            blackout_rects,
-            active_window_id,
-            active_app_name,
+            blackout_rects: cap.blackout_rects,
+            active_window_id: cap.active_window_id,
+            active_app_name: cap.active_app_name,
         })
     }
 
     /// Captures a password- and vault-blacked-out JPEG screenshot for multimodal planners.
     pub fn capture_masked_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
-        let (width, height, stride, pixels, _, _, _) = self.capture_masked_pixels(controls)?;
-        encode_bgra_to_jpeg(&pixels, width, height, stride, 75)
+        let cap = Self::capture_masked_pixels(controls)?;
+        encode_bgra_to_jpeg(&cap.pixels, cap.width, cap.height, cap.stride, 75)
     }
 }
 

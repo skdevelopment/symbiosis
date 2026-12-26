@@ -76,14 +76,14 @@ fn mta_worker_sender() -> Result<&'static Mutex<std_mpsc::Sender<UiaRequest>>, O
         let (tx, rx) = std_mpsc::channel::<UiaRequest>();
         std::thread::Builder::new()
             .name("symbiosis-win-uia-mta".to_owned())
-            .spawn(move || uia_mta_thread_main(rx))
+            .spawn(move || uia_mta_thread_main(&rx))
             .map_err(|e| format!("failed spawning dedicated UIA MTA thread: {e}"))?;
         Ok(Mutex::new(tx))
     });
     res.as_ref().map_err(|e| OsError::Driver(e.clone()))
 }
 
-fn uia_mta_thread_main(rx: std_mpsc::Receiver<UiaRequest>) {
+fn uia_mta_thread_main(rx: &std_mpsc::Receiver<UiaRequest>) {
     // SAFETY: Dedicated Symbiosis-owned thread initialized strictly once as `COINIT_MULTITHREADED`.
     unsafe {
         let init_hr = CoInitializeEx(None, COINIT_MULTITHREADED);

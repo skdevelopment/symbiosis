@@ -95,63 +95,66 @@ impl PersistentDib {
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| OverlayError::Backend("DIB buffer size overflow".to_owned()))?;
 
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_invalid() {
-            return Err(OverlayError::Backend(
-                "CreateCompatibleDC failed".to_owned(),
-            ));
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
-                biWidth: width_i32,
-                biHeight: -height_i32, // Top-down premultiplied BGRA DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            bmiColors: [RGBQUAD::default()],
-        };
-
-        let mut bits_raw: *mut core::ffi::c_void = ptr::null_mut();
-        let dib = match CreateDIBSection(
-            mem_dc,
-            &raw const bmi,
-            DIB_RGB_COLORS,
-            &raw mut bits_raw,
-            None,
-            0,
-        ) {
-            Ok(bmp) if !bmp.is_invalid() && !bits_raw.is_null() => bmp,
-            Ok(bmp) => {
-                if !bmp.is_invalid() {
-                    let _ = DeleteObject(bmp);
-                }
-                let _ = DeleteDC(mem_dc);
+        // SAFETY: Caller guarantees `screen_dc` is a valid HDC owned on this UI thread.
+        unsafe {
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
                 return Err(OverlayError::Backend(
-                    "CreateDIBSection returned null pixel buffer".to_owned(),
+                    "CreateCompatibleDC failed".to_owned(),
                 ));
             }
-            Err(err) => {
-                let _ = DeleteDC(mem_dc);
-                return Err(OverlayError::Backend(format!(
-                    "CreateDIBSection failed: {err}"
-                )));
-            }
-        };
 
-        let old_obj = SelectObject(mem_dc, dib);
-        Ok(Self {
-            mem_dc,
-            dib,
-            old_obj,
-            bits_ptr: bits_raw.cast::<u8>(),
-            width,
-            height,
-            byte_len,
-        })
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                    biWidth: width_i32,
+                    biHeight: -height_i32, // Top-down premultiplied BGRA DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                bmiColors: [RGBQUAD::default()],
+            };
+
+            let mut bits_raw: *mut core::ffi::c_void = ptr::null_mut();
+            let dib = match CreateDIBSection(
+                mem_dc,
+                &raw const bmi,
+                DIB_RGB_COLORS,
+                &raw mut bits_raw,
+                None,
+                0,
+            ) {
+                Ok(bmp) if !bmp.is_invalid() && !bits_raw.is_null() => bmp,
+                Ok(bmp) => {
+                    if !bmp.is_invalid() {
+                        let _ = DeleteObject(bmp);
+                    }
+                    let _ = DeleteDC(mem_dc);
+                    return Err(OverlayError::Backend(
+                        "CreateDIBSection returned null pixel buffer".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = DeleteDC(mem_dc);
+                    return Err(OverlayError::Backend(format!(
+                        "CreateDIBSection failed: {err}"
+                    )));
+                }
+            };
+
+            let old_obj = SelectObject(mem_dc, dib);
+            Ok(Self {
+                mem_dc,
+                dib,
+                old_obj,
+                bits_ptr: bits_raw.cast::<u8>(),
+                width,
+                height,
+                byte_len,
+            })
+        }
     }
 
     unsafe fn blit(&mut self, hwnd: HWND, screen_dc: HDC, bgra: &[u8]) -> Result<(), OverlayError> {
@@ -166,10 +169,6 @@ impl PersistentDib {
                 expected_bytes
             )));
         }
-
-        // SAFETY: `bgra.len() == self.byte_len` verified above; `self.bits_ptr` points to a
-        // live DIB section buffer of `self.byte_len` bytes.
-        ptr::copy_nonoverlapping(bgra.as_ptr(), self.bits_ptr, expected_bytes);
 
         let width_i32 = i32::try_from(self.width).unwrap_or(1);
         let height_i32 = i32::try_from(self.height).unwrap_or(1);
@@ -186,19 +185,25 @@ impl PersistentDib {
             AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
         };
 
-        UpdateLayeredWindow(
-            hwnd,
-            screen_dc,
-            Some(&raw const dst_pt),
-            Some(&raw const dst_size),
-            self.mem_dc,
-            Some(&raw const src_pt),
-            COLORREF(0),
-            Some(&raw const blend),
-            ULW_ALPHA,
-        )
-        .map_err(|err| OverlayError::Backend(format!("UpdateLayeredWindow failed: {err}")))?;
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // SAFETY: `bgra.len() == self.byte_len` verified above; `self.bits_ptr` points to a
+        // live DIB section buffer of `self.byte_len` bytes, and `hwnd`/`screen_dc` are valid.
+        unsafe {
+            ptr::copy_nonoverlapping(bgra.as_ptr(), self.bits_ptr, expected_bytes);
+
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&raw const dst_pt),
+                Some(&raw const dst_size),
+                self.mem_dc,
+                Some(&raw const src_pt),
+                COLORREF(0),
+                Some(&raw const blend),
+                ULW_ALPHA,
+            )
+            .map_err(|err| OverlayError::Backend(format!("UpdateLayeredWindow failed: {err}")))?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         Ok(())
     }
 }
@@ -232,32 +237,26 @@ fn update_click_through_style(hwnd: HWND, click_through: bool) {
 fn win32_ui_thread_main(
     width: u32,
     height: u32,
-    namespace: String,
+    namespace: &str,
     exclude_from_capture: bool,
-    cmd_rx: std_mpsc::Receiver<UiCommand>,
-    init_tx: std_mpsc::SyncSender<Result<(usize, StealthAffinityVerification), OverlayError>>,
+    cmd_rx: &std_mpsc::Receiver<UiCommand>,
+    init_tx: &std_mpsc::SyncSender<Result<(usize, StealthAffinityVerification), OverlayError>>,
 ) {
-    let width_i32 = match i32::try_from(width) {
-        Ok(v) => v,
-        Err(_) => {
-            let _ = init_tx.send(Err(OverlayError::Backend(
-                "overlay width exceeds i32::MAX".to_owned(),
-            )));
-            return;
-        }
+    let Ok(width_i32) = i32::try_from(width) else {
+        let _ = init_tx.send(Err(OverlayError::Backend(
+            "overlay width exceeds i32::MAX".to_owned(),
+        )));
+        return;
     };
-    let height_i32 = match i32::try_from(height) {
-        Ok(v) => v,
-        Err(_) => {
-            let _ = init_tx.send(Err(OverlayError::Backend(
-                "overlay height exceeds i32::MAX".to_owned(),
-            )));
-            return;
-        }
+    let Ok(height_i32) = i32::try_from(height) else {
+        let _ = init_tx.send(Err(OverlayError::Backend(
+            "overlay height exceeds i32::MAX".to_owned(),
+        )));
+        return;
     };
 
     let class_name = wide_null("SymbiosisLayeredOverlayWindow");
-    let window_title = wide_null(&namespace);
+    let window_title = wide_null(namespace);
 
     unsafe {
         let hmodule = match GetModuleHandleW(None) {
@@ -438,10 +437,10 @@ impl Win32OverlayBackend {
                 win32_ui_thread_main(
                     width,
                     height,
-                    namespace,
+                    &namespace,
                     exclude_from_capture,
-                    cmd_rx,
-                    init_tx,
+                    &cmd_rx,
+                    &init_tx,
                 );
             })
             .map_err(|e| OverlayError::Backend(format!("failed spawning Win32 UI thread: {e}")))?;
