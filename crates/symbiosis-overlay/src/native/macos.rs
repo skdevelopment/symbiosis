@@ -3,8 +3,8 @@
 //!
 //! Soundness invariants (C5):
 //! - Every `NSPanel` / `CALayer` mutation and `release` is dispatched strictly onto the `AppKit`
-//!   main queue (`dispatch_get_main_queue()` via `dispatch_sync_f`, or directly if already on
-//!   the main thread) wrapped in an `objc_autoreleasePoolPush`/`objc_autoreleasePoolPop` guard.
+//!   main queue (`dispatch_get_main_queue()` via bounded `dispatch_async_f`, or inline if already
+//!   on the main thread) wrapped in an `objc_autoreleasePoolPush`/`objc_autoreleasePoolPop` guard.
 //! - Calls `setReleasedWhenClosed:NO` on the panel so closing never double-releases.
 //! - Queries `backingScaleFactor`, renders with `render_hud_scene_hidpi`, and sets
 //!   `-[CALayer setContentsScale:]` for sharp Retina `HiDPI` presentation.
@@ -13,7 +13,9 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::Duration;
 
 use crate::native::NativeOverlayConfig;
 use crate::scene_renderer::render_hud_scene_hidpi;
@@ -43,6 +45,11 @@ const NS_COLLECTION_BEHAVIOR_HUD: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 <<
 const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
 const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
 const K_CG_RENDERING_INTENT_DEFAULT: i32 = 0;
+
+/// Maximum time to wait for the `AppKit` main queue to service a dispatched closure before
+/// failing cleanly (prevents deadlocks in headless CLI / `cargo test` processes without a
+/// pumping `NSApplication` / `CFRunLoop` on the main thread).
+const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -77,7 +84,7 @@ unsafe extern "C" {
 #[link(name = "System")]
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
-    fn dispatch_sync_f(
+    fn dispatch_async_f(
         queue: DispatchQueueRef,
         context: *mut c_void,
         work: extern "C" fn(*mut c_void),
@@ -264,50 +271,117 @@ unsafe fn init_panel_with_rect(
     }
 }
 
+/// RAII wrapper around a retained `CGImageRef` (`CoreGraphics` images are thread-safe to release).
+struct OwnedCgImage(usize);
+
+impl OwnedCgImage {
+    fn as_ptr(&self) -> CGImageRef {
+        self.0 as CGImageRef
+    }
+}
+
+impl Drop for OwnedCgImage {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Releases our owned `CGImageRef` exactly once.
+            unsafe {
+                CGImageRelease(self.0 as CGImageRef);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+fn is_appkit_main_thread() -> bool {
+    unsafe {
+        let ns_thread = get_class(c"NSThread");
+        !ns_thread.is_null() && msg_bool_ret(ns_thread, sel(c"isMainThread"))
+    }
+}
+
 /// Executes `f` strictly on the `AppKit` main thread inside an `@autoreleasepool`.
 ///
-/// If already on the main thread, executes inline (avoiding `dispatch_sync` main-queue deadlock);
-/// otherwise dispatches synchronously to `dispatch_get_main_queue()`.
-fn on_main_thread_sync<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
-    struct Trampoline<F, R> {
-        func: Option<F>,
-        result: Option<R>,
+/// If already on the main thread, executes inline (avoiding main-queue deadlock);
+/// otherwise dispatches via `dispatch_async_f` onto `dispatch_get_main_queue()` with a
+/// bounded timeout and heap-allocated cancellation state so headless / test processes
+/// without an active `CFRunLoop` fail cleanly instead of hanging forever.
+fn on_main_thread_sync<R: Send + 'static, F: FnOnce() -> R + Send + 'static>(
+    f: F,
+) -> Result<R, OverlayError> {
+    struct MainQueueTask<F, R> {
+        cancelled: AtomicBool,
+        func: Mutex<Option<F>>,
+        reply: std_mpsc::SyncSender<R>,
     }
 
     extern "C" fn invoke<F: FnOnce() -> R, R>(ctx: *mut c_void) {
+        // SAFETY: `ctx` was produced via `Arc::into_raw` specifically for this dispatch call.
+        let task = unsafe { Arc::from_raw(ctx.cast::<MainQueueTask<F, R>>()) };
         let _pool = AutoreleasePoolGuard::push();
-        // SAFETY: `ctx` points to our stack-pinned `Trampoline<F, R>` for the duration of `dispatch_sync_f`.
-        let slot = unsafe { &mut *ctx.cast::<Trampoline<F, R>>() };
-        if let Some(func) = slot.func.take() {
-            slot.result = Some(func());
+        if task.cancelled.load(Ordering::Acquire) {
+            if let Ok(mut guard) = task.func.lock() {
+                let _ = guard.take();
+            }
+            return;
+        }
+        let maybe_fn = task.func.lock().ok().and_then(|mut g| g.take());
+        if let Some(func) = maybe_fn {
+            let _ = task.reply.send(func());
         }
     }
 
-    let is_main = unsafe {
-        let ns_thread = get_class(c"NSThread");
-        !ns_thread.is_null() && msg_bool_ret(ns_thread, sel(c"isMainThread"))
-    };
-    if is_main {
+    if is_appkit_main_thread() {
         let _pool = AutoreleasePoolGuard::push();
-        return f();
+        return Ok(f());
     }
 
-    let mut trampoline = Trampoline {
-        func: Some(f),
-        result: None,
-    };
-    // SAFETY: `dispatch_sync_f` blocks until `invoke` returns, so `&mut trampoline` outlives execution.
+    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+    let task = Arc::new(MainQueueTask {
+        cancelled: AtomicBool::new(false),
+        func: Mutex::new(Some(f)),
+        reply: reply_tx,
+    });
+    let raw = Arc::into_raw(Arc::clone(&task)).cast_mut().cast::<c_void>();
+    // SAFETY: `raw` is a leaked `Arc` reference reclaimed exactly once inside `invoke`.
     unsafe {
         let main_q = ptr::addr_of!(_dispatch_main_q).cast_mut();
-        dispatch_sync_f(
-            main_q,
-            ptr::addr_of_mut!(trampoline).cast::<c_void>(),
-            invoke::<F, R>,
-        );
+        dispatch_async_f(main_q, raw, invoke::<F, R>);
     }
-    trampoline
-        .result
-        .expect("main-queue dispatch trampoline completed without result")
+
+    reply_rx.recv_timeout(MAIN_QUEUE_TIMEOUT).map_err(|_| {
+        task.cancelled.store(true, Ordering::Release);
+        if let Ok(mut guard) = task.func.lock() {
+            let _ = guard.take();
+        }
+        OverlayError::Backend(
+            "macOS AppKit main queue did not respond within 250ms (no active GUI runloop)"
+                .to_owned(),
+        )
+    })
+}
+
+/// Dispatches a fire-and-forget cleanup closure onto the `AppKit` main thread inside an
+/// `@autoreleasepool` without blocking `Drop`.
+fn dispatch_main_async<F: FnOnce() + Send + 'static>(f: F) {
+    extern "C" fn invoke_drop<F: FnOnce()>(ctx: *mut c_void) {
+        let _pool = AutoreleasePoolGuard::push();
+        // SAFETY: `ctx` was produced via `Box::into_raw` for this single async dispatch.
+        let func = unsafe { Box::from_raw(ctx.cast::<F>()) };
+        func();
+    }
+
+    if is_appkit_main_thread() {
+        let _pool = AutoreleasePoolGuard::push();
+        f();
+        return;
+    }
+
+    let raw = Box::into_raw(Box::new(f)).cast::<c_void>();
+    // SAFETY: `raw` is reclaimed exactly once inside `invoke_drop`.
+    unsafe {
+        let main_q = ptr::addr_of!(_dispatch_main_q).cast_mut();
+        dispatch_async_f(main_q, raw, invoke_drop::<F>);
+    }
 }
 
 struct MacOsInner {
@@ -325,7 +399,7 @@ impl Drop for MacOsInner {
         self.panel = 0;
         self.layer = 0;
         if panel_raw != 0 {
-            on_main_thread_sync(move || {
+            dispatch_main_async(move || {
                 // SAFETY: Runs on the AppKit main queue inside an autorelease pool; `panel_raw`
                 // is an owned `NSPanel` with `setReleasedWhenClosed:NO`, and `layer_raw` was retained.
                 unsafe {
@@ -443,7 +517,7 @@ impl MacOsOverlayBackend {
                 let _ = msg_id(layer, sel(c"retain"));
                 Ok((panel as usize, layer as usize))
             }
-        })?;
+        })??;
 
         Ok(Self {
             inner: Mutex::new(MacOsInner {
@@ -484,7 +558,7 @@ impl OverlayBackend for MacOsOverlayBackend {
             } else {
                 1.0
             }
-        });
+        })?;
 
         #[allow(clippy::cast_possible_truncation)]
         let frame = render_hud_scene_hidpi(scene, width, height, backing_scale as f32)?;
@@ -499,7 +573,7 @@ impl OverlayBackend for MacOsOverlayBackend {
             .map_err(|_| OverlayError::Backend("frame byte length overflow".to_owned()))?;
 
         // Build CoreGraphics image on calling thread (CGImage is thread-safe), then commit on main queue.
-        let cg_image_raw: usize = unsafe {
+        let cg_image = OwnedCgImage(unsafe {
             let cf_data = CFDataCreate(ptr::null(), frame.rgba_premul.as_ptr(), data_len);
             if cf_data.is_null() {
                 return Err(OverlayError::Backend("CFDataCreate failed".to_owned()));
@@ -537,22 +611,22 @@ impl OverlayBackend for MacOsOverlayBackend {
                 return Err(OverlayError::Backend("CGImageCreate failed".to_owned()));
             }
             cg_image as usize
-        };
+        });
 
         let click_through = scene.click_through;
         on_main_thread_sync(move || {
-            // SAFETY: Executing on the AppKit main queue inside an autorelease pool.
+            // SAFETY: Executing on the AppKit main queue inside an autorelease pool; `cg_image`
+            // is dropped (releasing the CGImageRef) after `setContents:` retains it, or on timeout.
             unsafe {
                 let panel = panel_raw as Id;
                 let layer = layer_raw as Id;
-                let cg_image = cg_image_raw as CGImageRef;
                 msg_void_bool(panel, sel(c"setIgnoresMouseEvents:"), click_through);
                 msg_void_f64(layer, sel(c"setContentsScale:"), backing_scale);
-                msg_void_id(layer, sel(c"setContents:"), cg_image);
-                CGImageRelease(cg_image);
+                msg_void_id(layer, sel(c"setContents:"), cg_image.as_ptr());
                 msg_void(panel, sel(c"orderFrontRegardless"));
             }
-        });
+            drop(cg_image);
+        })?;
 
         Ok(())
     }
@@ -571,7 +645,7 @@ impl OverlayBackend for MacOsOverlayBackend {
                 msg_void_id(layer_raw as Id, sel(c"setContents:"), ptr::null_mut());
                 msg_void_id(panel_raw as Id, sel(c"orderOut:"), ptr::null_mut());
             }
-        });
+        })?;
         Ok(())
     }
 }
