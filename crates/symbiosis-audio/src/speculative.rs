@@ -316,7 +316,7 @@ impl SpeculativeStt {
         E: SttEngine + 'static,
     {
         let generation_id = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.cancel_tx.send(generation_id);
+        let _ = self.cancel_tx.send_replace(generation_id);
 
         let mut cancel_rx = self.cancel_tx.subscribe();
         let gen_counter = Arc::clone(&self.generation);
@@ -362,7 +362,7 @@ impl SpeculativeStt {
     /// Returns the new generation fence.
     pub async fn retract(&self) -> u64 {
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.cancel_tx.send(next_gen);
+        let _ = self.cancel_tx.send_replace(next_gen);
         let mut slot = self.in_flight.lock().await;
         if let Some((_, prev)) = slot.take() {
             prev.abort();
