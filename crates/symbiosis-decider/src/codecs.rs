@@ -1,9 +1,14 @@
 use std::fmt::Write as _;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{DeciderError, DecisionOutcome, DecisionQuery, argmax};
+use crate::{
+    DeciderError, DecisionOutcome, DecisionQuery, MultimodalPayload, argmax,
+    validate_choice_probabilities, validate_noul_probabilities, validate_unit_probability,
+};
 
 /// Wire builder & parser for Google `Gemini Decision 2` (`POST /v1beta/decisions`).
 pub struct GeminiDecision2Codec;
@@ -12,6 +17,16 @@ impl GeminiDecision2Codec {
     pub const ENDPOINT_PATH: &'static str = "/v1beta/decisions";
 
     pub fn build_request(model: &str, queries: &[DecisionQuery]) -> Value {
+        Self::build_multimodal_request(model, queries, None)
+    }
+
+    /// Builds a batched `noul`/`choice`/`score` request with optional shared multimodal
+    /// context (text + base64 JPEG image + optional base64 WAV audio clip).
+    pub fn build_multimodal_request(
+        model: &str,
+        queries: &[DecisionQuery],
+        media: Option<&MultimodalPayload>,
+    ) -> Value {
         let requests: Vec<Value> = queries
             .iter()
             .map(|q| match q {
@@ -35,11 +50,40 @@ impl GeminiDecision2Codec {
                 }),
             })
             .collect();
-        json!({
+
+        let mut payload = json!({
             "model": model,
             "outputTokens": 0,
             "requests": requests,
-        })
+        });
+
+        if let Some(m) = media
+            && !m.is_empty()
+        {
+            let mut parts = Vec::new();
+            if let Some(text) = &m.text {
+                parts.push(json!({ "text": text }));
+            }
+            if let Some(jpeg) = &m.image_jpeg {
+                parts.push(json!({
+                    "inlineData": {
+                        "mimeType": "image/jpeg",
+                        "data": BASE64.encode(jpeg),
+                    }
+                }));
+            }
+            if let Some(wav) = &m.audio_wav {
+                parts.push(json!({
+                    "inlineData": {
+                        "mimeType": "audio/wav",
+                        "data": BASE64.encode(wav),
+                    }
+                }));
+            }
+            payload["sharedContext"] = json!({ "parts": parts });
+        }
+
+        payload
     }
 
     pub fn parse_response(payload: &str) -> Result<Vec<DecisionOutcome>, DeciderError> {
@@ -58,27 +102,29 @@ impl GeminiDecision2Codec {
         }
 
         let resp: Resp = serde_json::from_str(payload)
-            .map_err(|e| DeciderError::InvalidWirePayload(e.to_string()))?;
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
 
         resp.decisions
             .into_iter()
             .map(|item| match item.mode.as_str() {
                 "NOUL" => {
                     if item.probabilities.len() < 2 {
-                        return Err(DeciderError::InvalidWirePayload(
+                        return Err(DeciderError::MalformedDecision(
                             "NOUL requires >= 2 probabilities".to_owned(),
                         ));
                     }
+                    let p_yes = item.probabilities[0];
+                    let p_no = item.probabilities[1];
+                    let p_uncertain = item.probabilities.get(2).copied().unwrap_or(0.0);
+                    validate_noul_probabilities(p_yes, p_no, p_uncertain)?;
                     Ok(DecisionOutcome::Noul {
-                        p_yes: item.probabilities[0],
-                        p_no: item.probabilities[1],
-                        p_uncertain: item.probabilities.get(2).copied().unwrap_or(0.0),
+                        p_yes,
+                        p_no,
+                        p_uncertain,
                     })
                 }
                 "CHOICE" => {
-                    if item.probabilities.is_empty() {
-                        return Err(DeciderError::EmptyOptions);
-                    }
+                    validate_choice_probabilities(&item.probabilities)?;
                     let selected_index = argmax(&item.probabilities);
                     Ok(DecisionOutcome::Choice {
                         probabilities: item.probabilities,
@@ -86,15 +132,17 @@ impl GeminiDecision2Codec {
                         positional_disagreement: 0.0,
                     })
                 }
-                "SCORE" => Ok(DecisionOutcome::Score {
-                    value: item
+                "SCORE" => {
+                    let value = item
                         .score
                         .or_else(|| item.probabilities.first().copied())
                         .ok_or_else(|| {
-                            DeciderError::InvalidWirePayload("SCORE missing value".to_owned())
-                        })?,
-                }),
-                other => Err(DeciderError::InvalidWirePayload(format!(
+                            DeciderError::MalformedDecision("SCORE missing value".to_owned())
+                        })?;
+                    validate_unit_probability(value, "score")?;
+                    Ok(DecisionOutcome::Score { value })
+                }
+                other => Err(DeciderError::MalformedDecision(format!(
                     "unknown Gemini Decision mode '{other}'"
                 ))),
             })
@@ -137,63 +185,195 @@ impl OpenAiDecisionsCodec {
         }
     }
 
-    pub fn parse_response(payload: &str) -> Result<DecisionOutcome, DeciderError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            decision_type: String,
-            #[serde(default)]
-            scores: Vec<f32>,
-            #[serde(default)]
-            value: Option<f32>,
+    /// Builds a batched typed-question request with optional prompt-cache hints.
+    pub fn build_batch_request(
+        model: &str,
+        queries: &[DecisionQuery],
+        prompt_cache_key: Option<&str>,
+        prompt_cache_retention: Option<&str>,
+    ) -> Value {
+        let questions: Vec<Value> = queries
+            .iter()
+            .enumerate()
+            .map(|(idx, q)| match q {
+                DecisionQuery::Noul {
+                    context,
+                    proposition,
+                } => json!({
+                    "id": format!("q{idx}"),
+                    "decision_type": "noul",
+                    "input": context,
+                    "proposition": proposition,
+                }),
+                DecisionQuery::Choice { context, options } => json!({
+                    "id": format!("q{idx}"),
+                    "decision_type": "choice",
+                    "input": context,
+                    "choices": options,
+                }),
+                DecisionQuery::Score { context, rubric } => json!({
+                    "id": format!("q{idx}"),
+                    "decision_type": "score",
+                    "input": context,
+                    "rubric": rubric,
+                }),
+            })
+            .collect();
+
+        let mut payload = json!({
+            "model": model,
+            "max_output_tokens": 0,
+            "store": false,
+            "questions": questions,
+        });
+
+        if let Some(key) = prompt_cache_key {
+            payload["prompt_cache_key"] = json!(key);
+        }
+        if let Some(retention) = prompt_cache_retention {
+            payload["prompt_cache_retention"] = json!(retention);
         }
 
-        let resp: Resp = serde_json::from_str(payload)
-            .map_err(|e| DeciderError::InvalidWirePayload(e.to_string()))?;
+        payload
+    }
 
-        match resp.decision_type.as_str() {
+    pub fn parse_response(payload: &str) -> Result<DecisionOutcome, DeciderError> {
+        let item: OpenAiDecisionItem = serde_json::from_str(payload)
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+        item.into_outcome()
+    }
+
+    pub fn parse_batch_response(payload: &str) -> Result<Vec<DecisionOutcome>, DeciderError> {
+        #[derive(Deserialize)]
+        struct BatchResp {
+            #[serde(default)]
+            decisions: Option<Vec<OpenAiDecisionItem>>,
+            #[serde(default)]
+            results: Option<Vec<OpenAiDecisionItem>>,
+        }
+
+        if let Ok(batch) = serde_json::from_str::<BatchResp>(payload)
+            && let Some(items) = batch.decisions.or(batch.results)
+        {
+            return items
+                .into_iter()
+                .map(OpenAiDecisionItem::into_outcome)
+                .collect();
+        }
+
+        let single = Self::parse_response(payload)?;
+        Ok(vec![single])
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenAiDecisionItem {
+    decision_type: String,
+    #[serde(default)]
+    scores: Vec<f32>,
+    #[serde(default)]
+    value: Option<f32>,
+}
+
+impl OpenAiDecisionItem {
+    fn into_outcome(self) -> Result<DecisionOutcome, DeciderError> {
+        match self.decision_type.as_str() {
             "noul" => {
-                if resp.scores.len() < 2 {
-                    return Err(DeciderError::InvalidWirePayload(
+                if self.scores.len() < 2 {
+                    return Err(DeciderError::MalformedDecision(
                         "noul requires yes/no scores".to_owned(),
                     ));
                 }
+                let p_yes = self.scores[0];
+                let p_no = self.scores[1];
+                let p_uncertain = self.scores.get(2).copied().unwrap_or(0.0);
+                validate_noul_probabilities(p_yes, p_no, p_uncertain)?;
                 Ok(DecisionOutcome::Noul {
-                    p_yes: resp.scores[0],
-                    p_no: resp.scores[1],
-                    p_uncertain: resp.scores.get(2).copied().unwrap_or(0.0),
+                    p_yes,
+                    p_no,
+                    p_uncertain,
                 })
             }
             "choice" => {
-                if resp.scores.is_empty() {
-                    return Err(DeciderError::EmptyOptions);
-                }
-                let selected_index = argmax(&resp.scores);
+                validate_choice_probabilities(&self.scores)?;
+                let selected_index = argmax(&self.scores);
                 Ok(DecisionOutcome::Choice {
-                    probabilities: resp.scores,
+                    probabilities: self.scores,
                     selected_index,
                     positional_disagreement: 0.0,
                 })
             }
-            "score" => Ok(DecisionOutcome::Score {
-                value: resp.value.ok_or_else(|| {
-                    DeciderError::InvalidWirePayload("score response missing value".to_owned())
-                })?,
-            }),
-            other => Err(DeciderError::InvalidWirePayload(format!(
+            "score" => {
+                let value = self.value.ok_or_else(|| {
+                    DeciderError::MalformedDecision("score response missing value".to_owned())
+                })?;
+                validate_unit_probability(value, "score")?;
+                Ok(DecisionOutcome::Score { value })
+            }
+            other => Err(DeciderError::MalformedDecision(format!(
                 "unknown OpenAI decision_type '{other}'"
             ))),
         }
     }
 }
 
-/// Wire builder & parser for `TypeSafe Jev` (`POST /v1/systemone`, compatible with Liquid/Clef).
+/// Wire builder & parser for `TypeSafe Jev` (`POST /v1/systemone`), `OpenRouter` `/api/v1/decisions`,
+/// Liquid AI `d1.3-ultra`, Cloudflare Clef, and local NVIDIA Nemotron 3.5 Decision 8B.
 pub struct SystemOneJevCodec;
 
 impl SystemOneJevCodec {
     pub const ENDPOINT_PATH: &'static str = "/v1/systemone";
+    pub const OPENROUTER_ENDPOINT_PATH: &'static str = "/api/v1/decisions";
 
     pub fn build_request(model: &str, query: &DecisionQuery) -> Value {
-        match query {
+        Self::build_query_item(model, query, None, true)
+    }
+
+    pub fn build_batch_request(
+        model: &str,
+        queries: &[DecisionQuery],
+        media: Option<&MultimodalPayload>,
+        include_images: bool,
+    ) -> Value {
+        let items: Vec<Value> = queries
+            .iter()
+            .map(|q| Self::build_query_item(model, q, None, include_images))
+            .collect();
+
+        let mut payload = json!({
+            "model": model,
+            "output_tokens": 0,
+            "tasks": items,
+        });
+
+        if let Some(m) = media
+            && !m.is_empty()
+        {
+            let mut shared = serde_json::Map::new();
+            if let Some(text) = &m.text {
+                shared.insert("text".to_owned(), json!(text));
+            }
+            if include_images && let Some(jpeg) = &m.image_jpeg {
+                shared.insert("image_jpeg_base64".to_owned(), json!(BASE64.encode(jpeg)));
+            }
+            if let Some(wav) = &m.audio_wav {
+                shared.insert("audio_wav_base64".to_owned(), json!(BASE64.encode(wav)));
+            }
+            if !shared.is_empty() {
+                payload["shared_context"] = Value::Object(shared);
+            }
+        }
+
+        payload
+    }
+
+    fn build_query_item(
+        model: &str,
+        query: &DecisionQuery,
+        media: Option<&MultimodalPayload>,
+        include_images: bool,
+    ) -> Value {
+        let mut obj = match query {
             DecisionQuery::Choice { context, options } => json!({
                 "model": model,
                 "task": "choice",
@@ -215,7 +395,16 @@ impl SystemOneJevCodec {
                 "context": context,
                 "rubric": rubric,
             }),
+        };
+
+        if let Some(m) = media
+            && include_images
+            && let Some(jpeg) = &m.image_jpeg
+        {
+            obj["image_jpeg_base64"] = json!(BASE64.encode(jpeg));
         }
+
+        obj
     }
 
     pub fn parse_choice_response(payload: &str) -> Result<DecisionOutcome, DeciderError> {
@@ -224,10 +413,8 @@ impl SystemOneJevCodec {
             calibrated_probs: Vec<f32>,
         }
         let resp: Resp = serde_json::from_str(payload)
-            .map_err(|e| DeciderError::InvalidWirePayload(e.to_string()))?;
-        if resp.calibrated_probs.is_empty() {
-            return Err(DeciderError::EmptyOptions);
-        }
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+        validate_choice_probabilities(&resp.calibrated_probs)?;
         let selected_index = argmax(&resp.calibrated_probs);
         Ok(DecisionOutcome::Choice {
             probabilities: resp.calibrated_probs,
@@ -235,10 +422,118 @@ impl SystemOneJevCodec {
             positional_disagreement: 0.0,
         })
     }
+
+    pub fn parse_batch_response(
+        payload: &str,
+        queries: &[DecisionQuery],
+    ) -> Result<Vec<DecisionOutcome>, DeciderError> {
+        #[derive(Deserialize)]
+        struct BatchResp {
+            #[serde(default)]
+            results: Option<Vec<JevItem>>,
+            #[serde(default)]
+            decisions: Option<Vec<JevItem>>,
+        }
+
+        if let Ok(batch) = serde_json::from_str::<BatchResp>(payload)
+            && let Some(items) = batch.results.or(batch.decisions)
+        {
+            if items.len() != queries.len() {
+                return Err(DeciderError::MalformedDecision(format!(
+                    "expected {} SystemOne results, got {}",
+                    queries.len(),
+                    items.len()
+                )));
+            }
+            return items
+                .into_iter()
+                .zip(queries.iter())
+                .map(|(item, q)| item.into_outcome(q))
+                .collect();
+        }
+
+        if queries.len() == 1 {
+            let item: JevItem = serde_json::from_str(payload)
+                .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+            return Ok(vec![item.into_outcome(&queries[0])?]);
+        }
+
+        Err(DeciderError::MalformedDecision(
+            "expected batch results/decisions array from SystemOne endpoint".to_owned(),
+        ))
+    }
 }
 
-/// Universal local `Ollama` / `llama.cpp` first-token logprobs adapter
-/// (`max_tokens: 1`, `top_logprobs: 20`, `think: false`).
+#[derive(Deserialize)]
+struct JevItem {
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    calibrated_probs: Vec<f32>,
+    #[serde(default)]
+    probabilities: Vec<f32>,
+    #[serde(default)]
+    score: Option<f32>,
+}
+
+impl JevItem {
+    fn into_outcome(self, query: &DecisionQuery) -> Result<DecisionOutcome, DeciderError> {
+        let probs = if self.calibrated_probs.is_empty() {
+            self.probabilities
+        } else {
+            self.calibrated_probs
+        };
+        let task = self.task.as_deref().unwrap_or(match query {
+            DecisionQuery::Noul { .. } => "noul",
+            DecisionQuery::Choice { .. } => "choice",
+            DecisionQuery::Score { .. } => "score",
+        });
+
+        match task {
+            "noul" => {
+                if probs.len() < 2 {
+                    return Err(DeciderError::MalformedDecision(
+                        "SystemOne noul requires >= 2 probabilities".to_owned(),
+                    ));
+                }
+                let p_yes = probs[0];
+                let p_no = probs[1];
+                let p_uncertain = probs.get(2).copied().unwrap_or(0.0);
+                validate_noul_probabilities(p_yes, p_no, p_uncertain)?;
+                Ok(DecisionOutcome::Noul {
+                    p_yes,
+                    p_no,
+                    p_uncertain,
+                })
+            }
+            "choice" => {
+                validate_choice_probabilities(&probs)?;
+                let selected_index = argmax(&probs);
+                Ok(DecisionOutcome::Choice {
+                    probabilities: probs,
+                    selected_index,
+                    positional_disagreement: 0.0,
+                })
+            }
+            "score" => {
+                let value = self
+                    .score
+                    .or_else(|| probs.first().copied())
+                    .ok_or_else(|| {
+                        DeciderError::MalformedDecision("SystemOne score missing value".to_owned())
+                    })?;
+                validate_unit_probability(value, "score")?;
+                Ok(DecisionOutcome::Score { value })
+            }
+            other => Err(DeciderError::MalformedDecision(format!(
+                "unknown SystemOne task '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Universal local `Ollama` / `llama.cpp` / `vLLM` first-token logprobs adapter
+/// (`max_tokens: 1`, `top_logprobs: 20`, `think: false`) with JSON-voting fallback.
 pub struct OllamaLogprobsCodec;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,16 +544,10 @@ struct LogprobEntry {
 
 impl OllamaLogprobsCodec {
     pub const ENDPOINT_PATH: &'static str = "/v1/chat/completions";
+    pub const NATIVE_CHAT_PATH: &'static str = "/api/chat";
 
     pub fn build_choice_request(model: &str, context: &str, options: &[String]) -> Value {
-        let mut prompt = format!(
-            "Select the single best option letter for the context below. Reply with ONE letter only.\nContext: {context}\n"
-        );
-        for (idx, opt) in options.iter().enumerate() {
-            let letter = char::from(b'A' + u8::try_from(idx % 26).unwrap_or(0));
-            let _ = writeln!(&mut prompt, "{letter}: {opt}");
-        }
-
+        let prompt = format_letter_choice_prompt(context, options);
         json!({
             "model": model,
             "max_tokens": 1,
@@ -272,47 +561,117 @@ impl OllamaLogprobsCodec {
         })
     }
 
+    pub fn build_native_ollama_choice_request(
+        model: &str,
+        context: &str,
+        options: &[String],
+    ) -> Value {
+        let prompt = format_letter_choice_prompt(context, options);
+        json!({
+            "model": model,
+            "stream": false,
+            "think": false,
+            "logprobs": true,
+            "top_logprobs": 20,
+            "options": {
+                "num_predict": 1,
+                "temperature": 0.0,
+            },
+            "messages": [
+                { "role": "user", "content": prompt }
+            ]
+        })
+    }
+
+    /// Builds a strict JSON voting request for servers that omit `logprobs`.
+    pub fn build_json_vote_request(
+        model: &str,
+        context: &str,
+        options: &[String],
+        native_ollama: bool,
+    ) -> Value {
+        let mut prompt = format!(
+            "Select the single best option letter for the context below. Respond ONLY with JSON {{\"choice\":\"<LETTER>\"}}.\nContext: {context}\n"
+        );
+        for (idx, opt) in options.iter().enumerate() {
+            let letter = index_to_letter(idx);
+            let _ = writeln!(&mut prompt, "{letter}: {opt}");
+        }
+
+        if native_ollama {
+            json!({
+                "model": model,
+                "stream": false,
+                "think": false,
+                "format": "json",
+                "options": {
+                    "num_predict": 16,
+                    "temperature": 0.0,
+                },
+                "messages": [
+                    { "role": "user", "content": prompt }
+                ]
+            })
+        } else {
+            json!({
+                "model": model,
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "think": false,
+                "response_format": { "type": "json_object" },
+                "messages": [
+                    { "role": "user", "content": prompt }
+                ]
+            })
+        }
+    }
+
     /// Extracts calibrated choice probabilities over option labels `A`, `B`, `C`, ...
-    /// from an OpenAI-compatible first-token `top_logprobs` JSON payload via log-sum-exp.
+    /// from an OpenAI-compatible or native Ollama first-token `top_logprobs` JSON payload
+    /// via temperature-scaled log-sum-exp softmax.
     pub fn parse_choice_logprobs(
         payload: &str,
         option_count: usize,
     ) -> Result<DecisionOutcome, DeciderError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            choices: Vec<ChoiceItem>,
-        }
-        #[derive(Deserialize)]
-        struct ChoiceItem {
-            logprobs: LogprobsContainer,
-        }
-        #[derive(Deserialize)]
-        struct LogprobsContainer {
-            content: Vec<ContentToken>,
-        }
-        #[derive(Deserialize)]
-        struct ContentToken {
-            top_logprobs: Vec<LogprobEntry>,
-        }
+        Self::parse_choice_logprobs_with_temperature(payload, option_count, 1.0)
+    }
 
+    /// Extracts calibrated choice probabilities with scalar logit temperature `temperature > 0`.
+    /// Returns `Ok(None)` if the response is valid JSON but omits `logprobs` (triggering
+    /// automatic order-shuffled JSON voting fallback).
+    pub fn try_parse_choice_logprobs_with_temperature(
+        payload: &str,
+        option_count: usize,
+        temperature: f32,
+    ) -> Result<Option<DecisionOutcome>, DeciderError> {
         if option_count == 0 {
             return Err(DeciderError::EmptyOptions);
         }
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(DeciderError::MalformedDecision(format!(
+                "temperature must be finite and > 0.0, got {temperature}"
+            )));
+        }
 
-        let resp: Resp = serde_json::from_str(payload)
-            .map_err(|e| DeciderError::InvalidWirePayload(e.to_string()))?;
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
 
-        let top = resp
-            .choices
-            .first()
-            .and_then(|c| c.logprobs.content.first())
-            .map(|c| c.top_logprobs.as_slice())
-            .ok_or_else(|| {
-                DeciderError::InvalidWirePayload("missing first-token top_logprobs".to_owned())
-            })?;
+        let entries = extract_top_logprobs(&value)?;
+        let Some(top) = entries else {
+            return Ok(None);
+        };
+        if top.is_empty() {
+            return Ok(None);
+        }
 
         let mut logits = vec![-20.0_f32; option_count];
-        for entry in top {
+        for entry in &top {
+            if !entry.logprob.is_finite() {
+                return Err(DeciderError::MalformedDecision(format!(
+                    "non-finite logprob {} for token '{}'",
+                    entry.logprob, entry.token
+                )));
+            }
             let trimmed = entry.token.trim();
             if trimmed.len() == 1 {
                 let b = trimmed.as_bytes()[0].to_ascii_uppercase();
@@ -325,18 +684,135 @@ impl OllamaLogprobsCodec {
             }
         }
 
-        let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = logits.iter().map(|&l| (l - max_logit).exp()).collect();
+        let scaled: Vec<f32> = logits.iter().map(|&l| l / temperature).collect();
+        let max_logit = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = scaled.iter().map(|&l| (l - max_logit).exp()).collect();
         let denom: f32 = exps.iter().sum();
+        if !denom.is_finite() || denom <= 0.0 {
+            return Err(DeciderError::MalformedDecision(
+                "softmax denominator was non-positive or non-finite".to_owned(),
+            ));
+        }
         let probabilities: Vec<f32> = exps.into_iter().map(|e| e / denom).collect();
+        validate_choice_probabilities(&probabilities)?;
         let selected_index = argmax(&probabilities);
 
-        Ok(DecisionOutcome::Choice {
+        Ok(Some(DecisionOutcome::Choice {
             probabilities,
             selected_index,
             positional_disagreement: 0.0,
-        })
+        }))
     }
+
+    pub fn parse_choice_logprobs_with_temperature(
+        payload: &str,
+        option_count: usize,
+        temperature: f32,
+    ) -> Result<DecisionOutcome, DeciderError> {
+        Self::try_parse_choice_logprobs_with_temperature(payload, option_count, temperature)?
+            .ok_or_else(|| {
+                DeciderError::InvalidWirePayload("missing first-token top_logprobs".to_owned())
+            })
+    }
+
+    /// Parses a single JSON vote response (`{"choice":"B"}` or single-letter content) into
+    /// the voted option index in `0..option_count`.
+    pub fn parse_json_vote_choice(
+        payload: &str,
+        option_count: usize,
+    ) -> Result<usize, DeciderError> {
+        if option_count == 0 {
+            return Err(DeciderError::EmptyOptions);
+        }
+        let root: Value = serde_json::from_str(payload)
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+
+        let content = root
+            .pointer("/choices/0/message/content")
+            .or_else(|| root.pointer("/message/content"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                DeciderError::MalformedDecision("missing assistant content in JSON vote".to_owned())
+            })?;
+
+        extract_letter_index_from_content(content, option_count)
+    }
+}
+
+fn format_letter_choice_prompt(context: &str, options: &[String]) -> String {
+    let mut prompt = format!(
+        "Select the single best option letter for the context below. Reply with ONE letter only.\nContext: {context}\n"
+    );
+    for (idx, opt) in options.iter().enumerate() {
+        let letter = index_to_letter(idx);
+        let _ = writeln!(&mut prompt, "{letter}: {opt}");
+    }
+    prompt
+}
+
+fn index_to_letter(idx: usize) -> char {
+    char::from(b'A' + u8::try_from(idx % 26).unwrap_or(0))
+}
+
+fn extract_top_logprobs(root: &Value) -> Result<Option<Vec<LogprobEntry>>, DeciderError> {
+    // OpenAI /v1/chat/completions shape: choices[0].logprobs.content[0].top_logprobs
+    if let Some(arr) = root.pointer("/choices/0/logprobs/content/0/top_logprobs") {
+        if arr.is_null() {
+            return Ok(None);
+        }
+        let parsed: Vec<LogprobEntry> = serde_json::from_value(arr.clone())
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+        return Ok(Some(parsed));
+    }
+
+    // Native Ollama /api/chat shape: logprobs[0].top_logprobs
+    if let Some(arr) = root.pointer("/logprobs/0/top_logprobs") {
+        if arr.is_null() {
+            return Ok(None);
+        }
+        let parsed: Vec<LogprobEntry> = serde_json::from_value(arr.clone())
+            .map_err(|e| DeciderError::MalformedDecision(e.to_string()))?;
+        return Ok(Some(parsed));
+    }
+
+    Ok(None)
+}
+
+fn extract_letter_index_from_content(
+    content: &str,
+    option_count: usize,
+) -> Result<usize, DeciderError> {
+    let trimmed = content.trim();
+    if let Ok(obj) = serde_json::from_str::<Value>(trimmed)
+        && let Some(letter_str) = obj
+            .get("choice")
+            .or_else(|| obj.get("option"))
+            .or_else(|| obj.get("answer"))
+            .and_then(Value::as_str)
+        && let Some(idx) = parse_single_letter_idx(letter_str, option_count)
+    {
+        return Ok(idx);
+    }
+
+    if let Some(idx) = parse_single_letter_idx(trimmed, option_count) {
+        return Ok(idx);
+    }
+
+    Err(DeciderError::MalformedDecision(format!(
+        "could not parse valid option letter from vote content '{trimmed}'"
+    )))
+}
+
+fn parse_single_letter_idx(raw: &str, option_count: usize) -> Option<usize> {
+    let trimmed = raw.trim();
+    let ch = trimmed.chars().next()?;
+    if trimmed.len() == 1 && ch.is_ascii_alphabetic() {
+        let idx = usize::from(ch.to_ascii_uppercase() as u8 - b'A');
+        if idx < option_count {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -361,6 +837,41 @@ mod tests {
                 selected_index: 1,
                 ..
             }]
+        ));
+    }
+
+    #[test]
+    fn gemini_multimodal_payload_encodes_jpeg_and_wav() {
+        let media = MultimodalPayload::new()
+            .with_text("Screen capture of Mail")
+            .with_image_jpeg(vec![0xFF, 0xD8, 0xFF])
+            .with_audio_wav(vec![b'R', b'I', b'F', b'F']);
+        let req = GeminiDecision2Codec::build_multimodal_request(
+            "gemini-decision-2",
+            &[DecisionQuery::Score {
+                context: "Check progress".to_owned(),
+                rubric: "progress".to_owned(),
+            }],
+            Some(&media),
+        );
+        let parts = req["sharedContext"]["parts"].as_array().expect("parts");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/jpeg");
+        assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/wav");
+    }
+
+    #[test]
+    fn gemini_rejects_bad_probability_sum_and_range() {
+        let bad_sum = r#"{"decisions":[{"mode":"CHOICE","probabilities":[0.6,0.7]}]}"#;
+        assert!(matches!(
+            GeminiDecision2Codec::parse_response(bad_sum),
+            Err(DeciderError::MalformedDecision(_))
+        ));
+
+        let bad_range = r#"{"decisions":[{"mode":"SCORE","score":1.4}]}"#;
+        assert!(matches!(
+            GeminiDecision2Codec::parse_response(bad_range),
+            Err(DeciderError::MalformedDecision(_))
         ));
     }
 

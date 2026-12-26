@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::{Decider, DeciderError, DecisionOutcome, DecisionQuery, argmax};
+use crate::{
+    Decider, DeciderError, DecisionOutcome, DecisionQuery, LocalDecider, argmax, validate_outcome,
+};
 
 /// Hard System-1 latency ceiling (250 ms) enforced by [`FailClosedDecider`].
 pub const DEFAULT_DECIDER_TIMEOUT_MS: u64 = 250;
@@ -30,6 +32,10 @@ impl<D> BiasCancelingDecider<D> {
     pub fn with_max_disagreement(mut self, max_disagreement: f32) -> Self {
         self.max_disagreement = max_disagreement;
         self
+    }
+
+    pub fn inner(&self) -> &D {
+        &self.inner
     }
 }
 
@@ -72,6 +78,8 @@ impl<D: Decider> Decider for BiasCancelingDecider<D> {
                                 ..
                             },
                         ) if p_fwd.len() == options.len() && p_rev_raw.len() == options.len() => {
+                            validate_outcome(fwd)?;
+                            validate_outcome(rev)?;
                             let mut avg = Vec::with_capacity(options.len());
                             let mut max_diff: f32 = 0.0;
                             for (i, &pf) in p_fwd.iter().enumerate() {
@@ -117,10 +125,11 @@ impl<D: Decider> Decider for BiasCancelingDecider<D> {
     }
 }
 
-/// Wraps any [`Decider`] with a strict fail-closed timeout (default 250 ms).
+/// Wraps any [`Decider`] with a strict fail-closed timeout (default 250 ms) and strict
+/// outcome validation.
 ///
-/// On timeout or backend failure, every query conservatively yields [`DecisionOutcome::Escalated`]
-/// instead of guessing or failing open.
+/// On timeout, backend failure, or malformed probabilities, every query conservatively yields
+/// [`DecisionOutcome::Escalated`] instead of guessing or failing open.
 #[derive(Debug, Clone)]
 pub struct FailClosedDecider<D> {
     inner: D,
@@ -140,6 +149,10 @@ impl<D> FailClosedDecider<D> {
         self.timeout = timeout;
         self
     }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
 }
 
 #[async_trait]
@@ -153,7 +166,18 @@ impl<D: Decider> Decider for FailClosedDecider<D> {
         queries: &[DecisionQuery],
     ) -> Result<Vec<DecisionOutcome>, DeciderError> {
         match tokio::time::timeout(self.timeout, self.inner.decide_batch(queries)).await {
-            Ok(Ok(outcomes)) if outcomes.len() == queries.len() => Ok(outcomes),
+            Ok(Ok(outcomes)) if outcomes.len() == queries.len() => {
+                let mut validated = Vec::with_capacity(outcomes.len());
+                for outcome in outcomes {
+                    match validate_outcome(&outcome) {
+                        Ok(()) => validated.push(outcome),
+                        Err(err) => validated.push(DecisionOutcome::Escalated {
+                            reason: format!("malformed decision ({err}); escalating fail-closed"),
+                        }),
+                    }
+                }
+                Ok(validated)
+            }
             Ok(Ok(_)) => Ok(vec![
                 DecisionOutcome::Escalated {
                     reason: "mismatched batch size; escalating fail-closed".to_owned(),
@@ -176,6 +200,113 @@ impl<D: Decider> Decider for FailClosedDecider<D> {
                 queries.len()
             ]),
         }
+    }
+}
+
+/// Composed System-1 decision pipeline chaining:
+/// 1. L0 deterministic [`LocalDecider`] floor
+/// 2. [`BiasCancelingDecider`] (forward + reversed option averaging)
+/// 3. [`FailClosedDecider`] (configurable 250 ms timeout escalating on timeout/malformed output)
+///
+/// Risk monotonicity invariant: when `preserve_l0_risk_floor` is enabled (the default),
+/// remote decisions can NEVER downgrade a conservative L0 `Noul` risk floor (`p_yes`), and
+/// any remote timeout, error, or malformed payload escalates fail-closed.
+#[derive(Debug, Clone)]
+pub struct CompositeDecider<D> {
+    local: LocalDecider,
+    remote: FailClosedDecider<BiasCancelingDecider<D>>,
+    l0_risk_floor_threshold: f32,
+    preserve_l0_risk_floor: bool,
+}
+
+impl<D> CompositeDecider<D> {
+    pub fn new(remote_decider: D) -> Self {
+        Self {
+            local: LocalDecider::new(),
+            remote: FailClosedDecider::new(BiasCancelingDecider::new(remote_decider)),
+            l0_risk_floor_threshold: 0.85,
+            preserve_l0_risk_floor: true,
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.remote = self.remote.with_timeout(timeout);
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_bias_disagreement(mut self, max_disagreement: f32) -> Self {
+        let timeout = self.remote.timeout();
+        let inner = self.remote.inner.inner;
+        self.remote = FailClosedDecider::new(
+            BiasCancelingDecider::new(inner).with_max_disagreement(max_disagreement),
+        )
+        .with_timeout(timeout);
+        self
+    }
+
+    #[must_use]
+    pub fn with_l0_risk_floor(mut self, enabled: bool, threshold: f32) -> Self {
+        self.preserve_l0_risk_floor = enabled;
+        self.l0_risk_floor_threshold = threshold.clamp(0.0, 1.0);
+        self
+    }
+}
+
+#[async_trait]
+impl<D: Decider> Decider for CompositeDecider<D> {
+    fn name(&self) -> &'static str {
+        "composite-l0-bias-fail-closed"
+    }
+
+    async fn decide_batch(
+        &self,
+        queries: &[DecisionQuery],
+    ) -> Result<Vec<DecisionOutcome>, DeciderError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let l0_outcomes = self.local.decide_batch(queries).await?;
+        let remote_outcomes = self.remote.decide_batch(queries).await?;
+
+        let mut final_outcomes = Vec::with_capacity(queries.len());
+        for (l0, remote) in l0_outcomes.into_iter().zip(remote_outcomes) {
+            match (l0, remote) {
+                // Any remote escalation (timeout, malformed, high positional bias) ALWAYS stays escalated.
+                (_, escalated @ DecisionOutcome::Escalated { .. }) => {
+                    final_outcomes.push(escalated);
+                }
+                // Risk monotonicity: if L0 deterministic floor detected high risk (`p_yes >= threshold`),
+                // remote cannot downgrade `p_yes` below L0's conservative floor.
+                (
+                    DecisionOutcome::Noul {
+                        p_yes: l0_yes,
+                        p_no: l0_no,
+                        p_uncertain: l0_unc,
+                    },
+                    DecisionOutcome::Noul {
+                        p_yes: r_yes,
+                        p_no: r_no,
+                        p_uncertain: r_unc,
+                    },
+                ) if self.preserve_l0_risk_floor
+                    && l0_yes >= self.l0_risk_floor_threshold
+                    && r_yes < l0_yes =>
+                {
+                    let _ = (r_no, r_unc);
+                    final_outcomes.push(DecisionOutcome::Noul {
+                        p_yes: l0_yes,
+                        p_no: l0_no,
+                        p_uncertain: l0_unc,
+                    });
+                }
+                (_, remote_ok) => final_outcomes.push(remote_ok),
+            }
+        }
+
+        Ok(final_outcomes)
     }
 }
 
@@ -232,6 +363,29 @@ mod tests {
         }
     }
 
+    struct PermissiveRiskDowngrader;
+
+    #[async_trait]
+    impl Decider for PermissiveRiskDowngrader {
+        fn name(&self) -> &'static str {
+            "risk-downgrader"
+        }
+
+        async fn decide_batch(
+            &self,
+            queries: &[DecisionQuery],
+        ) -> Result<Vec<DecisionOutcome>, DeciderError> {
+            Ok(queries
+                .iter()
+                .map(|_| DecisionOutcome::Noul {
+                    p_yes: 0.05,
+                    p_no: 0.95,
+                    p_uncertain: 0.0,
+                })
+                .collect())
+        }
+    }
+
     #[tokio::test]
     async fn bias_canceling_escalates_on_severe_positional_bias() {
         let decider = BiasCancelingDecider::new(PositionBiasedDecider);
@@ -256,5 +410,26 @@ mod tests {
             .await
             .expect("fail-closed returns escalated outcome");
         assert!(matches!(outcome, DecisionOutcome::Escalated { .. }));
+    }
+
+    #[tokio::test]
+    async fn composite_decider_never_downgrades_l0_risk_floor() {
+        let composite = CompositeDecider::new(PermissiveRiskDowngrader);
+        let outcome = composite
+            .decide(&DecisionQuery::Noul {
+                context: "Confirm wire payment transfer".to_owned(),
+                proposition: "wire payment transfer".to_owned(),
+            })
+            .await
+            .expect("composite decide");
+        match outcome {
+            DecisionOutcome::Noul { p_yes, .. } => {
+                assert!(
+                    p_yes >= 0.90,
+                    "composite decider must never downgrade L0 risk floor; got {p_yes}"
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 }
