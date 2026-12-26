@@ -1,0 +1,16 @@
+[package]
+name = "symbiosis-overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native click-through HUD scene primitives and mandatory anti-spoofing mark invariant"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+symbiosis-protocol.workspace = true
+thiserror.workspace = true

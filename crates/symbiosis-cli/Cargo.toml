@@ -1,0 +1,28 @@
+[package]
+name = "symbiosis-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Symbiosis CLI (doctor, status, mcp, serve, version)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "symbiosis"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symbiosis-broker.workspace = true
+symbiosis-mcp.workspace = true
+symbiosis-os.workspace = true
+symbiosis-policy.workspace = true
+symbiosis-protocol.workspace = true
+symbiosis-providers.workspace = true
+tokio.workspace = true

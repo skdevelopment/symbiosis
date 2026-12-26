@@ -1,0 +1,32 @@
+[package]
+name = "symbiosis-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core Symbiosis broker daemon wiring policy, System-1 decider, providers, OS driver, audio guard, and loopback API"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symbiosis-api.workspace = true
+symbiosis-audio.workspace = true
+symbiosis-decider.workspace = true
+symbiosis-os.workspace = true
+symbiosis-overlay.workspace = true
+symbiosis-policy.workspace = true
+symbiosis-protocol.workspace = true
+symbiosis-providers.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+symbiosis-approval.workspace = true

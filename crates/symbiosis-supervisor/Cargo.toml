@@ -1,0 +1,17 @@
+[package]
+name = "symbiosis-supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Crash-recovery watchdog binary holding atomic InputLedger for Symbiosis-owned held keys and mouse buttons"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

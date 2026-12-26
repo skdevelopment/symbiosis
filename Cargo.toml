@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/symbiosis-protocol",
+    "crates/symbiosis-policy",
+    "crates/symbiosis-decider",
+    "crates/symbiosis-providers",
+    "crates/symbiosis-os",
+    "crates/symbiosis-overlay",
+    "crates/symbiosis-audio",
+    "crates/symbiosis-api",
+    "crates/symbiosis-mcp",
+    "crates/symbiosis-approval",
+    "crates/symbiosis-supervisor",
+    "crates/symbiosis-broker",
+    "crates/symbiosis-cli",
+]
+exclude = ["apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["Symbiosis Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[workspace.dependencies]
+symbiosis-protocol = { path = "crates/symbiosis-protocol" }
+symbiosis-policy = { path = "crates/symbiosis-policy" }
+symbiosis-decider = { path = "crates/symbiosis-decider" }
+symbiosis-providers = { path = "crates/symbiosis-providers" }
+symbiosis-os = { path = "crates/symbiosis-os" }
+symbiosis-overlay = { path = "crates/symbiosis-overlay" }
+symbiosis-audio = { path = "crates/symbiosis-audio" }
+symbiosis-api = { path = "crates/symbiosis-api" }
+symbiosis-mcp = { path = "crates/symbiosis-mcp" }
+symbiosis-approval = { path = "crates/symbiosis-approval" }
+symbiosis-broker = { path = "crates/symbiosis-broker" }
+
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+http = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["io-std", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.16", features = ["serde", "v4"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+lto = "fat"
+strip = true
+opt-level = "s"
+codegen-units = 1
+
+[profile.release.package.symbiosis-os]
+opt-level = 3
+
+[profile.release.package.symbiosis-overlay]
+opt-level = 3
+
+[profile.release.package.symbiosis-audio]
+opt-level = 3

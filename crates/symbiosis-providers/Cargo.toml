@@ -1,0 +1,17 @@
+[package]
+name = "symbiosis-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-SDK Planner/Verifier provider traits, BYOK/local catalog, and sandboxed CLI bridge specs"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+symbiosis-protocol.workspace = true
+thiserror.workspace = true

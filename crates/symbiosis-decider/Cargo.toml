@@ -1,0 +1,18 @@
+[package]
+name = "symbiosis-decider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "System-1 zero-output-token Decider trait, bias cancellation, fail-closed timeout wrapper, and wire codecs"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

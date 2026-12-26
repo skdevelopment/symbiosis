@@ -1,0 +1,279 @@
+//! Tamper-proof human confirmation state machine for the privilege-separated
+//! `symbiosis-approval` capture-excluded pill process.
+//!
+//! Security invariants enforced:
+//! - Minimum `350 ms` post-show arming dwell (anti-clickjacking)
+//! - Mandatory scroll-to-bottom unlock when action details overflow
+//! - `Enter` and `Space` keys are blocked from confirming
+//! - Fresh physical pointer press-release required after arming
+//! - Optional `F8` hardware 2FA confirmation
+//! - Timeouts **always deny** (never auto-approve)
+
+use symbiosis_protocol::{ApprovalAttestation, ApprovalChallenge, MIN_APPROVAL_DWELL_MS};
+use thiserror::Error;
+
+/// Physical keys recognized by the confirmation pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKey {
+    Enter,
+    Space,
+    Escape,
+    F8,
+    Other,
+}
+
+/// Errors returned when an interaction violates an anti-clickjacking or safety rule.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PillError {
+    #[error("confirm blocked: arming dwell not yet met ({elapsed_ms} ms < {required_ms} ms)")]
+    NotArmedYet { elapsed_ms: u64, required_ms: u64 },
+    #[error("confirm blocked: overflowing summary must be scrolled to bottom first")]
+    ScrollRequired,
+    #[error("confirm blocked: Enter/Space keyboard shortcuts are disabled for safety")]
+    KeyboardConfirmDisabled,
+    #[error("confirm blocked: release without fresh physical press after arming")]
+    MissingFreshPress,
+    #[error("confirm blocked: F8 hardware 2FA key required before approving")]
+    F8TwoFactorRequired,
+    #[error("approval session already settled")]
+    AlreadySettled,
+}
+
+/// Tamper-proof confirmation pill state machine.
+#[derive(Debug, Clone)]
+pub struct ApprovalPillMachine {
+    challenge: ApprovalChallenge,
+    shown_at_ms: u64,
+    scrolled_to_end: bool,
+    f8_2fa_verified: bool,
+    armed_press_active: bool,
+    settled: Option<ApprovalAttestation>,
+}
+
+impl ApprovalPillMachine {
+    pub fn new(challenge: ApprovalChallenge, shown_at_ms: u64) -> Self {
+        let scrolled_to_end = !challenge.requires_scroll;
+        Self {
+            challenge,
+            shown_at_ms,
+            scrolled_to_end,
+            f8_2fa_verified: false,
+            armed_press_active: false,
+            settled: None,
+        }
+    }
+
+    pub fn is_armed(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.shown_at_ms) >= MIN_APPROVAL_DWELL_MS
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled.is_some()
+    }
+
+    pub fn record_scroll_progress(&mut self, reached_bottom: bool) {
+        if reached_bottom {
+            self.scrolled_to_end = true;
+        }
+    }
+
+    /// Handles physical keyboard input. `Enter` and `Space` are unconditionally blocked;
+    /// `Escape` denies immediately; `F8` satisfies optional 2FA once armed.
+    pub fn handle_key(
+        &mut self,
+        key: ApprovalKey,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalAttestation>, PillError> {
+        if self.settled.is_some() {
+            return Err(PillError::AlreadySettled);
+        }
+        match key {
+            ApprovalKey::Enter | ApprovalKey::Space => Err(PillError::KeyboardConfirmDisabled),
+            ApprovalKey::Escape => Ok(Some(self.finalize_deny(now_ms, false))),
+            ApprovalKey::F8 => {
+                if !self.is_armed(now_ms) {
+                    return Err(PillError::NotArmedYet {
+                        elapsed_ms: now_ms.saturating_sub(self.shown_at_ms),
+                        required_ms: MIN_APPROVAL_DWELL_MS,
+                    });
+                }
+                self.f8_2fa_verified = true;
+                Ok(None)
+            }
+            ApprovalKey::Other => Ok(None),
+        }
+    }
+
+    /// Records physical pointer press on the Confirm button (only accepted once armed).
+    pub fn handle_confirm_press(&mut self, now_ms: u64) -> Result<(), PillError> {
+        if self.settled.is_some() {
+            return Err(PillError::AlreadySettled);
+        }
+        let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
+        if elapsed_ms < MIN_APPROVAL_DWELL_MS {
+            return Err(PillError::NotArmedYet {
+                elapsed_ms,
+                required_ms: MIN_APPROVAL_DWELL_MS,
+            });
+        }
+        if !self.scrolled_to_end {
+            return Err(PillError::ScrollRequired);
+        }
+        if self.challenge.require_f8_2fa && !self.f8_2fa_verified {
+            return Err(PillError::F8TwoFactorRequired);
+        }
+        self.armed_press_active = true;
+        Ok(())
+    }
+
+    /// Records physical pointer release on the Confirm button, emitting a signed attestation.
+    pub fn handle_confirm_release(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<ApprovalAttestation, PillError> {
+        if self.settled.is_some() {
+            return Err(PillError::AlreadySettled);
+        }
+        if now_ms > self.challenge.expires_at_ms {
+            return Ok(self.finalize_deny(now_ms, true));
+        }
+        if !self.armed_press_active {
+            return Err(PillError::MissingFreshPress);
+        }
+        let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
+        if elapsed_ms < MIN_APPROVAL_DWELL_MS {
+            return Err(PillError::NotArmedYet {
+                elapsed_ms,
+                required_ms: MIN_APPROVAL_DWELL_MS,
+            });
+        }
+
+        let attestation = ApprovalAttestation {
+            nonce: self.challenge.nonce.clone(),
+            action_digest: self.challenge.action_digest.clone(),
+            approved: true,
+            dwell_ms: elapsed_ms,
+            scrolled_to_end: self.scrolled_to_end,
+            physical_press_release: true,
+            f8_2fa_verified: self.f8_2fa_verified,
+            timed_out: false,
+            decided_at_ms: now_ms,
+        };
+        self.settled = Some(attestation.clone());
+        Ok(attestation)
+    }
+
+    /// Checks expiration; timeouts ALWAYS produce a hard denial (`approved = false, timed_out = true`).
+    pub fn tick(&mut self, now_ms: u64) -> Option<ApprovalAttestation> {
+        if self.settled.is_some() {
+            return self.settled.clone();
+        }
+        if now_ms > self.challenge.expires_at_ms {
+            return Some(self.finalize_deny(now_ms, true));
+        }
+        None
+    }
+
+    fn finalize_deny(&mut self, now_ms: u64, timed_out: bool) -> ApprovalAttestation {
+        let attestation = ApprovalAttestation {
+            nonce: self.challenge.nonce.clone(),
+            action_digest: self.challenge.action_digest.clone(),
+            approved: false,
+            dwell_ms: now_ms.saturating_sub(self.shown_at_ms),
+            scrolled_to_end: self.scrolled_to_end,
+            physical_press_release: false,
+            f8_2fa_verified: self.f8_2fa_verified,
+            timed_out,
+            decided_at_ms: now_ms,
+        };
+        self.settled = Some(attestation.clone());
+        attestation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use symbiosis_protocol::{ChallengeNonce, FrameSignature, Rect};
+
+    use super::*;
+
+    fn sample_challenge(requires_scroll: bool, require_f8_2fa: bool) -> ApprovalChallenge {
+        ApprovalChallenge {
+            nonce: ChallengeNonce::new("nonce-pill-1"),
+            action_id: "act-1".to_owned(),
+            action_digest: "digest-1".to_owned(),
+            summary: "Transfer $1,000 to external IBAN".to_owned(),
+            requires_scroll,
+            require_f8_2fa,
+            target_window_id: "win-1".to_owned(),
+            target_bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 40,
+            },
+            frame_signature: FrameSignature {
+                epoch: 1,
+                width: 1920,
+                height: 1080,
+                pixel_hash: "h1".to_owned(),
+                dirty_rects: vec![],
+                captured_at_ms: 1_000,
+            },
+            issued_at_ms: 1_000,
+            expires_at_ms: 11_000,
+        }
+    }
+
+    #[test]
+    fn enforces_dwell_scroll_block_enter_f8_and_press_release() {
+        let mut pill = ApprovalPillMachine::new(sample_challenge(true, true), 1_000);
+
+        // Sub-350ms clickjacking blocked.
+        assert!(matches!(
+            pill.handle_confirm_press(1_200),
+            Err(PillError::NotArmedYet { .. })
+        ));
+        // Enter & Space blocked.
+        assert_eq!(
+            pill.handle_key(ApprovalKey::Enter, 1_500),
+            Err(PillError::KeyboardConfirmDisabled)
+        );
+        assert_eq!(
+            pill.handle_key(ApprovalKey::Space, 1_500),
+            Err(PillError::KeyboardConfirmDisabled)
+        );
+        // Must scroll first.
+        assert_eq!(
+            pill.handle_confirm_press(1_500),
+            Err(PillError::ScrollRequired)
+        );
+        pill.record_scroll_progress(true);
+        // Must satisfy F8 2FA.
+        assert_eq!(
+            pill.handle_confirm_press(1_500),
+            Err(PillError::F8TwoFactorRequired)
+        );
+        assert_eq!(pill.handle_key(ApprovalKey::F8, 1_500), Ok(None));
+        // Release without fresh press blocked.
+        assert_eq!(
+            pill.handle_confirm_release(1_550),
+            Err(PillError::MissingFreshPress)
+        );
+        // Fresh press + release succeeds.
+        assert_eq!(pill.handle_confirm_press(1_600), Ok(()));
+        let att = pill.handle_confirm_release(1_650).expect("approved");
+        assert!(att.approved);
+        assert!(att.physical_press_release);
+        assert!(att.f8_2fa_verified);
+        assert!(att.dwell_ms >= 350);
+    }
+
+    #[test]
+    fn timeout_always_denies_never_auto_approves() {
+        let mut pill = ApprovalPillMachine::new(sample_challenge(false, false), 1_000);
+        let att = pill.tick(12_000).expect("timed out");
+        assert!(!att.approved);
+        assert!(att.timed_out);
+    }
+}

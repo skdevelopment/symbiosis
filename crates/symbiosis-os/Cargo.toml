@@ -1,0 +1,20 @@
+[package]
+name = "symbiosis-os"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "First-class 3-OS (macOS, Windows, Linux Wayland+X11) desktop driver traits, caret-flicker detector, MotionRing, and FakeDesktop harness"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+symbiosis-protocol.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
