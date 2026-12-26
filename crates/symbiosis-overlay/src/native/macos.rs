@@ -2,7 +2,7 @@
 //! runtime, `AppKit`, `QuartzCore`, `CoreGraphics`, and Grand Central Dispatch (`libSystem`).
 //!
 //! Soundness invariants (C5):
-//! - Every `NSPanel` / `CALayer` mutation and `release` is dispatched strictly onto the AppKit
+//! - Every `NSPanel` / `CALayer` mutation and `release` is dispatched strictly onto the `AppKit`
 //!   main queue (`dispatch_get_main_queue()` via `dispatch_sync_f`, or directly if already on
 //!   the main thread) wrapped in an `objc_autoreleasePoolPush`/`objc_autoreleasePoolPop` guard.
 //! - Calls `setReleasedWhenClosed:NO` on the panel so closing never double-releases.
@@ -264,7 +264,7 @@ unsafe fn init_panel_with_rect(
     }
 }
 
-/// Executes `f` strictly on the AppKit main thread inside an `@autoreleasepool`.
+/// Executes `f` strictly on the `AppKit` main thread inside an `@autoreleasepool`.
 ///
 /// If already on the main thread, executes inline (avoiding `dispatch_sync` main-queue deadlock);
 /// otherwise dispatches synchronously to `dispatch_get_main_queue()`.
