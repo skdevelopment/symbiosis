@@ -746,14 +746,22 @@ async fn build_cloud_grounder(
     match kind {
         GrounderBackendKind::GeminiComputerUse => {
             let key = resolve_gemini_api_key_for_wiring(runtime, secret_store).await?;
-            let client = GeminiComputerUseGrounder::new(
-                "https://generativelanguage.googleapis.com",
-                ProviderSecret::new(key),
-                gcfg.gemini_model.clone(),
-                timeout_ms,
-            )
-            .ok()?;
-            Some(Arc::new(client))
+            let client = Arc::new(
+                GeminiComputerUseGrounder::new(
+                    "https://generativelanguage.googleapis.com",
+                    ProviderSecret::new(key),
+                    gcfg.gemini_model.clone(),
+                    timeout_ms,
+                )
+                .ok()?,
+            );
+            let warm_client = Arc::clone(&client);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = warm_client.warm_connection().await;
+                });
+            }
+            Some(client)
         }
         GrounderBackendKind::OpenAiComputerUse => {
             let key = resolve_named_secret_for_wiring(

@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -60,8 +61,9 @@ pub const DEFAULT_CLAUDE_GROUNDER_MODEL: &str = "claude-sonnet-4-6";
 /// Default `OpenRouter` hosted screen-trained grounding model.
 pub const DEFAULT_OPENROUTER_GROUNDER_MODEL: &str = "bytedance/ui-tars-1.5-7b";
 
-/// Default bounded timeout for any single grounder request (`2500 ms`).
-pub const DEFAULT_GROUNDER_TIMEOUT_MS: u64 = 2_500;
+/// Default bounded timeout for any single grounder request (`4000 ms`, giving generous
+/// headroom over typical `1.5–2.2 s` cloud vision grounding without spurious timeouts).
+pub const DEFAULT_GROUNDER_TIMEOUT_MS: u64 = 4_000;
 
 /// Health probe timeout for local `llama-server` (`300 ms`).
 pub const LOCAL_LLAMA_HEALTH_TIMEOUT_MS: u64 = 300;
@@ -1201,6 +1203,7 @@ pub struct GeminiComputerUseGrounder {
     api_key: ProviderSecret,
     model: String,
     timeout: Duration,
+    use_fallback_model: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for GeminiComputerUseGrounder {
@@ -1232,6 +1235,7 @@ impl GeminiComputerUseGrounder {
             api_key,
             model: model.into(),
             timeout,
+            use_fallback_model: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1381,25 +1385,30 @@ impl GuiGrounder for GeminiComputerUseGrounder {
             ));
         }
         let started = Instant::now();
-        let parsed = match self.call_model(&self.model, req).await {
-            Ok(p) => p,
-            Err(GrounderError::HttpStatus {
-                status: 400 | 404 | 503,
-                ..
-            }) => {
-                let fallback = if self.model == DEFAULT_GEMINI_GROUNDER_MODEL {
-                    FALLBACK_GEMINI_GROUNDER_MODEL
-                } else {
-                    DEFAULT_GEMINI_GROUNDER_MODEL
-                };
-                tracing::warn!(
-                    model = %self.model,
-                    fallback,
-                    "configured Gemini grounder model rejected/unavailable; retrying with fallback"
-                );
-                self.call_model(fallback, req).await?
+        let fallback = if self.model == DEFAULT_GEMINI_GROUNDER_MODEL {
+            FALLBACK_GEMINI_GROUNDER_MODEL
+        } else {
+            DEFAULT_GEMINI_GROUNDER_MODEL
+        };
+        let parsed = if self.use_fallback_model.load(Ordering::Acquire) {
+            self.call_model(fallback, req).await?
+        } else {
+            match self.call_model(&self.model, req).await {
+                Ok(p) => p,
+                Err(GrounderError::HttpStatus {
+                    status: 400 | 404 | 503,
+                    ..
+                }) => {
+                    tracing::warn!(
+                        model = %self.model,
+                        fallback,
+                        "configured Gemini grounder model rejected/unavailable; switching to fallback"
+                    );
+                    self.use_fallback_model.store(true, Ordering::Release);
+                    self.call_model(fallback, req).await?
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
 
         Ok(map_parsed_coord_to_result(

@@ -117,6 +117,7 @@ export function deriveIslandActivityState(input: {
   if (input.mode === "preempted") return "preempted";
   if (input.pendingApprovalCount > 0) return "confirm";
   if (input.voicePipelineState === "error") return "error";
+  if (input.voicePipelineState === "reconnecting") return "reconnecting";
   if (input.isThinking || input.voicePipelineState === "thinking") return "thinking";
   if (input.isActing || input.voicePipelineState === "acting") return "acting";
   if (input.isSpeaking || input.voicePipelineState === "speaking") return "speaking";
@@ -182,6 +183,10 @@ export function deriveIslandTalkStatus(input: {
       return input.lastTranscript ? `Heard: ${input.lastTranscript}` : "Thinking...";
     case "hearing":
       return input.lastTranscript ? `Hearing: ${input.lastTranscript}` : "Hearing speech…";
+    case "reconnecting":
+      return input.statusText && input.statusText !== "Click mic or press Alt+Space to talk"
+        ? input.statusText
+        : "Reconnecting voice…";
     case "listening":
       return input.lastTranscript ? `Heard: ${input.lastTranscript}` : "Listening...";
     case "idle":
@@ -245,6 +250,8 @@ export function activityPresentation(state: IslandActivityState): IslandActivity
       return { state, label: "Acting", dotColor: "#34D399", pulse: true };
     case "speaking":
       return { state, label: "Speaking", dotColor: "var(--lg-accent)", pulse: true };
+    case "reconnecting":
+      return { state, label: "Reconnecting", dotColor: "#F59E0B", pulse: true };
     case "error":
       return { state, label: "Voice Error", dotColor: "#F43F5E", pulse: true };
     case "confirm":

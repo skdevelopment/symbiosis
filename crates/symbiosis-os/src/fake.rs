@@ -23,6 +23,8 @@ struct FakeState {
     pending_preemption: Option<PreemptionSignal>,
     secrets: HashMap<String, String>,
     released_count: u32,
+    masked_jpeg: Option<Vec<u8>>,
+    live_stream_jpeg: Option<Vec<u8>>,
 }
 
 /// Deterministic in-memory [`DesktopDriver`] + [`SecretStore`] for cross-OS CI testing.
@@ -52,6 +54,8 @@ impl FakeDesktop {
                 pending_preemption: None,
                 secrets: HashMap::new(),
                 released_count: 0,
+                masked_jpeg: None,
+                live_stream_jpeg: None,
             }),
         }
     }
@@ -75,6 +79,16 @@ impl FakeDesktop {
         let mut guard = self.state.lock().expect("lock fake state");
         guard.active_window_id = window_id.into();
         guard.active_app_name = app_name.into();
+    }
+
+    pub fn set_masked_jpeg(&self, jpeg: Option<Vec<u8>>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.masked_jpeg = jpeg;
+    }
+
+    pub fn set_live_stream_jpeg(&self, jpeg: Option<Vec<u8>>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.live_stream_jpeg = jpeg;
     }
 
     pub fn inject_preemption(&self, signal: PreemptionSignal) {
@@ -122,6 +136,23 @@ impl CaptureDriver for FakeDesktop {
             monitor_bounds: guard.monitor_bounds,
             visible_windows: guard.visible_windows.clone(),
         })
+    }
+
+    async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("lock fake state")
+            .masked_jpeg
+            .clone())
+    }
+
+    async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        let guard = self.state.lock().expect("lock fake state");
+        Ok(guard
+            .live_stream_jpeg
+            .clone()
+            .or_else(|| guard.masked_jpeg.clone()))
     }
 }
 

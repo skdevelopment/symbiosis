@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, PWSTR};
 
 use crate::imaging::{
-    HdrToSdrLut, LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg, should_exclude_window,
+    HdrToSdrLut, LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg_scaled, should_exclude_window,
 };
 use crate::{CapturedFrame, OsError, password_blackout_rects};
 
@@ -671,7 +671,13 @@ impl WindowsCapture {
     pub fn capture_masked_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
         let cap = self.capture_masked_pixels(controls)?;
         let stride = (cap.width as usize).saturating_mul(4);
-        encode_bgra_to_jpeg(&cap.pixels, cap.width, cap.height, stride, 75)
+        encode_bgra_to_jpeg_scaled(&cap.pixels, cap.width, cap.height, stride, 1920, 75)
+    }
+
+    pub fn capture_live_stream_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
+        let cap = self.capture_masked_pixels(controls)?;
+        let stride = (cap.width as usize).saturating_mul(4);
+        encode_bgra_to_jpeg_scaled(&cap.pixels, cap.width, cap.height, stride, 1024, 65)
     }
 }
 

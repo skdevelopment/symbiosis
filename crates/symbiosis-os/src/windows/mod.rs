@@ -54,6 +54,17 @@ impl CaptureDriver for WindowsDesktopDriver {
             .map_err(|e| OsError::Driver(format!("Windows JPEG capture task panicked: {e}")))??;
         Ok(Some(jpeg))
     }
+
+    async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        let controls = self.a11y.focused_controls().await.unwrap_or_default();
+        let capture = Arc::clone(&self.capture);
+        let jpeg = tokio::task::spawn_blocking(move || capture.capture_live_stream_jpeg(&controls))
+            .await
+            .map_err(|e| {
+                OsError::Driver(format!("Windows live JPEG capture task panicked: {e}"))
+            })??;
+        Ok(Some(jpeg))
+    }
 }
 
 #[async_trait]

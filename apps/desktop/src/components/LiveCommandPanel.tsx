@@ -304,13 +304,15 @@ export function LiveCommandPanel({
                   ? "Hearing You"
                   : voicePipelineState === "speaking"
                     ? "Speaking"
-                    : voicePipelineState === "acting" || voicePipelineState === "thinking"
-                      ? "Acting"
-                      : voicePipelineState === "error"
-                        ? "Voice Error"
-                        : liveBroker
-                          ? "Live Broker"
-                          : "Preview"}
+                    : voicePipelineState === "reconnecting"
+                      ? "Reconnecting"
+                      : voicePipelineState === "acting" || voicePipelineState === "thinking"
+                        ? "Acting"
+                        : voicePipelineState === "error"
+                          ? "Voice Error"
+                          : liveBroker
+                            ? "Live Broker"
+                            : "Preview"}
               </span>
             </div>
 

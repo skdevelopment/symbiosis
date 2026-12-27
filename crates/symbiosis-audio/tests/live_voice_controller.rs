@@ -1229,3 +1229,441 @@ async fn gemini_live_close_1008_surfaces_actionable_error_and_suppression_blocks
     assert_eq!(suppressed_calls.load(Ordering::Acquire), 0);
     local_ctrl.shutdown().await;
 }
+
+#[tokio::test]
+async fn gemini_live_setup_enforces_strict_audio_only_modality_for_native_audio_models() {
+    use symbiosis_audio::{
+        DEFAULT_GEMINI_LIVE_MODEL, GeminiWsCloseDisposition, classify_gemini_ws_error,
+    };
+
+    let mut cfg = GeminiLiveConfig::new("wss://example.test", DEFAULT_GEMINI_LIVE_MODEL)
+        .with_desktop_tools(true)
+        .with_non_blocking_tools(true)
+        .with_thinking_budget(Some(128));
+    // Even if a caller accidentally adds TEXT or clears modalities, native-audio enforces ["AUDIO"].
+    cfg.response_modalities = vec!["AUDIO".to_owned(), "TEXT".to_owned()];
+    let setup = cfg.build_setup_payload();
+    assert_eq!(
+        setup["setup"]["generationConfig"]["responseModalities"],
+        json!(["AUDIO"])
+    );
+    assert_eq!(setup["setup"]["sessionResumption"], json!({}));
+    assert_eq!(setup["setup"]["inputAudioTranscription"], json!({}));
+    assert_eq!(setup["setup"]["outputAudioTranscription"], json!({}));
+
+    let no_resume = cfg.with_session_resumption(false).build_setup_payload();
+    assert!(no_resume["setup"].get("sessionResumption").is_none());
+
+    // Error classification invariants
+    assert_eq!(
+        classify_gemini_ws_error(
+            Some(1011),
+            "Gemini Live WebSocket closed (1011): Internal error occurred.",
+            true
+        ),
+        GeminiWsCloseDisposition::TransientReconnect {
+            triggers_conservative_fallback: true
+        }
+    );
+    assert_eq!(
+        classify_gemini_ws_error(
+            Some(1007),
+            "Gemini Live WebSocket closed (1007): The audio content type (CONTENT_TYPE_AUDIO) is not supported for this model configuration.",
+            true
+        ),
+        GeminiWsCloseDisposition::TransientReconnect {
+            triggers_conservative_fallback: true
+        }
+    );
+    assert_eq!(
+        classify_gemini_ws_error(Some(1007), "invalid setup schema", false),
+        GeminiWsCloseDisposition::FatalAuthOrPolicy
+    );
+    assert_eq!(
+        classify_gemini_ws_error(Some(1008), "API key not valid", true),
+        GeminiWsCloseDisposition::FatalAuthOrPolicy
+    );
+    assert_eq!(
+        classify_gemini_ws_error(None, "HTTP 403 Forbidden", true),
+        GeminiWsCloseDisposition::FatalAuthOrPolicy
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gemini_live_auto_reconnect_on_1011_with_resumption_handle_and_conservative_fallback() {
+    use tokio::sync::Mutex as TokioMutex;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reconnect mock");
+    let addr = listener.local_addr().expect("addr");
+    let setups = Arc::new(TokioMutex::new(Vec::<serde_json::Value>::new()));
+    let setups_srv = Arc::clone(&setups);
+
+    let srv = tokio::spawn(async move {
+        for conn_idx in 0..4_usize {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut ws) = accept_async(stream).await else {
+                break;
+            };
+            let Some(Ok(Message::Text(setup_txt))) = ws.next().await else {
+                break;
+            };
+            let setup_val: serde_json::Value =
+                serde_json::from_str(&setup_txt).expect("valid setup json");
+            setups_srv.lock().await.push(setup_val);
+
+            match conn_idx {
+                0 => {
+                    // Conn 0: initial setup succeeds, sends resumption handle, then closes 1011!
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "setupComplete": {} }).to_string().into(),
+                        ))
+                        .await;
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({
+                                "sessionResumptionUpdate": {
+                                    "newHandle": "resume-tok-1",
+                                    "resumable": true
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Error,
+                            reason: "Internal error occurred.".into(),
+                        })))
+                        .await;
+                }
+                1 => {
+                    // Conn 1 (retry #1 with resume-tok-1): reject stale handle with 1008 -> must fall back to clean fresh session!
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: "invalid resumption handle".into(),
+                        })))
+                        .await;
+                }
+                2 => {
+                    // Conn 2 (clean fresh fallback from retry #1): setup succeeds, then hits a second 1011!
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "setupComplete": {} }).to_string().into(),
+                        ))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Error,
+                            reason: "Internal error occurred.".into(),
+                        })))
+                        .await;
+                }
+                3 => {
+                    // Conn 3 (retry #2): conservative BLOCKING setup without thinkingConfig succeeds & completes turn!
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "setupComplete": {} }).to_string().into(),
+                        ))
+                        .await;
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({
+                                "serverContent": {
+                                    "inputTranscription": {
+                                        "text": "Recovered after 1011",
+                                        "finished": true
+                                    },
+                                    "turnComplete": true
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = ws.close(None).await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let cfg = GeminiLiveConfig::new(
+        format!("ws://{addr}"),
+        "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    )
+    .with_desktop_tools(true)
+    .with_non_blocking_tools(true)
+    .with_thinking_budget(Some(128))
+    .with_reconnect_backoff_ms(vec![15, 25, 40]);
+
+    let mut controller = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::GeminiLive,
+        trigger: ListeningTrigger::HandsFreeVad,
+        gemini_live: Some(cfg),
+        broadcast_capacity: 256,
+        ..LiveVoiceConfig::default()
+    });
+    let mut rx = controller.subscribe();
+    let nb_flag = controller.gemini_non_blocking_flag();
+    controller.start_listening().await.expect("start gemini");
+    assert!(
+        nb_flag.load(Ordering::Acquire),
+        "starts in NON_BLOCKING mode"
+    );
+
+    let mut saw_ws_close_1011 = false;
+    let mut saw_resumed_attempt = false;
+    let mut saw_conservative_fallback = false;
+    let mut saw_reconnecting_state = false;
+    let mut saw_error_event = false;
+    let mut saw_recovered_transcript = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !saw_recovered_transcript {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Ok(VoiceEvent::WebSocketClosed {
+                code: Some(1011), ..
+            })) => {
+                saw_ws_close_1011 = true;
+            }
+            Ok(Ok(VoiceEvent::Reconnecting {
+                resumed_with_handle,
+                conservative_fallback,
+                ..
+            })) => {
+                if resumed_with_handle {
+                    saw_resumed_attempt = true;
+                }
+                if conservative_fallback {
+                    saw_conservative_fallback = true;
+                }
+            }
+            Ok(Ok(VoiceEvent::StateChanged(VoiceControllerState::Reconnecting))) => {
+                saw_reconnecting_state = true;
+            }
+            Ok(Ok(VoiceEvent::Error { .. })) => {
+                saw_error_event = true;
+            }
+            Ok(Ok(VoiceEvent::FinalTranscript { text, .. })) if text == "Recovered after 1011" => {
+                saw_recovered_transcript = true;
+            }
+            Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {}
+            _ => break,
+        }
+    }
+
+    assert!(saw_ws_close_1011, "must emit WebSocketClosed(1011)");
+    assert!(
+        saw_resumed_attempt,
+        "retry #1 must pass saved resumption handle"
+    );
+    assert!(
+        saw_conservative_fallback,
+        "retry #2 after repeated 1011 must fall back to conservative BLOCKING setup"
+    );
+    assert!(saw_reconnecting_state, "must surface Reconnecting state");
+    assert!(
+        !saw_error_event,
+        "must NOT trap user in fatal error while auto-recovering"
+    );
+    assert!(
+        saw_recovered_transcript,
+        "must recover and receive transcript on conn 4"
+    );
+    assert!(
+        !nb_flag.load(Ordering::Acquire),
+        "shared non-blocking flag must flip false after conservative fallback"
+    );
+
+    let recorded = setups.lock().await;
+    assert_eq!(recorded.len(), 4, "expected 4 setup handshakes");
+    assert_eq!(recorded[0]["setup"]["sessionResumption"], json!({}));
+    assert_eq!(
+        recorded[1]["setup"]["sessionResumption"]["handle"],
+        json!("resume-tok-1")
+    );
+    assert!(
+        recorded[2]["setup"]["sessionResumption"]
+            .get("handle")
+            .is_none(),
+        "clean fresh fallback after rejected handle must omit stale handle"
+    );
+    assert!(
+        recorded[3]["setup"]["generationConfig"]
+            .get("thinkingConfig")
+            .is_none(),
+        "conservative fallback must drop thinkingConfig"
+    );
+    assert_eq!(
+        recorded[3]["setup"]["generationConfig"]["responseModalities"],
+        json!(["AUDIO"]),
+        "conservative fallback must preserve strict [AUDIO] modality"
+    );
+    assert!(
+        recorded[3]["setup"]["tools"][0]["functionDeclarations"][0]
+            .get("behavior")
+            .is_none(),
+        "conservative fallback must drop NON_BLOCKING behavior"
+    );
+
+    controller.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gemini_live_mid_session_1007_audio_recovers_and_fatal_1008_stops_immediately() {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    // Part A: mid-session 1007 CONTENT_TYPE_AUDIO recovers cleanly via reconnect!
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+    let addr_a = listener_a.local_addr().expect("addr A");
+    let srv_a = tokio::spawn(async move {
+        for idx in 0..2_usize {
+            let Ok((stream, _)) = listener_a.accept().await else {
+                break;
+            };
+            let Ok(mut ws) = accept_async(stream).await else {
+                break;
+            };
+            let _ = ws.next().await; // setup
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "setupComplete": {} }).to_string().into(),
+                ))
+                .await;
+            if idx == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Invalid,
+                        reason: "The audio content type (CONTENT_TYPE_AUDIO) is not supported for this model configuration.".into(),
+                    })))
+                    .await;
+            } else {
+                let _ = ws
+                    .send(Message::Text(
+                        json!({
+                            "serverContent": {
+                                "inputTranscription": {
+                                    "text": "Recovered from 1007",
+                                    "finished": true
+                                },
+                                "turnComplete": true
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    });
+
+    let mut ctrl_a = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::GeminiLive,
+        trigger: ListeningTrigger::HandsFreeVad,
+        gemini_live: Some(
+            GeminiLiveConfig::new(
+                format!("ws://{addr_a}"),
+                "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            )
+            .with_reconnect_backoff_ms(vec![15, 25, 40]),
+        ),
+        broadcast_capacity: 128,
+        ..LiveVoiceConfig::default()
+    });
+    let mut rx_a = ctrl_a.subscribe();
+    ctrl_a.start_listening().await.expect("start A");
+    assert!(
+        wait_for_final_transcript(&mut rx_a, "Recovered from 1007").await,
+        "mid-session 1007 CONTENT_TYPE_AUDIO must auto-reconnect and recover"
+    );
+    ctrl_a.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv_a).await;
+
+    // Part B: fatal 1008 auth error after setupComplete MUST NOT loop reconnects!
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let addr_b = listener_b.local_addr().expect("addr B");
+    let conn_count_b = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = Arc::clone(&conn_count_b);
+    let srv_b = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener_b.accept().await {
+            conn_count_srv.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut ws) = accept_async(stream).await {
+                let _ = ws.next().await;
+                let _ = ws
+                    .send(Message::Text(
+                        json!({ "setupComplete": {} }).to_string().into(),
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: "API key not valid".into(),
+                    })))
+                    .await;
+            }
+        }
+    });
+
+    let mut ctrl_b = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::GeminiLive,
+        trigger: ListeningTrigger::HandsFreeVad,
+        gemini_live: Some(
+            GeminiLiveConfig::new(
+                format!("ws://{addr_b}"),
+                "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            )
+            .with_reconnect_backoff_ms(vec![15, 25, 40]),
+        ),
+        broadcast_capacity: 128,
+        ..LiveVoiceConfig::default()
+    });
+    let mut rx_b = ctrl_b.subscribe();
+    ctrl_b.start_listening().await.expect("start B");
+
+    let mut saw_fatal_err = false;
+    let mut saw_reconnect = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !saw_fatal_err {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, rx_b.recv()).await {
+            Ok(Ok(VoiceEvent::Error { message })) if message.contains("1008") => {
+                saw_fatal_err = true;
+            }
+            Ok(Ok(VoiceEvent::Reconnecting { .. })) => {
+                saw_reconnect = true;
+            }
+            Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {}
+            _ => break,
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(saw_fatal_err, "fatal 1008 must surface VoiceEvent::Error");
+    assert!(!saw_reconnect, "fatal 1008 must NOT trigger reconnect loop");
+    assert_eq!(
+        conn_count_b.load(Ordering::Acquire),
+        1,
+        "fatal 1008 must never open a second WebSocket connection"
+    );
+    ctrl_b.shutdown().await;
+    srv_b.abort();
+}

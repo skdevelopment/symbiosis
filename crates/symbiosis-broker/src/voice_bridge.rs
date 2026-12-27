@@ -26,7 +26,8 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::live_tools::{
-    DesktopToolExecutor, DesktopToolStatus, ToolCancellationRegistry, capture_desktop_observation,
+    DesktopToolExecutor, ToolCancellationRegistry, capture_desktop_observation_for_live_stream,
+    extract_click_target_arg,
 };
 
 const GEMINI_LIVE_SYSTEM_INSTRUCTION: &str = "You are Symbiosis, a fast, helpful hands-free desktop assistant. \
@@ -396,9 +397,10 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         let speaker = Arc::clone(&self.speaker);
         let tool_executor = Arc::clone(&self.tool_executor);
         let initial_gemini_tools = controller.gemini_desktop_tools_active();
-        let initial_non_blocking = controller.gemini_non_blocking_tools_active();
         let gemini_tools_active = Arc::new(AtomicBool::new(initial_gemini_tools));
-        let gemini_non_blocking = Arc::new(AtomicBool::new(initial_non_blocking));
+        // Share the controller's live non-blocking flag so automatic conservative fallback on
+        // repeated 1011 / mid-session 1007 immediately stops sending `scheduling` in toolResponse!
+        let gemini_non_blocking = controller.gemini_non_blocking_flag();
         let tool_call_paused = controller.tool_call_pause_flag();
         let forwarder_cmd_tx = cmd_tx.clone();
         let streamer_cmd_tx = cmd_tx.clone();
@@ -433,7 +435,12 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                             {
                                 continue;
                             }
-                            let Ok(obs) = capture_desktop_observation(streamer_driver.as_ref(), true).await else {
+                            // Stream compact <= 1024px Q65 frames over Gemini Live WS while
+                            // GuiGrounder still gets crisp 1920px Q75 via capture_masked_jpeg()!
+                            let Ok(obs) =
+                                capture_desktop_observation_for_live_stream(streamer_driver.as_ref())
+                                    .await
+                            else {
                                 continue;
                             };
                             if obs.excluded_vault_active {
@@ -443,7 +450,7 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                             if last_pixel_hash.as_deref() == Some(obs.frame.signature.pixel_hash.as_str()) {
                                 continue;
                             }
-                            if let Some(jpeg) = obs.masked_jpeg
+                            if let Some(jpeg) = obs.live_stream_jpeg
                                 && !jpeg.is_empty()
                                 && !streamer_paused.load(Ordering::Acquire)
                             {
@@ -492,12 +499,42 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 }
                             }
                             Some((call_id, name, args, enqueued_epoch)) = tool_q_rx.recv() => {
+                                // Only omit `toolResponse` if the SERVER explicitly cancelled this
+                                // `call_id` via `toolCallCancellation`! For local barge-in / epoch
+                                // interrupts where the server still expects a response, ALWAYS send
+                                // a clean structured `toolResponse` so Google never hangs -> 1011!
+                                if tool_worker_cancel.is_server_cancelled(&call_id) {
+                                    tool_worker_runtime.log_session(
+                                        "INFO",
+                                        "live_tool.skipped",
+                                        &format!("id={call_id} tool={name} reason=server_cancelled"),
+                                    );
+                                    continue;
+                                }
                                 if tool_worker_cancel.is_cancelled(&call_id, enqueued_epoch) {
                                     tool_worker_runtime.log_session(
                                         "INFO",
                                         "live_tool.skipped",
-                                        &format!("id={call_id} tool={name} reason=cancelled"),
+                                        &format!("id={call_id} tool={name} reason=local_barge_in"),
                                     );
+                                    let use_scheduling =
+                                        tool_worker_non_blocking.load(Ordering::Acquire);
+                                    let resp = ToolCallResponse {
+                                        id: call_id,
+                                        name,
+                                        response: serde_json::json!({
+                                            "ok": false,
+                                            "status": "cancelled",
+                                            "reason": "Interrupted by user before execution"
+                                        }),
+                                        scheduling: use_scheduling.then(|| "WHEN_IDLE".to_owned()),
+                                    };
+                                    let _ = tool_worker_cmd_tx
+                                        .send(VoiceTaskCmd::SendToolResponse {
+                                            responses: vec![resp],
+                                            post_frame_jpeg: None,
+                                        })
+                                        .await;
                                     continue;
                                 }
                                 let outcome = tool_worker_exec
@@ -509,10 +546,8 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                         enqueued_epoch,
                                     )
                                     .await;
-                                if outcome.status == DesktopToolStatus::Cancelled
-                                    || tool_worker_cancel.is_cancelled(&call_id, enqueued_epoch)
-                                {
-                                    // Do NOT send a stale toolResponse for cancelled call IDs!
+                                if tool_worker_cancel.is_server_cancelled(&call_id) {
+                                    // Server explicitly cancelled this call ID while executing; omit toolResponse.
                                     continue;
                                 }
                                 let use_scheduling =
@@ -570,20 +605,67 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                         serde_json::from_str(&arguments_json)
                                             .unwrap_or_else(|_| serde_json::json!({}));
                                     let epoch = cancel_registry.current_epoch();
+                                    let detail = if name == "click_target" {
+                                        format!(
+                                            "id={call_id} tool={name} target=\"{}\"",
+                                            extract_click_target_arg(&args).unwrap_or("<missing>")
+                                        )
+                                    } else {
+                                        format!("id={call_id} tool={name}")
+                                    };
                                     event_runtime.log_session(
                                         "INFO",
                                         "gemini_live.tool_call",
-                                        &format!("id={call_id} tool={name}"),
+                                        &detail,
                                     );
-                                    if cancel_registry.is_cancelled(&call_id, epoch) {
+                                    if cancel_registry.is_server_cancelled(&call_id) {
                                         event_runtime.log_session(
                                             "INFO",
                                             "live_tool.skipped",
-                                            &format!("id={call_id} tool={name} reason=cancelled"),
+                                            &format!("id={call_id} tool={name} reason=server_cancelled"),
                                         );
                                     } else {
                                         let _ = tool_q_tx.send((call_id, name, args, epoch));
                                     }
+                                }
+                                Ok(VoiceEvent::WebSocketClosed {
+                                    code,
+                                    reason,
+                                    last_outbound,
+                                }) => {
+                                    event_runtime.log_session(
+                                        "WARN",
+                                        "gemini_live.ws_close",
+                                        &format!(
+                                            "code={} last_outbound={last_outbound} reason=\"{reason}\"",
+                                            code.map_or_else(
+                                                || "none".to_owned(),
+                                                |c| c.to_string()
+                                            )
+                                        ),
+                                    );
+                                }
+                                Ok(VoiceEvent::Reconnecting {
+                                    attempt,
+                                    max_attempts,
+                                    backoff_ms,
+                                    reason,
+                                    resumed_with_handle,
+                                    conservative_fallback,
+                                }) => {
+                                    event_runtime.log_session(
+                                        "INFO",
+                                        "gemini_live.reconnect",
+                                        &format!(
+                                            "attempt={attempt}/{max_attempts} backoff_ms={backoff_ms} resumed={resumed_with_handle} conservative_fallback={conservative_fallback} reason=\"{reason}\""
+                                        ),
+                                    );
+                                    event_runtime.publish_voice_state(
+                                        "reconnecting",
+                                        Some(&format!(
+                                            "Reconnecting voice ({attempt}/{max_attempts})…"
+                                        )),
+                                    );
                                 }
                                 Ok(VoiceEvent::ToolCallCancelled { ids }) => {
                                     cancel_registry.cancel_ids(&ids);
@@ -631,11 +713,11 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                             let paused = Arc::clone(&event_paused);
                                             let tx = forwarder_cmd_tx.clone();
                                             tokio::spawn(async move {
-                                                if let Ok(obs) = capture_desktop_observation(drv.as_ref(), true).await
+                                                if let Ok(obs) = capture_desktop_observation_for_live_stream(drv.as_ref()).await
                                                     && !obs.excluded_vault_active
                                                 {
                                                     exec.seed_observation(obs.clone()).await;
-                                                    if let Some(jpeg) = obs.masked_jpeg
+                                                    if let Some(jpeg) = obs.live_stream_jpeg
                                                         && !jpeg.is_empty()
                                                         && !paused.load(Ordering::Acquire)
                                                     {
@@ -1087,6 +1169,7 @@ pub async fn dispatch_voice_event_to_runtime(
 /// - `AssistantTranscript` -> streams assistant replies to UI (NEVER executed as user command!)
 /// - `Error` -> surfaces exact actionable WebSocket/mic error immediately over SSE & `/v1/voice/status`
 /// - `EmergencyStopTriggered` -> stops audio, halts broker, and calls `release_all_owned_inputs()`
+#[allow(clippy::too_many_lines)]
 pub async fn dispatch_voice_event_with_speaker(
     event: VoiceEvent,
     runtime: &BrokerRuntimeState,
@@ -1161,11 +1244,49 @@ pub async fn dispatch_voice_event_with_speaker(
                 VoiceControllerState::Listening => ("listening", Some("Listening — speak now")),
                 VoiceControllerState::Transcribing => ("hearing", Some("Transcribing…")),
                 VoiceControllerState::Speaking => ("speaking", Some("Symbiosis speaking…")),
+                VoiceControllerState::Reconnecting => {
+                    ("reconnecting", Some("Reconnecting voice session…"))
+                }
                 VoiceControllerState::Error => ("error", None),
             };
             runtime.publish_voice_state(label, detail);
         }
+        VoiceEvent::WebSocketClosed {
+            code,
+            reason,
+            last_outbound,
+        } => {
+            runtime.log_session(
+                "WARN",
+                "gemini_live.ws_close",
+                &format!(
+                    "code={} last_outbound={last_outbound} reason=\"{reason}\"",
+                    code.map_or_else(|| "none".to_owned(), |c| c.to_string())
+                ),
+            );
+        }
+        VoiceEvent::Reconnecting {
+            attempt,
+            max_attempts,
+            backoff_ms,
+            reason,
+            resumed_with_handle,
+            conservative_fallback,
+        } => {
+            runtime.log_session(
+                "INFO",
+                "gemini_live.reconnect",
+                &format!(
+                    "attempt={attempt}/{max_attempts} backoff_ms={backoff_ms} resumed={resumed_with_handle} conservative_fallback={conservative_fallback} reason=\"{reason}\""
+                ),
+            );
+            runtime.publish_voice_state(
+                "reconnecting",
+                Some(&format!("Reconnecting voice ({attempt}/{max_attempts})…")),
+            );
+        }
         VoiceEvent::Error { message } => {
+            runtime.log_session("WARN", "voice.error", &format!("error=\"{message}\""));
             runtime.publish_voice_error(&message);
         }
         VoiceEvent::ToolCall { .. }

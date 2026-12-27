@@ -33,6 +33,7 @@ export type VoicePipelineState =
   | "thinking"
   | "acting"
   | "speaking"
+  | "reconnecting"
   | "error";
 
 export interface VoiceBridgeState {
@@ -713,6 +714,7 @@ export type IslandActivityState =
   | "thinking"
   | "acting"
   | "speaking"
+  | "reconnecting"
   | "error"
   | "confirm"
   | "preempted";

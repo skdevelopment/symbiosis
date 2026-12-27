@@ -1084,3 +1084,273 @@ async fn grounder_api_get_put_persists_to_config_toml_and_hot_reloads() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn click_target_arg_aliases_error_handling_and_full_session_logging() {
+    use async_trait::async_trait;
+    use symbiosis_providers::{
+        GrounderError, GuiGrounder, GuiGroundingRequest, GuiGroundingResult,
+    };
+
+    struct AliasTestGrounder {
+        fail: bool,
+        seen_targets: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl GuiGrounder for AliasTestGrounder {
+        fn backend_name(&self) -> &'static str {
+            "mock_grounder"
+        }
+
+        async fn ground(
+            &self,
+            req: &GuiGroundingRequest<'_>,
+        ) -> Result<GuiGroundingResult, GrounderError> {
+            self.seen_targets
+                .lock()
+                .expect("lock")
+                .push(req.target_description.to_owned());
+            if self.fail {
+                return Err(GrounderError::Timeout {
+                    backend: "mock_grounder".to_owned(),
+                    timeout_ms: 4_000,
+                });
+            }
+            Ok(GuiGroundingResult {
+                x: 420,
+                y: 260,
+                normalized_x: 219,
+                normalized_y: 241,
+                confidence: 0.96,
+                backend: "mock_grounder".to_owned(),
+                latency_ms: 42.0,
+            })
+        }
+    }
+
+    let driver = Arc::new(FakeDesktop::new("win-tb", "org.mozilla.Thunderbird"));
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::Assist,
+        &FakeDesktop::default().capabilities(),
+        None,
+    ));
+
+    // 1. Canonical "target" + aliases "target_label" and "description" all resolve & execute cleanly!
+    let ok_grounder = Arc::new(AliasTestGrounder {
+        fail: false,
+        seen_targets: std::sync::Mutex::new(Vec::new()),
+    });
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime))
+        .with_grounder(ok_grounder.clone());
+
+    for (idx, args) in [
+        json!({ "target": "Write button in Thunderbird" }),
+        json!({ "target_label": "Inbox folder" }),
+        json!({ "description": "Get Messages icon" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = executor
+            .execute_tool_call(&format!("fc-alias-{idx}"), "click_target", &args)
+            .await;
+        assert_eq!(out.status, DesktopToolStatus::Executed);
+        let (resp, _) = out.into_gemini_tool_response_with_scheduling(true);
+        assert_eq!(resp.scheduling.as_deref(), Some("WHEN_IDLE"));
+        assert_eq!(resp.response["ok"], json!(true));
+    }
+    assert_eq!(
+        *ok_grounder.seen_targets.lock().expect("lock"),
+        vec![
+            "Write button in Thunderbird".to_owned(),
+            "Inbox folder".to_owned(),
+            "Get Messages icon".to_owned(),
+        ]
+    );
+
+    // 2. Missing arg returns clean structured toolResponse AND logs [grounder.error] + [live_tool.error]!
+    let missing_out = executor
+        .execute_tool_call("fc-missing", "click_target", &json!({}))
+        .await;
+    assert!(matches!(
+        missing_out.status,
+        DesktopToolStatus::Failed { .. }
+    ));
+    let (missing_resp, _) = missing_out.into_gemini_tool_response_with_scheduling(false);
+    assert!(missing_resp.scheduling.is_none());
+    assert_eq!(missing_resp.response["ok"], json!(false));
+    assert_eq!(missing_resp.response["status"], json!("grounding_failed"));
+
+    // 3. Grounder timeout returns clean structured toolResponse AND logs [grounder.error] + [live_tool.error]!
+    let fail_grounder = Arc::new(AliasTestGrounder {
+        fail: true,
+        seen_targets: std::sync::Mutex::new(Vec::new()),
+    });
+    executor.set_grounder(Some(fail_grounder));
+    let timeout_out = executor
+        .execute_tool_call(
+            "fc-timeout",
+            "click_target",
+            &json!({ "target": "Write button" }),
+        )
+        .await;
+    assert!(matches!(
+        timeout_out.status,
+        DesktopToolStatus::Failed { .. }
+    ));
+    let (timeout_resp, _) = timeout_out.into_gemini_tool_response_with_scheduling(true);
+    assert_eq!(timeout_resp.scheduling.as_deref(), Some("WHEN_IDLE"));
+    assert_eq!(timeout_resp.response["ok"], json!(false));
+    assert!(
+        timeout_resp.response["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("timed out"))
+    );
+
+    // Verify complete forensic session log coverage (NEVER silent!)
+    let logs = runtime.session_logs(50).entries;
+    assert!(
+        logs.iter().any(|l| l.stage == "grounder"),
+        "must log [grounder] on success"
+    );
+    assert!(
+        logs.iter().any(|l| l.stage == "live_tool.exec"),
+        "must log [live_tool.exec]"
+    );
+    assert!(
+        logs.iter().any(|l| l.stage == "live_tool.done"),
+        "must log [live_tool.done]"
+    );
+    assert!(
+        logs.iter().any(|l| l.stage == "grounder.error"),
+        "must log [grounder.error] on missing arg / timeout"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.stage == "live_tool.error" && l.message.contains("fc-timeout")),
+        "must log [live_tool.error] on grounder timeout"
+    );
+
+    // 4. ToolCancellationRegistry distinguishes server cancel from local barge-in!
+    let reg = ToolCancellationRegistry::new();
+    let e0 = reg.current_epoch();
+    reg.cancel_all_pending();
+    assert!(reg.is_cancelled("fc-barge", e0));
+    assert!(
+        !reg.is_server_cancelled("fc-barge"),
+        "local barge-in must NOT mark call as server-cancelled so toolResponse is never dropped"
+    );
+    reg.cancel_ids(&["fc-srv-1"]);
+    assert!(reg.is_server_cancelled("fc-srv-1"));
+}
+
+#[tokio::test]
+#[allow(clippy::items_after_statements)]
+async fn separate_resolution_compact_live_stream_vs_full_1920px_grounder_jpeg() {
+    use async_trait::async_trait;
+    use symbiosis_broker::{capture_desktop_observation_for_live_stream, extract_jpeg_dimensions};
+    use symbiosis_os::encode_rgb_to_jpeg_scaled;
+    use symbiosis_providers::{
+        GrounderError, GuiGrounder, GuiGroundingRequest, GuiGroundingResult,
+    };
+
+    // Synthesize a 1920x1080 crisp grounder JPEG and a 1024x576 compact live-stream JPEG.
+    let raw_rgb = vec![120u8; 1920 * 1080 * 3];
+    let crisp_1920 = encode_rgb_to_jpeg_scaled(&raw_rgb, 1920, 1080, 1920, 75).expect("1920 jpeg");
+    let compact_1024 =
+        encode_rgb_to_jpeg_scaled(&raw_rgb, 1920, 1080, 1024, 65).expect("1024 jpeg");
+    assert_eq!(extract_jpeg_dimensions(&crisp_1920), Some((1920, 1080)));
+    assert_eq!(extract_jpeg_dimensions(&compact_1024), Some((1024, 576)));
+    assert!(
+        compact_1024.len() < crisp_1920.len(),
+        "compact live-stream JPEG must be smaller than crisp 1920px grounder JPEG"
+    );
+
+    let driver = Arc::new(FakeDesktop::new("win-orca", "orca-ide"));
+    driver.set_monitor_bounds(Rect {
+        x: 1920,
+        y: 0,
+        width: 3440,
+        height: 1440,
+    });
+    driver.set_masked_jpeg(Some(crisp_1920.clone()));
+    driver.set_live_stream_jpeg(Some(compact_1024.clone()));
+
+    // 1. Live stream observation carries compact <= 1024px JPEG and leaves masked_jpeg empty.
+    let live_obs = capture_desktop_observation_for_live_stream(driver.as_ref())
+        .await
+        .expect("live obs");
+    assert!(live_obs.masked_jpeg.is_none());
+    let live_bytes = live_obs.live_stream_jpeg.as_ref().expect("live jpeg");
+    let (live_w, _) = extract_jpeg_dimensions(live_bytes).expect("live dims");
+    assert!(
+        live_w <= 1024,
+        "live stream frame must stay <= 1024px, got {live_w}"
+    );
+
+    // 2. GuiGrounder receives the FULL 1920px frame while Gemini Live toolResponse post_frame is <= 1024px!
+    struct ResolutionRecordingGrounder {
+        seen_dims: std::sync::Mutex<Option<(u32, u32)>>,
+    }
+
+    #[async_trait]
+    impl GuiGrounder for ResolutionRecordingGrounder {
+        fn backend_name(&self) -> &'static str {
+            "res_recorder"
+        }
+
+        async fn ground(
+            &self,
+            req: &GuiGroundingRequest<'_>,
+        ) -> Result<GuiGroundingResult, GrounderError> {
+            *self.seen_dims.lock().expect("lock") = Some((req.image_width, req.image_height));
+            Ok(GuiGroundingResult {
+                x: 2050,
+                y: 320,
+                normalized_x: 38,
+                normalized_y: 222,
+                confidence: 0.95,
+                backend: "res_recorder".to_owned(),
+                latency_ms: 15.0,
+            })
+        }
+    }
+
+    let recorder = Arc::new(ResolutionRecordingGrounder {
+        seen_dims: std::sync::Mutex::new(None),
+    });
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::Assist,
+        &FakeDesktop::default().capabilities(),
+        None,
+    ));
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime))
+        .with_grounder(recorder.clone());
+
+    // Seed executor with compact live-stream observation (just like voice_bridge.rs does!)
+    executor.seed_observation(live_obs).await;
+
+    let outcome = executor
+        .execute_tool_call(
+            "fc-res-1",
+            "click_target",
+            &json!({ "target": "Symbiosis agent in Orca left sidebar" }),
+        )
+        .await;
+    assert_eq!(outcome.status, DesktopToolStatus::Executed);
+    assert_eq!(
+        *recorder.seen_dims.lock().expect("lock"),
+        Some((1920, 1080)),
+        "GuiGrounder MUST receive full crisp 1920x1080 frame even when seeded with 1024px live obs"
+    );
+
+    let (_resp, ws_post_jpeg) = outcome.into_gemini_tool_response_with_scheduling(true);
+    let ws_post_bytes = ws_post_jpeg.expect("ws post frame");
+    let (ws_w, _) = extract_jpeg_dimensions(&ws_post_bytes).expect("ws dims");
+    assert!(
+        ws_w <= 1024,
+        "Gemini Live WS post-action frame must stay compact <= 1024px, got {ws_w}"
+    );
+}

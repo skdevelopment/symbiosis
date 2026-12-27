@@ -674,7 +674,8 @@ export function App() {
                 evt.state === "hearing" ||
                 evt.state === "speaking" ||
                 evt.state === "thinking" ||
-                evt.state === "acting"
+                evt.state === "acting" ||
+                evt.state === "reconnecting"
                   ? true
                   : evt.state === "idle" || evt.state === "error"
                     ? false
