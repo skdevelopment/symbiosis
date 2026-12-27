@@ -425,6 +425,8 @@ impl MacOsCapture {
             blackout_rects: cap.blackout_rects,
             active_window_id: cap.active_window_id,
             active_app_name: cap.active_app_name,
+            monitor_bounds: None,
+            visible_windows: Vec::new(),
         })
     }
 

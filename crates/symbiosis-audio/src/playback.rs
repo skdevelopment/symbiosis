@@ -27,9 +27,10 @@ use crate::stt::encode_wav_pcm16_mono;
 /// Default Gemini TTS model returning raw `24 kHz` mono `PCM16LE` directly over HTTPS.
 pub const DEFAULT_GEMINI_TTS_MODEL: &str = "gemini-2.5-flash-preview-tts";
 
-/// Default room-echo tail (ms) kept active after speaker audio finishes so Symbiosis's
-/// microphone does not re-ingest its own trailing room reflections.
-pub const DEFAULT_SELF_HEAR_TAIL_MS: u64 = 350;
+/// Default room-echo tail (ms) kept active after audible speaker bytes finish so Symbiosis's
+/// microphone does not re-ingest its own trailing room reflections while reopening immediately
+/// when the user speaks right after a reply (never waiting for `pw-cat` silent drain teardown).
+pub const DEFAULT_SELF_HEAR_TAIL_MS: u64 = 120;
 
 /// Trailing zero-amplitude silence (ms) written to `PipeWire` / `PulseAudio` / ALSA before closing
 /// `stdin` so the OS audio sink ring buffer fully drains the final syllables without clipping.

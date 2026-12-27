@@ -13,8 +13,9 @@
 //! - Isolated approval challenge queueing for risky `Send` / `Pay` / `Delete` / `Shell` /
 //!   `Credentials` actions (NEVER auto-executing consequential actions blindly!).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,79 @@ Rules: \
 7. NEVER claim completion if a tool failed or returned awaiting_user_approval or blocked_by_safety. \
 8. If a tool returns awaiting_user_approval, immediately call finish_task with a brief message asking the user to click Allow on screen.";
 
+/// Maximum number of sequential actions allowed inside a single `batch_actions` call.
+pub const MAX_BATCH_ACTIONS_STEPS: usize = 5;
+
+/// Reuse window for a freshly captured observation inside [`DesktopToolExecutor`] so
+/// back-to-back tool calls skip redundant pre-exec screencopy/AT-SPI walks (`< 1 ms` pre-exec).
+const PRE_EXEC_OBS_CACHE_TTL: Duration = Duration::from_millis(1_500);
+
+/// Thread-safe cancellation registry preventing cancelled Gemini Live `toolCall` IDs (or
+/// barge-in / emergency-stop invalidated calls) from executing after arrival.
+#[derive(Debug, Default)]
+pub struct ToolCancellationRegistry {
+    cancelled_ids: StdMutex<HashSet<String>>,
+    epoch: AtomicU64,
+}
+
+impl ToolCancellationRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the current cancellation epoch (snapshotted when a tool call is enqueued).
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Marks specific `toolCallCancellation` IDs as cancelled so they are skipped before
+    /// execution and between `batch_actions` sub-steps.
+    pub fn cancel_ids<S: AsRef<str>>(&self, ids: &[S]) {
+        let mut guard = self
+            .cancelled_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() > 512 {
+            guard.clear();
+        }
+        for id in ids {
+            let trimmed = id.as_ref().trim();
+            if !trimmed.is_empty() {
+                guard.insert(trimmed.to_owned());
+            }
+        }
+    }
+
+    /// Advances the cancellation epoch (called on barge-in or emergency stop), invalidating
+    /// all queued and in-flight tool calls from earlier epochs.
+    pub fn cancel_all_pending(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns `true` if `call_id` was explicitly cancelled or belongs to a superseded epoch.
+    pub fn is_cancelled(&self, call_id: &str, enqueued_epoch: u64) -> bool {
+        if self.epoch.load(Ordering::Acquire) != enqueued_epoch {
+            return true;
+        }
+        self.cancelled_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(call_id)
+    }
+}
+
+/// Normalized visible tiled/floating window bounding box on the active monitor (`0..=1000`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleWindowSummary {
+    pub app_name: String,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub focused: bool,
+}
+
 /// Normalized clickable UI element surfaced in `toolResponse` and `read_screen_elements`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiElementSummary {
@@ -71,8 +145,11 @@ pub struct DesktopObservationSnapshot {
     pub controls: Vec<ControlNode>,
     pub active_window: String,
     pub open_windows: Vec<String>,
+    /// Logical desktop bounds `(origin_x, origin_y, width, height)` of the captured monitor.
+    pub monitor_bounds: Rect,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub visible_windows: Vec<VisibleWindowSummary>,
     pub ui_elements: Vec<UiElementSummary>,
     pub masked_jpeg: Option<Vec<u8>>,
     pub excluded_vault_active: bool,
@@ -94,10 +171,29 @@ impl DesktopObservationSnapshot {
                 })
             })
             .collect();
+        let visible_wins: Vec<Value> = self
+            .visible_windows
+            .iter()
+            .map(|w| {
+                json!({
+                    "app": w.app_name,
+                    "title": w.title,
+                    "box": [w.x, w.y, w.width, w.height],
+                    "focused": w.focused,
+                })
+            })
+            .collect();
         json!({
             "active_window": self.active_window,
-            "open_windows": self.open_windows,
+            "monitor_bounds": [
+                self.monitor_bounds.x,
+                self.monitor_bounds.y,
+                self.monitor_bounds.width,
+                self.monitor_bounds.height,
+            ],
             "screen_size": [self.screen_width, self.screen_height],
+            "visible_windows": visible_wins,
+            "open_windows": self.open_windows,
             "ui_elements": elements,
             "masked_password_boxes": self.frame.blackout_rects.len(),
         })
@@ -106,9 +202,28 @@ impl DesktopObservationSnapshot {
     /// Formats a concise text summary for fast-vision multimodal prompt context.
     pub fn to_prompt_summary(&self) -> String {
         let mut out = format!(
-            "Active window: {} ({}x{}).",
-            self.active_window, self.screen_width, self.screen_height
+            "Active window: {} (monitor origin=({},{}), {}x{}).",
+            self.active_window,
+            self.monitor_bounds.x,
+            self.monitor_bounds.y,
+            self.monitor_bounds.width,
+            self.monitor_bounds.height
         );
+        if !self.visible_windows.is_empty() {
+            out.push_str("\nVisible windows on active monitor (0..1000 x,y,w,h): ");
+            let list: Vec<String> = self
+                .visible_windows
+                .iter()
+                .map(|w| {
+                    let focus_tag = if w.focused { "*" } else { "" };
+                    format!(
+                        "{}{} ({},{},{}x{})",
+                        w.app_name, focus_tag, w.x, w.y, w.width, w.height
+                    )
+                })
+                .collect();
+            out.push_str(&list.join(" | "));
+        }
         if !self.open_windows.is_empty() {
             out.push_str("\nOpen windows: ");
             out.push_str(&self.open_windows.join(" | "));
@@ -132,7 +247,7 @@ impl DesktopObservationSnapshot {
     }
 }
 
-/// Maps normalized `0..=1000` coordinates cleanly to active monitor pixel coordinates.
+/// Maps normalized `0..=1000` coordinates cleanly to local `(0..screen_w, 0..screen_h)` pixels.
 pub fn normalized_to_pixel(x_norm: i32, y_norm: i32, screen_w: u32, screen_h: u32) -> Point {
     let w = i64::from(screen_w.max(1));
     let h = i64::from(screen_h.max(1));
@@ -146,7 +261,18 @@ pub fn normalized_to_pixel(x_norm: i32, y_norm: i32, screen_w: u32, screen_h: u3
     }
 }
 
-/// Maps an active monitor pixel point to normalized `0..=1000` coordinates.
+/// Maps normalized `0..=1000` coordinates on the captured monitor into **global logical desktop
+/// pixel coordinates**, honoring multi-monitor offsets (e.g. `HDMI-A-1` at `(0, 0)` vs `DP-1`
+/// at `(1920, 0)`) and logical `HiDPI` monitor dimensions.
+pub fn normalized_to_desktop_pixel(x_norm: i32, y_norm: i32, monitor_bounds: Rect) -> Point {
+    let local = normalized_to_pixel(x_norm, y_norm, monitor_bounds.width, monitor_bounds.height);
+    Point {
+        x: monitor_bounds.x.saturating_add(local.x),
+        y: monitor_bounds.y.saturating_add(local.y),
+    }
+}
+
+/// Maps a local monitor pixel point `(0..screen_w, 0..screen_h)` to normalized `0..=1000`.
 pub fn pixel_to_normalized(pt: Point, screen_w: u32, screen_h: u32) -> (i32, i32) {
     let w = i64::from(screen_w.max(1));
     let h = i64::from(screen_h.max(1));
@@ -168,6 +294,38 @@ pub fn pixel_to_normalized(pt: Point, screen_w: u32, screen_h: u32) -> (i32, i32
     )
 }
 
+/// Maps a global logical desktop pixel point into normalized `0..=1000` coordinates on
+/// `monitor_bounds`.
+pub fn desktop_pixel_to_normalized(pt: Point, monitor_bounds: Rect) -> (i32, i32) {
+    let local = Point {
+        x: pt.x.saturating_sub(monitor_bounds.x),
+        y: pt.y.saturating_sub(monitor_bounds.y),
+    };
+    pixel_to_normalized(local, monitor_bounds.width, monitor_bounds.height)
+}
+
+fn rect_to_normalized_on_monitor(rect: Rect, monitor_bounds: Rect) -> (i32, i32, i32, i32) {
+    let (x0, y0) = desktop_pixel_to_normalized(
+        Point {
+            x: rect.x,
+            y: rect.y,
+        },
+        monitor_bounds,
+    );
+    let (x1, y1) = desktop_pixel_to_normalized(
+        Point {
+            x: rect
+                .x
+                .saturating_add(i32::try_from(rect.width).unwrap_or(i32::MAX)),
+            y: rect
+                .y
+                .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX)),
+        },
+        monitor_bounds,
+    );
+    (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+}
+
 /// Captures a fresh, privacy-redacted desktop observation snapshot (and optional masked JPEG).
 pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
     driver: &D,
@@ -178,25 +336,61 @@ pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
         .capture_frame()
         .await
         .map_err(|e| format!("capture failed: {e}"))?;
-    let controls = driver.focused_controls().await.unwrap_or_default();
-    let open_windows: Vec<String> = driver
-        .list_open_windows()
-        .await
+
+    let excluded_vault_active =
+        is_excluded_vault_window(&frame.active_app_name, &frame.active_window_id);
+
+    // Overlap controls lookup, open-window enumeration, and JPEG encoding concurrently!
+    let (controls_res, raw_open_windows, masked_jpeg) = tokio::join!(
+        driver.focused_controls(),
+        driver.list_open_windows(),
+        async {
+            if include_jpeg && !excluded_vault_active {
+                driver.capture_masked_jpeg().await.ok().flatten()
+            } else {
+                None
+            }
+        }
+    );
+    let controls = controls_res.unwrap_or_default();
+    let open_windows: Vec<String> = raw_open_windows
         .into_iter()
         .filter(|w| !is_excluded_vault_window(w, w))
         .map(|w| redactor.redact(&w).redacted_text)
         .collect();
 
-    let excluded_vault_active =
-        is_excluded_vault_window(&frame.active_app_name, &frame.active_window_id);
     let active_window = if excluded_vault_active {
         "[REDACTED PASSWORD VAULT]".to_owned()
     } else {
         redactor.redact(&frame.active_app_name).redacted_text
     };
 
-    let screen_width = frame.signature.width.max(1);
-    let screen_height = frame.signature.height.max(1);
+    let monitor_bounds = frame.effective_monitor_bounds();
+    let screen_width = monitor_bounds.width.max(1);
+    let screen_height = monitor_bounds.height.max(1);
+
+    let visible_windows: Vec<VisibleWindowSummary> = if excluded_vault_active {
+        Vec::new()
+    } else {
+        frame
+            .visible_windows
+            .iter()
+            .filter(|w| !is_excluded_vault_window(&w.app_name, &w.title))
+            .take(16)
+            .map(|w| {
+                let (x, y, width, height) = rect_to_normalized_on_monitor(w.bounds, monitor_bounds);
+                VisibleWindowSummary {
+                    app_name: redactor.redact(&w.app_name).redacted_text,
+                    title: redactor.redact(&w.title).redacted_text,
+                    x,
+                    y,
+                    width,
+                    height,
+                    focused: w.focused,
+                }
+            })
+            .collect()
+    };
 
     let ui_elements: Vec<UiElementSummary> = if excluded_vault_active {
         Vec::new()
@@ -212,7 +406,7 @@ pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
             .take(35)
             .enumerate()
             .map(|(idx, c)| {
-                let (x, y) = pixel_to_normalized(c.bounds.center(), screen_width, screen_height);
+                let (x, y) = desktop_pixel_to_normalized(c.bounds.center(), monitor_bounds);
                 UiElementSummary {
                     index: idx + 1,
                     role: format!("{:?}", c.role),
@@ -224,19 +418,15 @@ pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
             .collect()
     };
 
-    let masked_jpeg = if include_jpeg && !excluded_vault_active {
-        driver.capture_masked_jpeg().await.ok().flatten()
-    } else {
-        None
-    };
-
     Ok(DesktopObservationSnapshot {
         frame,
         controls,
         active_window,
         open_windows,
+        monitor_bounds,
         screen_width,
         screen_height,
+        visible_windows,
         ui_elements,
         masked_jpeg,
         excluded_vault_active,
@@ -257,10 +447,30 @@ pub struct DesktopToolOutcome {
 
 impl DesktopToolOutcome {
     pub fn into_gemini_tool_response(self) -> (ToolCallResponse, Option<Vec<u8>>) {
+        self.into_gemini_tool_response_with_scheduling(false)
+    }
+
+    pub fn into_gemini_tool_response_with_scheduling(
+        self,
+        non_blocking: bool,
+    ) -> (ToolCallResponse, Option<Vec<u8>>) {
+        let scheduling = if non_blocking {
+            match self.status {
+                DesktopToolStatus::AwaitingApproval { .. }
+                | DesktopToolStatus::BlockedBySafety { .. }
+                | DesktopToolStatus::Preempted { .. }
+                | DesktopToolStatus::Failed { .. } => Some("INTERRUPT".to_owned()),
+                DesktopToolStatus::Executed => Some("WHEN_IDLE".to_owned()),
+                DesktopToolStatus::Cancelled => None,
+            }
+        } else {
+            None
+        };
         let resp = ToolCallResponse {
             id: self.call_id,
             name: self.tool_name,
             response: self.response_json,
+            scheduling,
         };
         (resp, self.post_frame_jpeg)
     }
@@ -270,6 +480,7 @@ impl DesktopToolOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopToolStatus {
     Executed,
+    Cancelled,
     AwaitingApproval {
         action_id: String,
         challenge: Box<ApprovalChallenge>,
@@ -331,6 +542,7 @@ pub struct DesktopToolExecutor<D: DesktopDriver> {
     sensitive_site_guard: SensitiveSiteGuard,
     recursive_share: RecursiveShareAnalyzer,
     commit_guard: TokioMutex<CommitGuard>,
+    last_observation: TokioMutex<Option<(Instant, DesktopObservationSnapshot)>>,
     step_counter: AtomicUsize,
 }
 
@@ -343,28 +555,100 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             sensitive_site_guard: SensitiveSiteGuard::new(),
             recursive_share: RecursiveShareAnalyzer::new(),
             commit_guard: TokioMutex::new(CommitGuard::new(60_000)),
+            last_observation: TokioMutex::new(None),
             step_counter: AtomicUsize::new(0),
         }
     }
 
-    /// Resets the visible step counter (`Step 1: ...`, `Step 2: ...`) at the start of a new turn.
+    /// Resets the visible step counter (`Step 1: ...`, `Step 2: ...`) and drops any cached
+    /// pre-exec observation at the start of a new turn.
     pub fn reset_step_counter(&self) {
         self.step_counter.store(0, Ordering::Release);
+        if let Ok(mut guard) = self.last_observation.try_lock() {
+            *guard = None;
+        }
     }
 
-    /// Executes one tool call (`name`, `args_json`) through the FULL Symbiosis security stack
-    /// (`Preemption` -> `Vault Exclusion` -> `SafetyGate` -> `RecursiveShare` -> `SensitiveSite`
-    /// -> `Approval` -> `CommitGuard` -> `DesktopDriver` -> post-settle re-observation).
-    #[allow(clippy::too_many_lines)]
+    /// Seeds the fresh observation cache (for example from a proactive screen streamer capture)
+    /// so the very next tool call starts executing immediately with zero redundant pre-capture.
+    pub async fn seed_observation(&self, obs: DesktopObservationSnapshot) {
+        *self.last_observation.lock().await = Some((Instant::now(), obs));
+    }
+
+    async fn acquire_pre_exec_observation(&self) -> Result<DesktopObservationSnapshot, String> {
+        {
+            let guard = self.last_observation.lock().await;
+            if let Some((ts, ref cached)) = *guard
+                && ts.elapsed() <= PRE_EXEC_OBS_CACHE_TTL
+                && !cached.excluded_vault_active
+            {
+                let mut obs = cached.clone();
+                // Always refresh A11y password/control state (0ms cache hit on Wayland within
+                // CAPTURE_CACHE_TTL, and catches newly focused password fields immediately!).
+                if let Ok(fresh_controls) = self.driver.focused_controls().await {
+                    let pw_rects = symbiosis_os::password_blackout_rects(&fresh_controls);
+                    if !pw_rects.is_empty() {
+                        obs.frame.blackout_rects.extend(pw_rects);
+                    }
+                    obs.controls = fresh_controls;
+                }
+                return Ok(obs);
+            }
+        }
+        capture_desktop_observation(self.driver.as_ref(), false).await
+    }
+
+    async fn invalidate_observation_cache(&self) {
+        *self.last_observation.lock().await = None;
+    }
+
+    /// Executes one tool call (`name`, `args_json`) through the FULL Symbiosis security stack.
     pub async fn execute_tool_call(
         &self,
         call_id: &str,
         name: &str,
         args: &Value,
     ) -> DesktopToolOutcome {
+        self.execute_tool_call_checked(call_id, name, args, None, 0)
+            .await
+    }
+
+    /// Executes one tool call with live [`ToolCancellationRegistry`] enforcement before execution
+    /// and between `batch_actions` / compound sub-steps.
+    #[allow(clippy::too_many_lines)]
+    pub async fn execute_tool_call_checked(
+        &self,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+        cancel_registry: Option<&ToolCancellationRegistry>,
+        enqueued_epoch: u64,
+    ) -> DesktopToolOutcome {
         let started = Instant::now();
         let now_ms = unix_now_ms();
         let step_num = self.step_counter.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // 0. Check tool cancellation BEFORE doing any work or OS mutation!
+        if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
+            self.runtime.log_session(
+                "INFO",
+                "live_tool.skipped",
+                &format!("step={step_num} id={call_id} tool={name} reason=cancelled"),
+            );
+            return DesktopToolOutcome {
+                tool_name: name.to_owned(),
+                call_id: call_id.to_owned(),
+                status: DesktopToolStatus::Cancelled,
+                step_label: format!("Step {step_num}: Cancelled"),
+                response_json: json!({
+                    "ok": false,
+                    "status": "cancelled",
+                    "reason": "Tool call was cancelled before execution"
+                }),
+                post_frame_jpeg: None,
+                latency_ms: elapsed_ms(started),
+            };
+        }
 
         // 1. Check preemption / emergency stop before doing anything.
         if self.runtime.mode() == Mode::Preempted || self.driver.poll_preemption().await.is_some() {
@@ -387,12 +671,27 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             };
         }
 
+        // 1b. Handle `batch_actions` (1..=5 sequential steps in ONE round-trip!).
+        if name == "batch_actions" {
+            return self
+                .execute_batch_actions(
+                    call_id,
+                    args,
+                    step_num,
+                    started,
+                    cancel_registry,
+                    enqueued_epoch,
+                )
+                .await;
+        }
+
         // 2. Handle pure read/wait tools first without OS mutations.
         if name == "read_screen_elements" {
             let label = format!("Step {step_num}: Reading screen elements…");
             self.publish_step_progress(&label);
             return match capture_desktop_observation(self.driver.as_ref(), true).await {
                 Ok(obs) => {
+                    *self.last_observation.lock().await = Some((Instant::now(), obs.clone()));
                     let mut resp = obs.to_observation_json();
                     resp["ok"] = json!(true);
                     resp["step"] = json!(step_num);
@@ -429,6 +728,26 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             let label = format!("Step {step_num}: Waiting {wait_ms}ms for screen…");
             self.publish_step_progress(&label);
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
+                self.runtime.log_session(
+                    "INFO",
+                    "live_tool.skipped",
+                    &format!("step={step_num} id={call_id} tool={name} reason=cancelled"),
+                );
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Cancelled,
+                    step_label: format!("Step {step_num}: Cancelled"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "cancelled",
+                        "reason": "Cancelled while waiting"
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
             if self.runtime.mode() == Mode::Preempted
                 || self.driver.poll_preemption().await.is_some()
             {
@@ -450,6 +769,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             }
             return match capture_desktop_observation(self.driver.as_ref(), true).await {
                 Ok(obs) => {
+                    *self.last_observation.lock().await = Some((Instant::now(), obs.clone()));
                     let mut resp = obs.to_observation_json();
                     resp["ok"] = json!(true);
                     resp["waited_ms"] = json!(wait_ms);
@@ -478,8 +798,8 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             };
         }
 
-        // 3. Observe current desktop state for grounding + security classification.
-        let obs = match capture_desktop_observation(self.driver.as_ref(), false).await {
+        // 3. Reuse fresh observation (<1.5s from previous step) or capture on demand (<1ms cache hit!).
+        let obs = match self.acquire_pre_exec_observation().await {
             Ok(o) => o,
             Err(reason) => {
                 return DesktopToolOutcome {
@@ -495,6 +815,28 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 };
             }
         };
+
+        // Re-check cancellation right before translating/executing in case cancel arrived during capture.
+        if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
+            self.runtime.log_session(
+                "INFO",
+                "live_tool.skipped",
+                &format!("step={step_num} id={call_id} tool={name} reason=cancelled"),
+            );
+            return DesktopToolOutcome {
+                tool_name: name.to_owned(),
+                call_id: call_id.to_owned(),
+                status: DesktopToolStatus::Cancelled,
+                step_label: format!("Step {step_num}: Cancelled"),
+                response_json: json!({
+                    "ok": false,
+                    "status": "cancelled",
+                    "reason": "Tool call was cancelled before execution"
+                }),
+                post_frame_jpeg: None,
+                latency_ms: elapsed_ms(started),
+            };
+        }
 
         // 4. Translate tool call into typed Symbiosis Action(s) + human step summary.
         let plan = match translate_tool_call(name, args, &obs, step_num) {
@@ -787,9 +1129,33 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         );
 
         // 7. Execute OS input(s) with ExecutionPreemptionGuard armed STRICTLY around input!
+        self.invalidate_observation_cache().await;
         {
             let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
             for (idx, op) in plan.ops.iter().enumerate() {
+                if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
+                    let _ = self.driver.release_all_owned_inputs().await;
+                    self.runtime.log_session(
+                        "INFO",
+                        "live_tool.skipped",
+                        &format!(
+                            "step={step_num} id={call_id} tool={name} op={idx} reason=cancelled"
+                        ),
+                    );
+                    return DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Cancelled,
+                        step_label: format!("Step {step_num}: Cancelled"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "cancelled",
+                            "reason": "Cancelled mid-execution"
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
                 if self.runtime.mode() == Mode::Preempted
                     || self.driver.poll_preemption().await.is_some()
                 {
@@ -843,7 +1209,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     };
                 }
 
-                // Brief inter-op focus settle for compound tools like `open_url` (focus -> Ctrl+T -> type -> Enter).
+                // Crisp inter-op settle for compound tools like `open_url` (focus -> Ctrl+T -> type -> Enter).
                 if idx + 1 < plan.ops.len() {
                     let inter_ms = match op {
                         ToolOp::DriverAction(a)
@@ -852,21 +1218,24 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                                 ActionKind::LaunchApp | ActionKind::FocusWindow
                             ) =>
                         {
-                            200
+                            60
                         }
-                        ToolOp::DriverAction(a) if a.kind == ActionKind::KeyChord => 120,
-                        _ => 60,
+                        ToolOp::DriverAction(a) if a.kind == ActionKind::KeyChord => 60,
+                        _ => 30,
                     };
                     tokio::time::sleep(Duration::from_millis(inter_ms)).await;
                 }
             }
         }
 
-        // 8. Post-action settle (~150-250ms) and fresh screen + A11y re-observation!
+        // 8. Snappy post-action settle (40-80ms) and fresh screen + A11y re-observation!
         if plan.post_settle_ms > 0 {
             tokio::time::sleep(Duration::from_millis(plan.post_settle_ms)).await;
         }
         let post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+        if let Ok(ref fresh) = post_obs {
+            *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
+        }
 
         let primary_action = plan.ops.first().map_or_else(
             || Action {
@@ -930,6 +1299,680 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             post_frame_jpeg: post_jpeg,
             latency_ms: elapsed_ms(started),
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_batch_actions(
+        &self,
+        call_id: &str,
+        args: &Value,
+        step_num: usize,
+        started: Instant,
+        cancel_registry: Option<&ToolCancellationRegistry>,
+        enqueued_epoch: u64,
+    ) -> DesktopToolOutcome {
+        let Some(steps) = args.get("steps").and_then(Value::as_array) else {
+            return DesktopToolOutcome {
+                tool_name: "batch_actions".to_owned(),
+                call_id: call_id.to_owned(),
+                status: DesktopToolStatus::Failed {
+                    reason: "batch_actions requires non-empty steps array".to_owned(),
+                },
+                step_label: format!("Step {step_num}: Invalid batch_actions arguments"),
+                response_json: json!({
+                    "ok": false,
+                    "status": "invalid_arguments",
+                    "reason": "batch_actions requires steps array"
+                }),
+                post_frame_jpeg: None,
+                latency_ms: elapsed_ms(started),
+            };
+        };
+        if steps.is_empty() || steps.len() > MAX_BATCH_ACTIONS_STEPS {
+            let reason = format!(
+                "batch_actions accepts 1 to {MAX_BATCH_ACTIONS_STEPS} steps (got {})",
+                steps.len()
+            );
+            return DesktopToolOutcome {
+                tool_name: "batch_actions".to_owned(),
+                call_id: call_id.to_owned(),
+                status: DesktopToolStatus::Failed {
+                    reason: reason.clone(),
+                },
+                step_label: format!("Step {step_num}: Invalid batch size"),
+                response_json: json!({
+                    "ok": false,
+                    "status": "invalid_arguments",
+                    "reason": reason
+                }),
+                post_frame_jpeg: None,
+                latency_ms: elapsed_ms(started),
+            };
+        }
+
+        let mut completed: Vec<String> = Vec::with_capacity(steps.len());
+        let mut needs_obs_refresh = false;
+
+        for (idx, step_val) in steps.iter().enumerate() {
+            if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
+                let _ = self.driver.release_all_owned_inputs().await;
+                self.runtime.log_session(
+                    "INFO",
+                    "live_tool.skipped",
+                    &format!(
+                        "step={step_num} id={call_id} tool=batch_actions sub_step={idx} reason=cancelled"
+                    ),
+                );
+                return DesktopToolOutcome {
+                    tool_name: "batch_actions".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Cancelled,
+                    step_label: format!("Step {step_num}: Cancelled"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "cancelled",
+                        "completed_steps": completed,
+                        "stopped_at_step": idx,
+                        "reason": "Batch cancelled between steps"
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+            if self.runtime.mode() == Mode::Preempted
+                || self.driver.poll_preemption().await.is_some()
+            {
+                let _ = self.driver.release_all_owned_inputs().await;
+                let reason = "Preempted by user stop or hardware takeover".to_owned();
+                return DesktopToolOutcome {
+                    tool_name: "batch_actions".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Preempted {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Stopped"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "preempted",
+                        "completed_steps": completed,
+                        "stopped_at_step": idx,
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            let Some(sub_tool) = step_val
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                let reason = format!("batch_actions step {idx} missing 'tool' field");
+                return DesktopToolOutcome {
+                    tool_name: "batch_actions".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Invalid batch step"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "invalid_arguments",
+                        "completed_steps": completed,
+                        "stopped_at_step": idx,
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            };
+
+            if sub_tool == "wait_ms" {
+                let ms = step_val
+                    .get("ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(150)
+                    .clamp(50, 1_500);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                completed.push(format!("wait_ms({ms})"));
+                continue;
+            }
+
+            if !matches!(
+                sub_tool,
+                "launch_or_focus_app"
+                    | "click"
+                    | "move_mouse"
+                    | "type_text"
+                    | "press_keys"
+                    | "scroll"
+            ) {
+                let reason = format!("unsupported tool '{sub_tool}' inside batch_actions");
+                return DesktopToolOutcome {
+                    tool_name: "batch_actions".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Unsupported batch tool"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "invalid_arguments",
+                        "completed_steps": completed,
+                        "stopped_at_step": idx,
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            // If an earlier step focused/launched a new window and this step uses screen coords
+            // or typing, refresh observation so monitor_bounds + active_window are 100% accurate!
+            if needs_obs_refresh {
+                self.invalidate_observation_cache().await;
+                needs_obs_refresh = false;
+            }
+
+            let sub_call_id = format!("{call_id}-b{idx}");
+            let sub_res = self
+                .execute_single_batch_substep(
+                    &sub_call_id,
+                    sub_tool,
+                    step_val,
+                    step_num,
+                    idx,
+                    steps.len(),
+                    cancel_registry,
+                    enqueued_epoch,
+                    call_id,
+                )
+                .await;
+
+            match sub_res {
+                Ok(summary) => {
+                    if sub_tool == "launch_or_focus_app" {
+                        needs_obs_refresh = true;
+                    }
+                    completed.push(summary);
+                    if idx + 1 < steps.len() {
+                        let gap_ms = if sub_tool == "launch_or_focus_app" {
+                            60
+                        } else {
+                            45
+                        };
+                        tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+                    }
+                }
+                Err(mut halted_outcome) => {
+                    "batch_actions".clone_into(&mut halted_outcome.tool_name);
+                    call_id.clone_into(&mut halted_outcome.call_id);
+                    if let Some(obj) = halted_outcome.response_json.as_object_mut() {
+                        obj.insert("completed_steps".to_owned(), json!(completed));
+                        obj.insert("stopped_at_step".to_owned(), json!(idx));
+                    }
+                    return *halted_outcome;
+                }
+            }
+        }
+
+        // Single post-batch fresh screen + A11y observation!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+        if let Ok(ref fresh) = post_obs {
+            *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
+        }
+        let batch_label = format!("Step {step_num}: Completed {} actions", completed.len());
+        let (mut resp_json, post_jpeg) = match post_obs {
+            Ok(fresh) => {
+                let mut val = fresh.to_observation_json();
+                val["ok"] = json!(true);
+                val["step"] = json!(step_num);
+                val["summary"] = json!(batch_label);
+                val["completed_steps"] = json!(completed);
+                (val, fresh.masked_jpeg)
+            }
+            Err(_) => (
+                json!({
+                    "ok": true,
+                    "step": step_num,
+                    "summary": batch_label,
+                    "completed_steps": completed,
+                }),
+                None,
+            ),
+        };
+        resp_json["latency_ms"] = json!(elapsed_ms(started));
+        self.runtime.log_session(
+            "INFO",
+            "live_tool.done",
+            &format!(
+                "step={step_num} tool=batch_actions count={} latency_ms={} active_window=\"{}\"",
+                completed.len(),
+                elapsed_ms(started),
+                resp_json
+                    .get("active_window")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            ),
+        );
+
+        DesktopToolOutcome {
+            tool_name: "batch_actions".to_owned(),
+            call_id: call_id.to_owned(),
+            status: DesktopToolStatus::Executed,
+            step_label: batch_label,
+            response_json: resp_json,
+            post_frame_jpeg: post_jpeg,
+            latency_ms: elapsed_ms(started),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn execute_single_batch_substep(
+        &self,
+        sub_call_id: &str,
+        sub_tool: &str,
+        sub_args: &Value,
+        step_num: usize,
+        sub_idx: usize,
+        total_sub: usize,
+        cancel_registry: Option<&ToolCancellationRegistry>,
+        enqueued_epoch: u64,
+        parent_call_id: &str,
+    ) -> Result<String, Box<DesktopToolOutcome>> {
+        let started = Instant::now();
+        let now_ms = unix_now_ms();
+        let obs = self
+            .acquire_pre_exec_observation()
+            .await
+            .map_err(|reason| {
+                Box::new(DesktopToolOutcome {
+                    tool_name: sub_tool.to_owned(),
+                    call_id: sub_call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Capture unavailable"),
+                    response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                })
+            })?;
+
+        let plan = translate_tool_call(sub_tool, sub_args, &obs, step_num).map_err(|err| {
+            Box::new(match err {
+                ToolTranslationError::SecurityBlocked(reason) => {
+                    self.record_blocked_verdict(sub_call_id, &reason, now_ms);
+                    DesktopToolOutcome {
+                        tool_name: sub_tool.to_owned(),
+                        call_id: sub_call_id.to_owned(),
+                        status: DesktopToolStatus::BlockedBySafety {
+                            reason: reason.clone(),
+                        },
+                        step_label: format!("Step {step_num}: Blocked by safety"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "blocked_by_safety",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    }
+                }
+                ToolTranslationError::InvalidArgs(reason) => DesktopToolOutcome {
+                    tool_name: sub_tool.to_owned(),
+                    call_id: sub_call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Invalid batch step arguments"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "invalid_arguments",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                },
+            })
+        })?;
+
+        let safety_policy = self.runtime.safety().safety;
+        let excluded_apps = self.runtime.config().config.excluded_apps;
+
+        for step_op in &plan.ops {
+            let action = step_op.as_policy_action(&obs);
+            if let Some(target) = &action.target {
+                let target_lower = target.app_name.to_ascii_lowercase();
+                if is_excluded_vault_window(&target.app_name, target.label.as_deref().unwrap_or(""))
+                    || excluded_apps.iter().any(|ex| {
+                        !ex.trim().is_empty() && target_lower.contains(&ex.to_ascii_lowercase())
+                    })
+                {
+                    let reason = format!(
+                        "action blocked by SafetyGate: excluded privacy/vault app '{}'",
+                        target.app_name
+                    );
+                    self.record_blocked_verdict(&action.id, &reason, now_ms);
+                    return Err(Box::new(DesktopToolOutcome {
+                        tool_name: sub_tool.to_owned(),
+                        call_id: sub_call_id.to_owned(),
+                        status: DesktopToolStatus::BlockedBySafety {
+                            reason: reason.clone(),
+                        },
+                        step_label: format!("Step {step_num}: Blocked (excluded vault app)"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "blocked_by_safety",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    }));
+                }
+            }
+
+            let mut active_surfaces = Vec::new();
+            if let Some(kind) = self.recursive_share.classify_surface(
+                &obs.frame.active_app_name,
+                &obs.active_window,
+                action.target.as_ref().and_then(|t| t.domain.as_deref()),
+            ) {
+                active_surfaces.push(SharedSurface {
+                    window_id: obs.frame.active_window_id.clone(),
+                    app_name: obs.frame.active_app_name.clone(),
+                    window_title: obs.active_window.clone(),
+                    domain: action.target.as_ref().and_then(|t| t.domain.clone()),
+                    bounds: obs.monitor_bounds,
+                    kind,
+                });
+            }
+            if let RecursiveShareVerdict::Blocked { reason, .. } = self
+                .recursive_share
+                .analyze_action(&action, &active_surfaces)
+            {
+                let full_reason = format!("blocked by RecursiveShareAnalyzer: {reason}");
+                self.record_blocked_verdict(&action.id, &full_reason, now_ms);
+                return Err(Box::new(DesktopToolOutcome {
+                    tool_name: sub_tool.to_owned(),
+                    call_id: sub_call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: full_reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked (shared screen)"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": full_reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                }));
+            }
+
+            let decision = self
+                .safety_gate
+                .evaluate_with_config(&action, &safety_policy);
+            let target_sensitive = action
+                .target
+                .as_ref()
+                .map(|t| self.sensitive_site_guard.evaluate_target(t));
+            let frame_sensitive = self
+                .sensitive_site_guard
+                .evaluate(None, Some(&obs.frame.active_app_name));
+            let requires_approval = decision.requires_human_approval
+                || target_sensitive.as_ref().is_some_and(
+                    symbiosis_policy::SensitiveSiteDecision::requires_hard_confirmation,
+                )
+                || frame_sensitive.requires_hard_confirmation();
+
+            self.runtime.publish(BrokerStreamEvent::SafetyVerdict {
+                action_id: action.id.clone(),
+                risk_tier: decision.risk_tier,
+                allowed: !decision.is_blocked(),
+                requires_human_approval: requires_approval,
+                reasons: decision.reasons.clone(),
+                timestamp_ms: now_ms,
+            });
+
+            if decision.is_blocked() {
+                let reason = format!(
+                    "action blocked by L0 SafetyGate: {}",
+                    decision.reasons.join("; ")
+                );
+                self.record_replay_step(
+                    &obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "Blocked (L0 SafetyGate)",
+                    started,
+                );
+                return Err(Box::new(DesktopToolOutcome {
+                    tool_name: sub_tool.to_owned(),
+                    call_id: sub_call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked by safety"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                }));
+            }
+
+            if matches!(
+                safety_policy.mode,
+                symbiosis_protocol::ApprovalProfile::DryRun
+                    | symbiosis_protocol::ApprovalProfile::Guide
+            ) || self.runtime.mode() == Mode::Observe
+            {
+                let reason = format!(
+                    "execution paused because safety profile is {:?} (read-only/guide)",
+                    safety_policy.mode
+                );
+                return Err(Box::new(DesktopToolOutcome {
+                    tool_name: sub_tool.to_owned(),
+                    call_id: sub_call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Skipped ({:?})", safety_policy.mode),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "dry_run_only",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                }));
+            }
+
+            if requires_approval {
+                let challenge = build_tool_approval_challenge(&action, &obs.frame, now_ms);
+                let reason = if decision.reasons.is_empty() {
+                    format!("Risky action {:?} requires your confirmation", action.kind)
+                } else {
+                    decision.reasons.join("; ")
+                };
+                self.runtime
+                    .register_pending_approval(challenge.clone(), action.clone());
+                self.runtime.publish_voice_state(
+                    "idle",
+                    Some(&format!("Approval needed: {}", challenge.summary)),
+                );
+                self.record_replay_step(
+                    &obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "AwaitingApproval",
+                    started,
+                );
+                return Err(Box::new(DesktopToolOutcome {
+                    tool_name: sub_tool.to_owned(),
+                    call_id: sub_call_id.to_owned(),
+                    status: DesktopToolStatus::AwaitingApproval {
+                        action_id: action.id.clone(),
+                        challenge: Box::new(challenge),
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Waiting for your approval"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "awaiting_user_approval",
+                        "action_id": action.id,
+                        "reason": reason,
+                        "instruction": "Tell the user briefly that you are ready and ask them to click Allow on screen."
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                }));
+            }
+
+            if let Err(commit_err) = self
+                .commit_guard
+                .lock()
+                .await
+                .check_and_record(&action, now_ms)
+            {
+                let reason = format!("commit guard blocked duplicate submit: {commit_err}");
+                self.record_replay_step(
+                    &obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "Blocked (CommitGuard)",
+                    started,
+                );
+                return Err(Box::new(DesktopToolOutcome {
+                    tool_name: sub_tool.to_owned(),
+                    call_id: sub_call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked (duplicate submit)"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                }));
+            }
+        }
+
+        let label = format!("{} ({}/{})", plan.step_label, sub_idx + 1, total_sub);
+        self.publish_step_progress(&label);
+        self.runtime.log_session(
+            "INFO",
+            "live_tool.exec",
+            &format!(
+                "step={step_num} batch={}/{} tool={sub_tool} summary=\"{}\"",
+                sub_idx + 1,
+                total_sub,
+                plan.step_label
+            ),
+        );
+
+        {
+            let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
+            for (op_idx, op) in plan.ops.iter().enumerate() {
+                if cancel_registry
+                    .is_some_and(|reg| reg.is_cancelled(parent_call_id, enqueued_epoch))
+                {
+                    let _ = self.driver.release_all_owned_inputs().await;
+                    return Err(Box::new(DesktopToolOutcome {
+                        tool_name: sub_tool.to_owned(),
+                        call_id: sub_call_id.to_owned(),
+                        status: DesktopToolStatus::Cancelled,
+                        step_label: format!("Step {step_num}: Cancelled"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "cancelled",
+                            "reason": "Batch cancelled mid-step"
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    }));
+                }
+                if self.runtime.mode() == Mode::Preempted
+                    || self.driver.poll_preemption().await.is_some()
+                {
+                    let _ = self.driver.release_all_owned_inputs().await;
+                    return Err(Box::new(DesktopToolOutcome {
+                        tool_name: sub_tool.to_owned(),
+                        call_id: sub_call_id.to_owned(),
+                        status: DesktopToolStatus::Preempted {
+                            reason: "Preempted by physical user input".to_owned(),
+                        },
+                        step_label: format!("Step {step_num}: Stopped"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "preempted",
+                            "reason": "Preempted by physical user input"
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    }));
+                }
+                let exec_res = match op {
+                    ToolOp::MoveCursor { point, .. } => self.driver.move_cursor(*point).await,
+                    ToolOp::DriverAction(act) => self.driver.execute(act).await,
+                };
+                if let Err(err) = exec_res {
+                    let reason = format!("OS execution failed: {err}");
+                    let primary = op.as_policy_action(&obs);
+                    self.record_replay_step(
+                        &obs,
+                        &primary,
+                        RiskTier::Standard,
+                        &reason,
+                        "Failed",
+                        started,
+                    );
+                    return Err(Box::new(DesktopToolOutcome {
+                        tool_name: sub_tool.to_owned(),
+                        call_id: sub_call_id.to_owned(),
+                        status: DesktopToolStatus::Failed {
+                            reason: reason.clone(),
+                        },
+                        step_label: plan.step_label,
+                        response_json: json!({
+                            "ok": false,
+                            "status": "failed",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    }));
+                }
+                if op_idx + 1 < plan.ops.len() {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                }
+            }
+        }
+
+        if let Some(primary) = plan.ops.first() {
+            let act = primary.as_policy_action(&obs);
+            self.record_replay_step(
+                &obs,
+                &act,
+                RiskTier::Standard,
+                "Allowed",
+                "Executed",
+                started,
+            );
+        }
+        Ok(plan.step_label)
     }
 
     fn publish_step_progress(&self, step_label: &str) {
@@ -1253,6 +2296,12 @@ pub async fn run_fast_gemini_vision_loop<D: DesktopDriver + 'static>(
                         steps_executed,
                     };
                 }
+                DesktopToolStatus::Cancelled => {
+                    return FastVisionLoopOutcome::Preempted {
+                        reason: "Tool call cancelled".to_owned(),
+                        steps_executed,
+                    };
+                }
                 DesktopToolStatus::Failed { .. } => {
                     // Feed recoverable tool errors back to Gemini so it can adapt (e.g. click
                     // an alternate control or focus the right window).
@@ -1379,7 +2428,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label: format!("Step {step_num}: Opening {app_name}…"),
                 ops: vec![ToolOp::DriverAction(action)],
-                post_settle_ms: 250,
+                post_settle_ms: 50,
             })
         }
         "click" => {
@@ -1389,7 +2438,7 @@ fn translate_tool_call(
             let y_norm = parse_int_arg(args, "y").ok_or_else(|| {
                 ToolTranslationError::InvalidArgs("click requires integer y".to_owned())
             })?;
-            let pt = normalized_to_pixel(x_norm, y_norm, obs.screen_width, obs.screen_height);
+            let pt = normalized_to_desktop_pixel(x_norm, y_norm, obs.monitor_bounds);
             let button = args
                 .get("button")
                 .and_then(Value::as_str)
@@ -1484,7 +2533,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label,
                 ops: vec![ToolOp::DriverAction(action)],
-                post_settle_ms: 180,
+                post_settle_ms: 70,
             })
         }
         "move_mouse" => {
@@ -1494,7 +2543,7 @@ fn translate_tool_call(
             let y_norm = parse_int_arg(args, "y").ok_or_else(|| {
                 ToolTranslationError::InvalidArgs("move_mouse requires integer y".to_owned())
             })?;
-            let pt = normalized_to_pixel(x_norm, y_norm, obs.screen_width, obs.screen_height);
+            let pt = normalized_to_desktop_pixel(x_norm, y_norm, obs.monitor_bounds);
             let target = TargetRef {
                 window_id: obs.frame.active_window_id.clone(),
                 app_name: obs.frame.active_app_name.clone(),
@@ -1512,7 +2561,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label: format!("Step {step_num}: Moving cursor…"),
                 ops: vec![ToolOp::MoveCursor { point: pt, target }],
-                post_settle_ms: 100,
+                post_settle_ms: 40,
             })
         }
         "type_text" => {
@@ -1598,7 +2647,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label: format!("Step {step_num}: Typing \"{preview}\"…"),
                 ops,
-                post_settle_ms: 160,
+                post_settle_ms: 60,
             })
         }
         "press_keys" => {
@@ -1630,7 +2679,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label: format!("Step {step_num}: {friendly}…"),
                 ops: vec![ToolOp::DriverAction(action)],
-                post_settle_ms: 160,
+                post_settle_ms: 70,
             })
         }
         "scroll" => {
@@ -1651,7 +2700,7 @@ fn translate_tool_call(
                 .clamp(1, 50);
             let mut ops = Vec::new();
             if let (Some(xn), Some(yn)) = (parse_int_arg(args, "x"), parse_int_arg(args, "y")) {
-                let pt = normalized_to_pixel(xn, yn, obs.screen_width, obs.screen_height);
+                let pt = normalized_to_desktop_pixel(xn, yn, obs.monitor_bounds);
                 ops.push(ToolOp::MoveCursor {
                     point: pt,
                     target: TargetRef {
@@ -1689,7 +2738,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label: format!("Step {step_num}: Scrolling {dir}…"),
                 ops,
-                post_settle_ms: 150,
+                post_settle_ms: 60,
             })
         }
         "open_url" => {
@@ -1774,7 +2823,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label: format!("Step {step_num}: Navigating to {short_host}…"),
                 ops,
-                post_settle_ms: 250,
+                post_settle_ms: 80,
             })
         }
         other => Err(ToolTranslationError::InvalidArgs(format!(

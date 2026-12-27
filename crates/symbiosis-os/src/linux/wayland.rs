@@ -72,7 +72,7 @@ use crate::linux::atspi::AtSpiDriver;
 use crate::linux::{LinuxSessionInfo, WaylandCompositor};
 use crate::{
     A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    PreemptionMonitor, PreemptionSignal, password_blackout_rects,
+    PreemptionMonitor, PreemptionSignal, VisibleWindowBounds, password_blackout_rects,
 };
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -594,6 +594,8 @@ struct CompositorSnapshot {
     focused_monitor_name: Option<String>,
     focused_monitor_bounds: Option<Rect>,
     excluded_rects: Vec<Rect>,
+    visible_windows: Vec<VisibleWindowBounds>,
+    open_windows: Vec<String>,
     extents: Option<DesktopExtents>,
 }
 
@@ -628,14 +630,38 @@ fn query_hyprland_cursor_pos() -> Option<Point> {
     Some(Point { x, y })
 }
 
+#[derive(Debug, Clone)]
+struct ParsedHyprMonitor {
+    id: Option<i64>,
+    name: Option<String>,
+    bounds: Rect,
+    focused: bool,
+    active_workspace_id: Option<i64>,
+}
+
+fn rect_contains_pt(rect: Rect, pt: Point) -> bool {
+    let max_x = rect
+        .x
+        .saturating_add(i32::try_from(rect.width).unwrap_or(i32::MAX));
+    let max_y = rect
+        .y
+        .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX));
+    pt.x >= rect.x && pt.x < max_x && pt.y >= rect.y && pt.y < max_y
+}
+
 #[allow(clippy::too_many_lines)]
-fn query_hyprland_snapshot() -> CompositorSnapshot {
+fn parse_hyprland_snapshot_json(
+    active_raw: Option<&str>,
+    monitors_raw: Option<&str>,
+    clients_raw: Option<&str>,
+    self_pid: u32,
+) -> CompositorSnapshot {
     let mut snap = CompositorSnapshot::default();
-    let self_pid = std::process::id();
 
     let mut active_workspace_id: Option<i64> = None;
-    if let Some(raw) = hyprland_ipc_request("j/activewindow")
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    let mut active_monitor_id: Option<i64> = None;
+    if let Some(raw) = active_raw
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
     {
         if let Some(addr) = val.get("address").and_then(serde_json::Value::as_str)
             && !addr.is_empty()
@@ -654,6 +680,7 @@ fn query_hyprland_snapshot() -> CompositorSnapshot {
             .get("workspace")
             .and_then(|w| w.get("id"))
             .and_then(serde_json::Value::as_i64);
+        active_monitor_id = val.get("monitor").and_then(serde_json::Value::as_i64);
         if let (Some(at), Some(size)) = (
             val.get("at").and_then(serde_json::Value::as_array),
             val.get("size").and_then(serde_json::Value::as_array),
@@ -673,14 +700,23 @@ fn query_hyprland_snapshot() -> CompositorSnapshot {
         }
     }
 
-    if let Some(raw) = hyprland_ipc_request("j/monitors")
-        && let Ok(monitors) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    let mut chosen_monitor_ws_id = active_workspace_id;
+    if let Some(raw) = monitors_raw
+        && let Ok(monitors) = serde_json::from_str::<Vec<serde_json::Value>>(raw)
     {
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
+        let mut parsed_monitors: Vec<ParsedHyprMonitor> = Vec::with_capacity(monitors.len());
+
         for m in monitors {
+            if m.get("disabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             #[allow(clippy::cast_possible_truncation)]
             let x = m.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
             #[allow(clippy::cast_possible_truncation)]
@@ -711,26 +747,56 @@ fn query_hyprland_snapshot() -> CompositorSnapshot {
             let log_w = (phys_w / scale).round().max(1.0) as i32;
             #[allow(clippy::cast_possible_truncation)]
             let log_h = (phys_h / scale).round().max(1.0) as i32;
-            if m.get("focused")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-            {
-                snap.focused_monitor_name = m
+            let bounds = Rect {
+                x,
+                y,
+                width: u32::try_from(log_w).unwrap_or(1920),
+                height: u32::try_from(log_h).unwrap_or(1080),
+            };
+            parsed_monitors.push(ParsedHyprMonitor {
+                id: m.get("id").and_then(serde_json::Value::as_i64),
+                name: m
                     .get("name")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-                snap.focused_monitor_bounds = Some(Rect {
-                    x,
-                    y,
-                    width: u32::try_from(log_w).unwrap_or(1920),
-                    height: u32::try_from(log_h).unwrap_or(1080),
-                });
-            }
+                    .map(str::to_owned),
+                bounds,
+                focused: m
+                    .get("focused")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                active_workspace_id: m
+                    .get("activeWorkspace")
+                    .and_then(|w| w.get("id"))
+                    .and_then(serde_json::Value::as_i64),
+            });
             min_x = min_x.min(x);
             min_y = min_y.min(y);
             max_x = max_x.max(x.saturating_add(log_w));
             max_y = max_y.max(y.saturating_add(log_h));
         }
+
+        // CRITICAL MULTI-MONITOR FIX: Always capture the monitor containing the active window
+        // (matching `activewindow.monitor` ID first, then `active_window_bounds.center()`),
+        // falling back to `focused: true` only when no active window is present!
+        let chosen = active_monitor_id
+            .and_then(|aid| parsed_monitors.iter().find(|pm| pm.id == Some(aid)))
+            .or_else(|| {
+                let win_center = snap.active_window_bounds?.center();
+                parsed_monitors
+                    .iter()
+                    .find(|pm| rect_contains_pt(pm.bounds, win_center))
+            })
+            .or_else(|| parsed_monitors.iter().find(|pm| pm.focused))
+            .or_else(|| parsed_monitors.first());
+
+        if let Some(mon) = chosen {
+            snap.focused_monitor_name.clone_from(&mon.name);
+            snap.focused_monitor_bounds = Some(mon.bounds);
+            if chosen_monitor_ws_id.is_none() {
+                chosen_monitor_ws_id = mon.active_workspace_id;
+            }
+        }
+
         if min_x < max_x && min_y < max_y {
             snap.extents = Some(DesktopExtents {
                 origin_x: min_x,
@@ -741,8 +807,8 @@ fn query_hyprland_snapshot() -> CompositorSnapshot {
         }
     }
 
-    if let Some(raw) = hyprland_ipc_request("j/clients")
-        && let Ok(clients) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    if let Some(raw) = clients_raw
+        && let Ok(clients) = serde_json::from_str::<Vec<serde_json::Value>>(raw)
     {
         for c in clients {
             let mapped = c
@@ -756,15 +822,6 @@ fn query_hyprland_snapshot() -> CompositorSnapshot {
             if !mapped || hidden {
                 continue;
             }
-            if let Some(active_ws) = active_workspace_id
-                && let Some(ws) = c
-                    .get("workspace")
-                    .and_then(|w| w.get("id"))
-                    .and_then(serde_json::Value::as_i64)
-                && ws != active_ws
-            {
-                continue;
-            }
             #[allow(clippy::cast_possible_truncation)]
             let pid = c
                 .get("pid")
@@ -773,34 +830,102 @@ fn query_hyprland_snapshot() -> CompositorSnapshot {
             let class = c
                 .get("class")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+                .unwrap_or("")
+                .trim();
             let title = c
                 .get("title")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if should_exclude_window(pid, self_pid, class, title)
-                && let (Some(at), Some(size)) = (
-                    c.get("at").and_then(serde_json::Value::as_array),
-                    c.get("size").and_then(serde_json::Value::as_array),
-                )
-                && at.len() >= 2
+                .unwrap_or("")
+                .trim();
+
+            // Collect compact open-window list across workspaces (excluding vaults).
+            if !is_excluded_vault_window(class, title) && snap.open_windows.len() < 32 {
+                let ws_name = c
+                    .get("workspace")
+                    .and_then(|w| w.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let label = if !class.is_empty() && !title.is_empty() {
+                    if ws_name.is_empty() {
+                        format!("{class}: {title}")
+                    } else {
+                        format!("[ws {ws_name}] {class}: {title}")
+                    }
+                } else if !class.is_empty() {
+                    class.to_owned()
+                } else if !title.is_empty() {
+                    title.to_owned()
+                } else {
+                    String::new()
+                };
+                if !label.is_empty() {
+                    snap.open_windows.push(label);
+                }
+            }
+
+            if let Some(active_ws) = chosen_monitor_ws_id
+                && let Some(ws) = c
+                    .get("workspace")
+                    .and_then(|w| w.get("id"))
+                    .and_then(serde_json::Value::as_i64)
+                && ws != active_ws
+            {
+                continue;
+            }
+
+            let rect = if let (Some(at), Some(size)) = (
+                c.get("at").and_then(serde_json::Value::as_array),
+                c.get("size").and_then(serde_json::Value::as_array),
+            ) && at.len() >= 2
                 && size.len() >= 2
             {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let rect = Rect {
+                let r = Rect {
                     x: at[0].as_i64().unwrap_or(0) as i32,
                     y: at[1].as_i64().unwrap_or(0) as i32,
                     width: size[0].as_i64().unwrap_or(0).max(0) as u32,
                     height: size[1].as_i64().unwrap_or(0).max(0) as u32,
                 };
-                if rect.width > 0 && rect.height > 0 {
+                (r.width > 0 && r.height > 0).then_some(r)
+            } else {
+                None
+            };
+
+            if let Some(rect) = rect {
+                if should_exclude_window(pid, self_pid, class, title) {
                     snap.excluded_rects.push(rect);
+                } else if snap.visible_windows.len() < 16 {
+                    let addr = c
+                        .get("address")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let focused = !addr.is_empty()
+                        && snap.active_window_id.as_deref()
+                            == Some(format!("hypr:{addr}").as_str());
+                    snap.visible_windows.push(VisibleWindowBounds {
+                        app_name: class.to_owned(),
+                        title: title.to_owned(),
+                        bounds: rect,
+                        focused,
+                    });
                 }
             }
         }
     }
 
     snap
+}
+
+fn query_hyprland_snapshot() -> CompositorSnapshot {
+    let active_raw = hyprland_ipc_request("j/activewindow");
+    let monitors_raw = hyprland_ipc_request("j/monitors");
+    let clients_raw = hyprland_ipc_request("j/clients");
+    parse_hyprland_snapshot_json(
+        active_raw.as_deref(),
+        monitors_raw.as_deref(),
+        clients_raw.as_deref(),
+        std::process::id(),
+    )
 }
 
 fn sway_ipc_request(msg_type: u32, payload: &str) -> Option<String> {
@@ -996,24 +1121,28 @@ struct RawWaylandFrame {
     is_rgb3: bool,
     origin_x: i32,
     origin_y: i32,
+    logical_width: u32,
+    logical_height: u32,
     pixels: Vec<u8>,
 }
 
 /// Short-TTL cache of the latest masked raw frame + AT-SPI2 controls so a single turn's
-/// `capture_frame()` -> `focused_controls()` -> `capture_masked_jpeg()` performs only ONE
-/// screencopy and ONE AT-SPI2 walk instead of 2 captures + 3 AT-SPI2 walks.
+/// `capture_frame()` -> `focused_controls()` -> `capture_masked_jpeg()` -> `list_open_windows()`
+/// performs only ONE screencopy, ONE AT-SPI2 walk, and ONE compositor query.
 struct CachedWaylandCapture {
     captured_at: Instant,
     raw: RawWaylandFrame,
     controls: Vec<ControlNode>,
+    open_windows: Vec<String>,
 }
 
-/// Maximum width (px) of JPEG screenshots sent to multimodal planners (cuts encode & upload latency ~6x).
-const PLANNER_JPEG_MAX_WIDTH: u32 = 1024;
+/// Maximum width (px) of JPEG screenshots sent to multimodal planners (`1920px` keeps
+/// ultrawide `3440x1440` sidebars like Orca's left panel crisp and readable while encoding fast).
+const PLANNER_JPEG_MAX_WIDTH: u32 = 1920;
 /// JPEG quality (10..=100) for planner screenshots.
-const PLANNER_JPEG_QUALITY: u8 = 65;
+const PLANNER_JPEG_QUALITY: u8 = 75;
 /// Reuse window for raw frame + AT-SPI2 controls within a single turn (invalidated on any OS input).
-const CAPTURE_CACHE_TTL: Duration = Duration::from_millis(1_200);
+const CAPTURE_CACHE_TTL: Duration = Duration::from_millis(1_500);
 
 /// Per-output geometry tracked via `wl_output` + `zxdg_output_v1`.
 #[derive(Debug, Default, Clone)]
@@ -1604,7 +1733,8 @@ fn capture_via_wlr_screencopy(
             })
         })
         .unwrap_or(0);
-    let chosen_origin = state.output_geoms.get(chosen_idx).map_or((0, 0), |g| {
+    let chosen_geom = state.output_geoms.get(chosen_idx).cloned();
+    let chosen_origin = chosen_geom.as_ref().map_or((0, 0), |g| {
         (g.logical_x.unwrap_or(0), g.logical_y.unwrap_or(0))
     });
 
@@ -1711,6 +1841,17 @@ fn capture_via_wlr_screencopy(
         state.frame_y_invert,
     )?;
 
+    let logical_width = chosen_geom
+        .as_ref()
+        .and_then(|g| g.logical_w)
+        .filter(|&w| w > 0)
+        .unwrap_or(width);
+    let logical_height = chosen_geom
+        .as_ref()
+        .and_then(|g| g.logical_h)
+        .filter(|&h| h > 0)
+        .unwrap_or(height);
+
     Ok(RawWaylandFrame {
         width,
         height,
@@ -1718,6 +1859,8 @@ fn capture_via_wlr_screencopy(
         is_rgb3: false,
         origin_x: chosen_origin.0,
         origin_y: chosen_origin.1,
+        logical_width,
+        logical_height,
         pixels,
     })
 }
@@ -1736,7 +1879,7 @@ fn poll_fd_readable(fd: i32, timeout_ms: i32) -> bool {
 
 fn capture_via_grim(
     preferred_output_name: Option<&str>,
-    origin: (i32, i32),
+    fallback_bounds: Option<Rect>,
 ) -> Result<RawWaylandFrame, OsError> {
     let mut cmd = Command::new("grim");
     if let Some(output_name) = preferred_output_name
@@ -1759,13 +1902,19 @@ fn capture_via_grim(
         )));
     }
     let (width, height, pixels) = parse_ppm_p6(&out.stdout)?;
+    let (origin_x, origin_y, logical_width, logical_height) = fallback_bounds
+        .map_or((0, 0, width, height), |b| {
+            (b.x, b.y, b.width.max(1), b.height.max(1))
+        });
     Ok(RawWaylandFrame {
         width,
         height,
         stride: (width as usize).saturating_mul(3),
         is_rgb3: true,
-        origin_x: origin.0,
-        origin_y: origin.1,
+        origin_x,
+        origin_y,
+        logical_width,
+        logical_height,
         pixels,
     })
 }
@@ -1933,7 +2082,7 @@ fn hyprland_glide_movecursor(
     last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
 ) -> Result<(), OsError> {
     let from = query_hyprland_cursor_pos().unwrap_or(to);
-    let waypoints = compute_glide_waypoints(from, to, 8);
+    let waypoints = compute_glide_waypoints(from, to, 6);
     let mut any_ok = false;
     for (idx, step_pt) in waypoints.iter().copied().enumerate() {
         if release_channel.is_cancelled() {
@@ -1949,7 +2098,7 @@ fn hyprland_glide_movecursor(
             any_ok = true;
         }
         if idx + 1 < waypoints.len() {
-            std::thread::sleep(Duration::from_millis(9));
+            std::thread::sleep(Duration::from_millis(7));
         }
     }
     if any_ok {
@@ -2237,7 +2386,7 @@ impl PersistentWlrDevices {
         })
         .unwrap_or(point);
 
-        let waypoints = compute_glide_waypoints(start_pt, point, 8);
+        let waypoints = compute_glide_waypoints(start_pt, point, 6);
         let w = extents.width.max(1);
         let h = extents.height.max(1);
 
@@ -2261,7 +2410,7 @@ impl PersistentWlrDevices {
             vp.frame();
             if idx + 1 < waypoints.len() {
                 let _ = self.eq.flush();
-                std::thread::sleep(Duration::from_millis(9));
+                std::thread::sleep(Duration::from_millis(7));
             } else {
                 self.eq
                     .roundtrip(&mut self.state)
@@ -2269,11 +2418,11 @@ impl PersistentWlrDevices {
             }
         }
 
-        // Verify on Hyprland that the cursor actually landed near `point` (handles dual-monitor
-        // scaling or virtual-pointer rejection cleanly via Hyprland IPC movecursor fallback).
+        // Verify on Hyprland that the cursor actually landed pixel-exact near `point`
+        // (handles multi-monitor aspect/height asymmetry & HiDPI scaling cleanly).
         if compositor == WaylandCompositor::Hyprland
             && let Some(actual) = query_hyprland_cursor_pos()
-            && (actual.x.abs_diff(point.x) > 32 || actual.y.abs_diff(point.y) > 32)
+            && (actual.x.abs_diff(point.x) > 8 || actual.y.abs_diff(point.y) > 8)
         {
             preemption_gate.on_synthetic_pointer(point, unix_now_ms());
             *last_synthetic_cursor
@@ -3138,8 +3287,6 @@ impl WaylandDesktopDriver {
         OsError,
     > {
         let compositor = self.compositor;
-        let controls = self.atspi.focused_controls().await.unwrap_or_default();
-
         if !compositor.is_wlroots() {
             return Err(OsError::Unsupported(
                 "xdg-desktop-portal ScreenCast PipeWire frame reader is not implemented on non-wlroots Wayland compositors"
@@ -3147,57 +3294,78 @@ impl WaylandDesktopDriver {
             ));
         }
 
-        let (mut raw, snap) = tokio::task::spawn_blocking(move || {
+        // Overlap AT-SPI2 accessibility lookup and wlroots screencopy + Hyprland IPC concurrently!
+        let screencopy_task = tokio::task::spawn_blocking(move || {
             let snap = query_compositor_snapshot(compositor);
             let preferred_output = snap.focused_monitor_name.as_deref();
-            let fallback_origin = snap.focused_monitor_bounds.map_or((0, 0), |b| (b.x, b.y));
+            let fallback_bounds = snap.focused_monitor_bounds;
             let frame = match capture_via_wlr_screencopy(preferred_output) {
                 Ok(f) => f,
                 Err(OsError::Unsupported(_)) => {
-                    capture_via_grim(preferred_output, fallback_origin)?
+                    capture_via_grim(preferred_output, fallback_bounds)?
                 }
                 Err(err) => return Err(err),
             };
             Ok::<_, OsError>((frame, snap))
-        })
-        .await
-        .map_err(|e| OsError::Driver(format!("Wayland capture task panicked: {e}")))??;
+        });
+        let (atspi_res, capture_join_res) =
+            tokio::join!(self.atspi.focused_controls(), screencopy_task);
+        let raw_controls = atspi_res.unwrap_or_default();
+        let (mut raw, snap) = capture_join_res
+            .map_err(|e| OsError::Driver(format!("Wayland capture task panicked: {e}")))??;
 
+        // Authoritative logical bounds of the captured monitor (accounts for Hyprland multi-monitor
+        // layout offsets and HiDPI scale/transform).
+        if let Some(mon_bounds) = snap.focused_monitor_bounds {
+            raw.origin_x = mon_bounds.x;
+            raw.origin_y = mon_bounds.y;
+            raw.logical_width = mon_bounds.width.max(1);
+            raw.logical_height = mon_bounds.height.max(1);
+        }
         let origin_x = raw.origin_x;
         let origin_y = raw.origin_y;
+        let logical_w = raw.logical_width.max(1);
+        let logical_h = raw.logical_height.max(1);
 
-        // Translate window-local AT-SPI2 password rects into desktop global coordinates,
-        // then rebase to capture frame origin.
-        let mut blackout_rects: Vec<Rect> = password_blackout_rects(&controls)
+        // Translate window-local AT-SPI2 controls into global logical desktop coordinates so
+        // `ui_elements` and hit-testing align across both monitors.
+        let controls: Vec<ControlNode> = raw_controls
             .into_iter()
-            .map(|r| translate_wayland_atspi_rect(r, snap.active_window_bounds))
-            .map(|r| Rect {
-                x: r.x.saturating_sub(origin_x),
-                y: r.y.saturating_sub(origin_y),
-                width: r.width,
-                height: r.height,
+            .map(|mut c| {
+                c.bounds = translate_wayland_atspi_rect(c.bounds, snap.active_window_bounds);
+                c
             })
             .collect();
 
-        // Add self-PID and password-manager vault window exclusion blackout rectangles.
-        for excluded in &snap.excluded_rects {
-            blackout_rects.push(Rect {
-                x: excluded.x.saturating_sub(origin_x),
-                y: excluded.y.saturating_sub(origin_y),
-                width: excluded.width,
-                height: excluded.height,
-            });
-        }
+        // Global logical blackout rects (for policy hit-testing against logical desktop points).
+        let mut blackout_rects_global: Vec<Rect> = password_blackout_rects(&controls);
+        blackout_rects_global.extend(snap.excluded_rects.iter().copied());
+
+        // Convert logical desktop blackout rects into physical buffer coordinates on `raw.pixels`.
+        let scale_x = f64::from(raw.width) / f64::from(logical_w);
+        let scale_y = f64::from(raw.height) / f64::from(logical_h);
+        let blackout_rects_phys: Vec<Rect> = blackout_rects_global
+            .iter()
+            .map(|r| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Rect {
+                    x: (f64::from(r.x.saturating_sub(origin_x)) * scale_x).floor() as i32,
+                    y: (f64::from(r.y.saturating_sub(origin_y)) * scale_y).floor() as i32,
+                    width: (f64::from(r.width) * scale_x).ceil().max(1.0) as u32,
+                    height: (f64::from(r.height) * scale_y).ceil().max(1.0) as u32,
+                }
+            })
+            .collect();
 
         if raw.is_rgb3 {
-            blackout_rgb_rects(&mut raw.pixels, raw.width, raw.height, &blackout_rects);
+            blackout_rgb_rects(&mut raw.pixels, raw.width, raw.height, &blackout_rects_phys);
         } else {
             blackout_bgra_rects(
                 &mut raw.pixels,
                 raw.width,
                 raw.height,
                 raw.stride,
-                &blackout_rects,
+                &blackout_rects_phys,
             );
         }
 
@@ -3211,8 +3379,8 @@ impl WaylandDesktopDriver {
                 .desktop_extents
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ex.width = raw.width;
-            ex.height = raw.height;
+            ex.width = raw.logical_width;
+            ex.height = raw.logical_height;
         }
 
         *self
@@ -3222,9 +3390,10 @@ impl WaylandDesktopDriver {
             captured_at: Instant::now(),
             raw: raw.clone(),
             controls: controls.clone(),
+            open_windows: snap.open_windows.clone(),
         });
 
-        Ok((raw, blackout_rects, snap, controls))
+        Ok((raw, blackout_rects_global, snap, controls))
     }
 
     fn invalidate_capture_cache(&self) {
@@ -3394,6 +3563,7 @@ impl WaylandDesktopDriver {
                 if let Some(addr) = window_id.as_deref().and_then(|id| id.strip_prefix("hypr:"))
                     && hyprland_dispatch_focus_address(addr)
                 {
+                    wait_for_hyprland_focus_address(addr, Duration::from_millis(240));
                     return Ok(());
                 }
                 let sanitized: String = app
@@ -3408,6 +3578,7 @@ impl WaylandDesktopDriver {
                         match_hyprland_client_address_from_json(&clients_json, &sanitized)
                         && hyprland_dispatch_focus_address(&addr)
                     {
+                        wait_for_hyprland_focus_address(&addr, Duration::from_millis(240));
                         return Ok(());
                     }
                     return Err(OsError::Driver(format!(
@@ -3504,6 +3675,13 @@ impl CaptureDriver for WaylandDesktopDriver {
             .active_app_name
             .unwrap_or_else(|| format!("{:?}", self.compositor));
 
+        let monitor_bounds = Some(Rect {
+            x: raw.origin_x,
+            y: raw.origin_y,
+            width: raw.logical_width.max(1),
+            height: raw.logical_height.max(1),
+        });
+
         Ok(CapturedFrame {
             signature: FrameSignature {
                 epoch,
@@ -3516,6 +3694,8 @@ impl CaptureDriver for WaylandDesktopDriver {
             blackout_rects,
             active_window_id,
             active_app_name,
+            monitor_bounds,
+            visible_windows: snap.visible_windows,
         })
     }
 
@@ -3582,6 +3762,21 @@ impl A11yDriver for WaylandDesktopDriver {
     }
 
     async fn list_open_windows(&self) -> Vec<String> {
+        let cached = {
+            let guard = self
+                .last_raw_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|c| {
+                    c.captured_at.elapsed() <= CAPTURE_CACHE_TTL && !c.open_windows.is_empty()
+                })
+                .map(|c| c.open_windows.clone())
+        };
+        if let Some(windows) = cached {
+            return windows;
+        }
         let compositor = self.compositor;
         tokio::task::spawn_blocking(move || list_wayland_open_windows(compositor))
             .await
@@ -4069,6 +4264,31 @@ fn hyprland_dispatch_focus_address(addr: &str) -> bool {
     hyprland_dispatch_focus_selector(&format!("address:{trimmed}"))
 }
 
+/// Polls Hyprland `j/activewindow` in crisp `20 ms` increments up to `timeout` and returns
+/// immediately as soon as focus lands on `target_addr` (instead of blindly sleeping `250 ms`).
+fn wait_for_hyprland_focus_address(target_addr: &str, timeout: Duration) {
+    let normalized = target_addr.trim();
+    if normalized.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(raw) = hyprland_ipc_request("j/activewindow")
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && val
+                .get("address")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case(normalized))
+        {
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
 fn hyprland_dispatch_focus_selector(selector: &str) -> bool {
     // Reject quotes/newlines so the selector cannot escape the Lua string literal.
     if selector.is_empty()
@@ -4233,9 +4453,113 @@ mod tests {
         );
 
         // Smooth glide waypoints interpolate smoothly and end strictly at destination.
-        let pts = compute_glide_waypoints(Point { x: 100, y: 100 }, Point { x: 500, y: 300 }, 8);
-        assert_eq!(pts.len(), 8);
+        let pts = compute_glide_waypoints(Point { x: 100, y: 100 }, Point { x: 500, y: 300 }, 6);
+        assert_eq!(pts.len(), 6);
         assert_eq!(pts.last().copied(), Some(Point { x: 500, y: 300 }));
         assert!(pts[0].x > 100 && pts[0].x < 500);
+    }
+
+    #[test]
+    fn hyprland_snapshot_selects_active_window_monitor_with_offset_and_scale() {
+        // Dual-monitor setup: Monitor 0 (HDMI-A-1) at (0,0) 1920x1080 scale=1,
+        // Monitor 1 (DP-1) at (1920,0) 3440x1440 scale=1 (focused: true),
+        // AND active window is on Monitor 0 (Brave) -> MUST select HDMI-A-1!
+        let monitors_dual = r#"[
+            {"id":0,"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":0,"focused":false,"activeWorkspace":{"id":1}},
+            {"id":1,"name":"DP-1","x":1920,"y":0,"width":3440,"height":1440,"scale":1.0,"transform":0,"focused":true,"activeWorkspace":{"id":11}}
+        ]"#;
+        let active_mon0 = r#"{"address":"0xabc","class":"brave-browser","monitor":0,"workspace":{"id":1},"at":[12,38],"size":[1896,1030]}"#;
+        let clients = r#"[
+            {"address":"0xabc","mapped":true,"hidden":false,"pid":100,"class":"brave-browser","title":"Uber Eats","workspace":{"id":1,"name":"1"},"at":[12,38],"size":[1896,1030]},
+            {"address":"0xdef","mapped":true,"hidden":false,"pid":200,"class":"orca-ide","title":"Orca","workspace":{"id":11,"name":"11"},"at":[1932,38],"size":[1622,1390]},
+            {"address":"0x999","mapped":true,"hidden":false,"pid":300,"class":"org.mozilla.Thunderbird","title":"Inbox","workspace":{"id":11,"name":"11"},"at":[4223,38],"size":[1125,1390]}
+        ]"#;
+
+        let snap0 = parse_hyprland_snapshot_json(
+            Some(active_mon0),
+            Some(monitors_dual),
+            Some(clients),
+            9999,
+        );
+        assert_eq!(snap0.focused_monitor_name.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(
+            snap0.focused_monitor_bounds,
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
+        );
+        assert_eq!(
+            snap0.extents,
+            Some(DesktopExtents {
+                origin_x: 0,
+                origin_y: 0,
+                width: 5360,
+                height: 1440
+            })
+        );
+
+        // Now active window is Thunderbird on Monitor 1 (DP-1) -> MUST capture DP-1 (1920,0 3440x1440)
+        // and include visible tiled windows on workspace 11!
+        let active_mon1 = r#"{"address":"0x999","class":"org.mozilla.Thunderbird","monitor":1,"workspace":{"id":11},"at":[4223,38],"size":[1125,1390]}"#;
+        let snap1 = parse_hyprland_snapshot_json(
+            Some(active_mon1),
+            Some(monitors_dual),
+            Some(clients),
+            9999,
+        );
+        assert_eq!(snap1.focused_monitor_name.as_deref(), Some("DP-1"));
+        assert_eq!(
+            snap1.focused_monitor_bounds,
+            Some(Rect {
+                x: 1920,
+                y: 0,
+                width: 3440,
+                height: 1440
+            })
+        );
+        assert_eq!(snap1.visible_windows.len(), 2);
+        assert!(
+            snap1
+                .visible_windows
+                .iter()
+                .any(|w| w.app_name == "orca-ide")
+        );
+        assert!(
+            snap1
+                .visible_windows
+                .iter()
+                .any(|w| w.app_name == "org.mozilla.Thunderbird" && w.focused)
+        );
+
+        // HiDPI Monitor 1 at (3440, 0) with physical 3840x2160 at scale 1.5 -> logical 2560x1440!
+        let monitors_hidpi = r#"[
+            {"id":0,"name":"DP-1","x":0,"y":0,"width":3440,"height":1440,"scale":1.0,"transform":0,"focused":false,"activeWorkspace":{"id":1}},
+            {"id":1,"name":"DP-2","x":3440,"y":0,"width":3840,"height":2160,"scale":1.5,"transform":0,"focused":true,"activeWorkspace":{"id":2}}
+        ]"#;
+        let active_hidpi = r#"{"address":"0x777","class":"discord","monitor":1,"workspace":{"id":2},"at":[3500,40],"size":[1200,1000]}"#;
+        let snap_hi =
+            parse_hyprland_snapshot_json(Some(active_hidpi), Some(monitors_hidpi), None, 9999);
+        assert_eq!(snap_hi.focused_monitor_name.as_deref(), Some("DP-2"));
+        assert_eq!(
+            snap_hi.focused_monitor_bounds,
+            Some(Rect {
+                x: 3440,
+                y: 0,
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert_eq!(
+            snap_hi.extents,
+            Some(DesktopExtents {
+                origin_x: 0,
+                origin_y: 0,
+                width: 6000,
+                height: 1440
+            })
+        );
     }
 }

@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use symbiosis_protocol::{Action, ControlNode, FrameSignature, Point};
+use symbiosis_protocol::{Action, ControlNode, FrameSignature, Point, Rect};
 
 use crate::{
     A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    OsTarget, PreemptionMonitor, PreemptionSignal, SecretStore, password_blackout_rects,
+    OsTarget, PreemptionMonitor, PreemptionSignal, SecretStore, VisibleWindowBounds,
+    password_blackout_rects,
 };
 
 #[derive(Debug)]
@@ -14,6 +15,8 @@ struct FakeState {
     epoch: u64,
     active_window_id: String,
     active_app_name: String,
+    monitor_bounds: Option<Rect>,
+    visible_windows: Vec<VisibleWindowBounds>,
     controls: Vec<ControlNode>,
     executed_actions: Vec<Action>,
     cursor: Point,
@@ -41,6 +44,8 @@ impl FakeDesktop {
                 epoch: 0,
                 active_window_id: window_id.into(),
                 active_app_name: app_name.into(),
+                monitor_bounds: None,
+                visible_windows: Vec::new(),
                 controls: Vec::new(),
                 executed_actions: Vec::new(),
                 cursor: Point { x: 0, y: 0 },
@@ -54,6 +59,22 @@ impl FakeDesktop {
     pub fn set_controls(&self, controls: Vec<ControlNode>) {
         let mut guard = self.state.lock().expect("lock fake state");
         guard.controls = controls;
+    }
+
+    pub fn set_monitor_bounds(&self, bounds: Rect) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.monitor_bounds = Some(bounds);
+    }
+
+    pub fn set_visible_windows(&self, windows: Vec<VisibleWindowBounds>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.visible_windows = windows;
+    }
+
+    pub fn set_active_window(&self, window_id: impl Into<String>, app_name: impl Into<String>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.active_window_id = window_id.into();
+        guard.active_app_name = app_name.into();
     }
 
     pub fn inject_preemption(&self, signal: PreemptionSignal) {
@@ -84,11 +105,13 @@ impl CaptureDriver for FakeDesktop {
         let mut guard = self.state.lock().expect("lock fake state");
         guard.epoch += 1;
         let blackout_rects = password_blackout_rects(&guard.controls);
+        let width = guard.monitor_bounds.map_or(1920, |b| b.width.max(1));
+        let height = guard.monitor_bounds.map_or(1080, |b| b.height.max(1));
         Ok(CapturedFrame {
             signature: FrameSignature {
                 epoch: guard.epoch,
-                width: 1920,
-                height: 1080,
+                width,
+                height,
                 pixel_hash: format!("fake-epoch-{}", guard.epoch),
                 dirty_rects: vec![],
                 captured_at_ms: guard.epoch * 100,
@@ -96,6 +119,8 @@ impl CaptureDriver for FakeDesktop {
             blackout_rects,
             active_window_id: guard.active_window_id.clone(),
             active_app_name: guard.active_app_name.clone(),
+            monitor_bounds: guard.monitor_bounds,
+            visible_windows: guard.visible_windows.clone(),
         })
     }
 }

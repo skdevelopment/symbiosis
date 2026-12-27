@@ -445,13 +445,14 @@ impl SubprocessCaptureCommand {
         }
     }
 
-    /// Builds a `parec` raw mono `PCM16LE` capture command.
+    /// Builds a `parec` raw mono `PCM16LE` capture command with crisp `20 ms` latency.
     pub fn parec(sample_rate: u32, input_device: Option<&str>) -> Self {
         let mut args = vec![
             "--format=s16le".to_owned(),
             format!("--rate={sample_rate}"),
             "--channels=1".to_owned(),
             "--raw".to_owned(),
+            format!("--latency-msec={FRAME_DURATION_MS}"),
         ];
         if let Some(dev) = input_device.map(str::trim).filter(|s| !s.is_empty()) {
             args.push("-d".to_owned());

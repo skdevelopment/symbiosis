@@ -502,3 +502,393 @@ async fn live_broker_port_47792_fast_vision_multi_step_command() {
     broker_task.abort();
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+#[ignore = "requires live Hyprland dual-monitor session and GEMINI_API_KEY"]
+#[allow(clippy::too_many_lines)]
+async fn live_item275_dual_monitor_gemini_non_blocking_latency_and_port_47793() {
+    use symbiosis_api::{BrokerRuntimeState, UpdateSafetyRequest};
+    use symbiosis_audio::{
+        DEFAULT_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport, RealtimeEvent,
+        SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION,
+    };
+    use symbiosis_broker::{
+        DesktopToolExecutor, DesktopToolStatus, LiveBrokerOptions, ToolCancellationRegistry,
+        run_live_broker,
+    };
+    use symbiosis_os::{DesktopDriver, SecretStore, create_native_secret_store};
+    use symbiosis_protocol::ApprovalProfile;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn query_active_window_addr() -> Option<String> {
+        let out = std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+            .ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        val.get("address")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }
+
+    async fn req47793(
+        port: u16,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> String {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let payload = body.unwrap_or("");
+        let r = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        sock.write_all(r.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf)
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned())
+    }
+
+    let orig_cursor = query_hyprctl_cursor();
+    let orig_win_addr = query_active_window_addr();
+
+    let driver = Arc::new(create_native_driver().expect("connect native Wayland driver"));
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+        &driver.capabilities(),
+        None,
+    ));
+    let _ = runtime.update_safety(UpdateSafetyRequest {
+        mode: Some(ApprovalProfile::HandsFreeAuto),
+        ..UpdateSafetyRequest::default()
+    });
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // 1. Live Capture + 1920px Q75 JPEG benchmark
+    let t_cap = Instant::now();
+    let frame = driver.capture_frame().await.expect("capture_frame");
+    let cap_ms = t_cap.elapsed().as_millis();
+    let t_jpeg = Instant::now();
+    let jpeg = driver
+        .capture_masked_jpeg()
+        .await
+        .expect("capture_masked_jpeg")
+        .expect("some jpeg");
+    let jpeg_ms = t_jpeg.elapsed().as_millis();
+    let jpeg_len_u32 = u32::try_from(jpeg.len()).unwrap_or(u32::MAX);
+    println!(
+        "ITEM275_CAPTURE: size={}x{} monitor_bounds={:?} visible_windows={} cap_ms={cap_ms} jpeg_ms={jpeg_ms} jpeg_kb={:.1}",
+        frame.signature.width,
+        frame.signature.height,
+        frame.monitor_bounds,
+        frame.visible_windows.len(),
+        f64::from(jpeg_len_u32) / 1024.0
+    );
+
+    // 2. Dual-monitor normalized coordinate proof on Monitor 0 (HDMI-A-1) and Monitor 1 (DP-1)
+    let launch_brave = executor
+        .execute_tool_call(
+            "dual-focus-m0",
+            "launch_or_focus_app",
+            &serde_json::json!({ "app_name": "Brave" }),
+        )
+        .await;
+    println!(
+        "ITEM275_DUAL_M0_FOCUS: status={:?} latency_ms={} bounds={}",
+        launch_brave.status, launch_brave.latency_ms, launch_brave.response_json["monitor_bounds"]
+    );
+    let move_m0 = executor
+        .execute_tool_call(
+            "dual-move-m0",
+            "move_mouse",
+            &serde_json::json!({ "x": 500, "y": 500 }),
+        )
+        .await;
+    let pos_m0 = query_hyprctl_cursor().expect("cursorpos m0");
+    println!(
+        "ITEM275_DUAL_M0_MOVE: norm=(500,500) landed=({},{}) latency_ms={}",
+        pos_m0.x, pos_m0.y, move_m0.latency_ms
+    );
+    assert!(
+        pos_m0.x < 1920 && pos_m0.x.abs_diff(960) <= 20 && pos_m0.y.abs_diff(540) <= 20,
+        "Monitor 0 (500,500) MUST land on HDMI-A-1 (~960,540), landed at {pos_m0:?}"
+    );
+
+    let launch_orca = executor
+        .execute_tool_call(
+            "dual-focus-m1",
+            "launch_or_focus_app",
+            &serde_json::json!({ "app_name": "orca-ide" }),
+        )
+        .await;
+    println!(
+        "ITEM275_DUAL_M1_FOCUS: status={:?} latency_ms={} bounds={}",
+        launch_orca.status, launch_orca.latency_ms, launch_orca.response_json["monitor_bounds"]
+    );
+    let move_m1_tb = executor
+        .execute_tool_call(
+            "dual-move-m1-700",
+            "move_mouse",
+            &serde_json::json!({ "x": 700, "y": 700 }),
+        )
+        .await;
+    let pos_m1_tb = query_hyprctl_cursor().expect("cursorpos m1 700");
+    println!(
+        "ITEM275_DUAL_M1_MOVE_700: norm=(700,700) landed=({},{}) latency_ms={}",
+        pos_m1_tb.x, pos_m1_tb.y, move_m1_tb.latency_ms
+    );
+    assert!(
+        pos_m1_tb.x >= 4300 && pos_m1_tb.x <= 4350 && pos_m1_tb.y.abs_diff(1007) <= 20,
+        "Monitor 1 (700,700) MUST land at ~(4327,1007) on DP-1 (NOT 2408!), landed at {pos_m1_tb:?}"
+    );
+
+    let move_m1_side = executor
+        .execute_tool_call(
+            "dual-move-m1-sidebar",
+            "move_mouse",
+            &serde_json::json!({ "x": 40, "y": 500 }),
+        )
+        .await;
+    let pos_m1_side = query_hyprctl_cursor().expect("cursorpos m1 sidebar");
+    println!(
+        "ITEM275_DUAL_M1_SIDEBAR: norm=(40,500) landed=({},{}) latency_ms={}",
+        pos_m1_side.x, pos_m1_side.y, move_m1_side.latency_ms
+    );
+    assert!(
+        pos_m1_side.x >= 1932 && pos_m1_side.x <= 2180,
+        "Monitor 1 (40,500) MUST land on Orca left sidebar on DP-1 (NOT HDMI-A-1!), landed at {pos_m1_side:?}"
+    );
+
+    // 3. Verify batch_actions + cancelled-tool skip on live driver
+    let batch_res = executor
+        .execute_tool_call(
+            "live-batch-1",
+            "batch_actions",
+            &serde_json::json!({
+                "steps": [
+                    { "tool": "move_mouse", "x": 500, "y": 500 },
+                    { "tool": "wait_ms", "ms": 50 }
+                ]
+            }),
+        )
+        .await;
+    println!(
+        "ITEM275_BATCH: status={:?} latency_ms={} completed={}",
+        batch_res.status, batch_res.latency_ms, batch_res.response_json["completed_steps"]
+    );
+    assert_eq!(batch_res.status, DesktopToolStatus::Executed);
+
+    let cancel_reg = ToolCancellationRegistry::new();
+    let ep = cancel_reg.current_epoch();
+    cancel_reg.cancel_ids(&["function-call-4532015112830366"]);
+    let skipped_outcome = executor
+        .execute_tool_call_checked(
+            "function-call-4532015112830366",
+            "open_url",
+            &serde_json::json!({ "url": "https://example.com" }),
+            Some(&cancel_reg),
+            ep,
+        )
+        .await;
+    assert_eq!(skipped_outcome.status, DesktopToolStatus::Cancelled);
+    let logs = runtime.session_logs(20).entries;
+    let skipped_line = logs
+        .iter()
+        .find(|e| e.stage == "live_tool.skipped")
+        .expect("live_tool.skipped log entry");
+    println!(
+        "ITEM275_CANCEL_LOG: [{}] {}",
+        skipped_line.stage, skipped_line.message
+    );
+    assert!(
+        skipped_line
+            .message
+            .contains("function-call-4532015112830366"),
+        "function-call ID must NOT be false-positive redacted as card: {}",
+        skipped_line.message
+    );
+
+    // Restore cursor & focus cleanly before cloud WS tests
+    if let Some(addr) = orig_win_addr {
+        let _ = std::process::Command::new("hyprctl")
+            .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+            .output();
+    }
+    if let Some(pt) = orig_cursor {
+        let _ = driver.move_cursor(pt).await;
+    }
+
+    // 4. LIVE Gemini Live WebSocket Probe: test NON_BLOCKING + thinkingBudget=128 vs 0 + fast VAD
+    let mut api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if api_key.is_none()
+        && let Ok(store) = create_native_secret_store()
+    {
+        for key_name in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+            if let Ok(val) = store.get_secret(key_name).await
+                && !val.trim().is_empty()
+            {
+                api_key = Some(val.trim().to_owned());
+                break;
+            }
+        }
+    }
+    let api_key = api_key.expect("GEMINI_API_KEY or SecretStore key required");
+    let url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+    for (label, non_blocking, budget) in [
+        ("NON_BLOCKING_tb128", true, Some(128)),
+        ("NON_BLOCKING_tb0", true, Some(0)),
+    ] {
+        let cfg = GeminiLiveConfig::new(url, DEFAULT_GEMINI_LIVE_MODEL)
+            .with_api_key(api_key.clone())
+            .with_system_instruction(SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION)
+            .with_desktop_tools(true)
+            .with_non_blocking_tools(non_blocking)
+            .with_thinking_budget(budget)
+            .with_automatic_activity_detection(true);
+
+        let t_setup = Instant::now();
+        let mut transport = GeminiLiveTransport::connect(cfg)
+            .await
+            .expect("connect Gemini Live WS");
+        match transport.verify_setup(Duration::from_secs(10)).await {
+            Ok(()) => {
+                println!(
+                    "ITEM275_GEMINI[{label}]: setupComplete=OK ms={}",
+                    t_setup.elapsed().as_millis()
+                );
+            }
+            Err(err) => {
+                println!("ITEM275_GEMINI[{label}]: setupComplete=REJECTED err={err}");
+                continue;
+            }
+        }
+
+        let _ = transport.send_video_frame("image/jpeg", &jpeg).await;
+        let t_turn = Instant::now();
+        transport
+            .send_client_text("Read the screen elements and tell me what app is active.")
+            .await
+            .expect("send prompt");
+
+        let mut first_audio_ms: Option<u128> = None;
+        let mut first_tool_ms: Option<u128> = None;
+        let mut audio_bytes = 0usize;
+        let mut spoken = String::new();
+        let mut tool_calls = 0usize;
+        let mut ws_error: Option<String> = None;
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_secs(10), transport.next_event()).await
+            else {
+                break;
+            };
+            match ev {
+                RealtimeEvent::AudioDelta { pcm16_le, .. } => {
+                    if first_audio_ms.is_none() {
+                        first_audio_ms = Some(t_turn.elapsed().as_millis());
+                    }
+                    audio_bytes += pcm16_le.len();
+                }
+                RealtimeEvent::TranscriptDelta { text, role, .. } if role != "user" => {
+                    spoken.push_str(&text);
+                }
+                RealtimeEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments_json,
+                } => {
+                    if first_tool_ms.is_none() {
+                        first_tool_ms = Some(t_turn.elapsed().as_millis());
+                    }
+                    tool_calls += 1;
+                    let args: serde_json::Value = serde_json::from_str(&arguments_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let out = executor.execute_tool_call(&call_id, &name, &args).await;
+                    let (resp, _) = out.into_gemini_tool_response_with_scheduling(non_blocking);
+                    if let Err(err) = transport.send_tool_response(vec![resp]).await {
+                        ws_error = Some(err.to_string());
+                        break;
+                    }
+                }
+                RealtimeEvent::TurnComplete => {
+                    if audio_bytes > 0 || tool_calls > 0 {
+                        break;
+                    }
+                }
+                RealtimeEvent::Error { message } => {
+                    ws_error = Some(message);
+                    break;
+                }
+                RealtimeEvent::Closed => break,
+                _ => {}
+            }
+        }
+        let _ = transport.close().await;
+        println!(
+            "ITEM275_GEMINI[{label}]: first_audio_ms={first_audio_ms:?} first_tool_ms={first_tool_ms:?} tool_calls={tool_calls} audio_bytes={audio_bytes} ws_error={ws_error:?} spoken=\"{}\"",
+            spoken.trim()
+        );
+        assert!(
+            ws_error.is_none(),
+            "Gemini Live {label} MUST have 0 WS errors, got {ws_error:?}"
+        );
+    }
+
+    // 5. Ephemeral broker on port 47793: verify /v1/safety round-trip for all 3 Control Levels
+    let temp_root =
+        std::env::temp_dir().join(format!("symbiosis-live-47793-{}", uuid::Uuid::new_v4()));
+    let token = "live-probe-47793-token".to_owned();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<u16>();
+    let opts = LiveBrokerOptions {
+        bind_port: 47793,
+        mode_override: None,
+        safety_profile_override: Some(ApprovalProfile::HandsFreeAuto),
+        bearer_token: Some(symbiosis_policy::SecretString::new(token.clone())),
+        config_dir: Some(temp_root.join("config")),
+        bridge_path: Some(temp_root.join("bridge.json")),
+        fake_desktop: true,
+        spawn_supervisor: false,
+    };
+    let broker_task = tokio::spawn(async move {
+        let mut tx = Some(ready_tx);
+        let _ = run_live_broker(opts, |info| {
+            if let Some(ch) = tx.take() {
+                let _ = ch.send(info.addr.port());
+            }
+        })
+        .await;
+    });
+    let port = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("broker 47793 ready")
+        .expect("port");
+    assert_eq!(port, 47793);
+
+    for (send_mode, expect_safety_mode, expect_runtime) in [
+        ("hands_free_auto", "hands_free_auto", "assist"),
+        ("confirm_risky", "confirm_risky", "confirm_risky"),
+        ("guide", "guide", "observe"),
+    ] {
+        let body = serde_json::json!({ "mode": send_mode }).to_string();
+        let resp = req47793(port, &token, "PUT", "/v1/safety", Some(&body)).await;
+        let val: serde_json::Value = serde_json::from_str(&resp).expect("safety json");
+        println!("ITEM275_47793_SAFETY[{send_mode}]: {val}");
+        assert_eq!(val["safety"]["mode"], serde_json::json!(expect_safety_mode));
+        assert_eq!(val["runtime_mode"], serde_json::json!(expect_runtime));
+    }
+
+    broker_task.abort();
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

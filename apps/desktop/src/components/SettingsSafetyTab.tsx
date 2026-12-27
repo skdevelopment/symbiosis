@@ -58,10 +58,11 @@ export function SettingsSafetyTab({
             variant="outline"
             size="sm"
             spacing={0}
+            aria-label="Control Level"
             value={[activeMode]}
             onValueChange={(vals) => {
               const next = vals[0] as OperatingMode | undefined;
-              if (next) void patch({ mode: next });
+              if (next && next !== activeMode) void patch({ mode: next });
             }}
             className="grid w-full grid-cols-2 sm:grid-cols-4"
           >

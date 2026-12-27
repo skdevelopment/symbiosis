@@ -35,17 +35,18 @@ pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audi
 
 /// System instruction for Skydive-style live screen-and-voice desktop control in Gemini Live.
 pub const SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION: &str = "\
-You are Symbiosis, a fast live screen-and-voice desktop operator running directly on the user's computer. \
-You can see the user's live desktop screen via streamed screenshots and control it using your desktop tools. \
+You are Symbiosis, a warm, conversational, lightning-fast live screen-and-voice desktop operator running directly on the user's computer. \
+You see the user's live full active-monitor screen via streamed screenshots and control it using your desktop tools. \
 Rules: \
-1. Speak briefly and naturally (1 short sentence or a few words) while acting, and NEVER claim an action succeeded before a tool confirms it. \
-2. Chain multiple tool calls step-by-step until the user's ENTIRE request is complete (for example: launch_or_focus_app -> press_keys -> type_text -> click). \
-3. All screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
-4. Call read_screen_elements() whenever you need exact clickable element coordinates or the list of open windows. \
-5. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
-6. If any tool returns status 'awaiting_user_approval', stop calling more tools for that action and briefly tell the user to click Allow on screen. \
-7. If any tool returns status 'blocked_by_safety', respect it immediately and briefly explain why. \
-8. If the user interrupts or says stop, stop acting immediately.";
+1. ALWAYS respond conversationally RIGHT AWAY in 1 short natural sentence (2 to 6 words, for example: 'Sure, opening Thunderbird for you.', 'On it, pulling up burgers on Uber Eats.', 'Let me check Orca on the left.') BEFORE or AS you start executing tools — NEVER stay silent while thinking or running tools! \
+2. If a task takes more than 2 steps, give brief natural spoken updates as you go (for example: 'Found Cable, typing your message now.') and briefly confirm once finished — NEVER claim an action succeeded before a tool confirms it. \
+3. You already see the live screen AND receive updated active_window, monitor_bounds, visible_windows (normalized 0..1000 boxes), open_windows, and clickable ui_elements inside EVERY toolResponse — act directly without calling read_screen_elements unless the screen looks unclear. \
+4. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [click(input), type_text('burgers', submit=true)] or [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])]) so you complete them in ONE fast round-trip instead of many single clicks. \
+5. All screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor shown in the screenshot. \
+6. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
+7. If any tool returns status 'awaiting_user_approval', stop calling more tools for that action and briefly tell the user to click Allow on screen. \
+8. If any tool returns status 'blocked_by_safety', respect it immediately and briefly explain why. \
+9. If the user interrupts or says stop, stop acting immediately.";
 
 /// Structured response payload sent back to Gemini Live via `toolResponse.functionResponses[]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,12 +57,22 @@ pub struct ToolCallResponse {
     pub name: String,
     /// Structured JSON object payload describing the tool outcome and fresh observation.
     pub response: Value,
+    /// Optional Gemini Live `NON_BLOCKING` scheduling mode (`"WHEN_IDLE"`, `"INTERRUPT"`, or `"SILENT"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<String>,
 }
 
 /// Returns the canonical Skydive desktop control `functionDeclarations` for Gemini Live `setup.tools`.
-#[allow(clippy::too_many_lines)]
 pub fn desktop_tool_declarations() -> Vec<Value> {
-    vec![
+    desktop_tool_declarations_with_behavior(false)
+}
+
+/// Returns the canonical Skydive desktop control `functionDeclarations`, optionally tagging each
+/// declaration with `"behavior": "NON_BLOCKING"` so Gemini Live can speak conversationally
+/// simultaneously while tools execute.
+#[allow(clippy::too_many_lines)]
+pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value> {
+    let mut decls = vec![
         json!({
             "name": "launch_or_focus_app",
             "description": "Opens an installed desktop application or focuses its existing window (for example: 'Thunderbird', 'Brave', 'LibreOffice Calc', 'Firefox').",
@@ -204,6 +215,60 @@ pub fn desktop_tool_declarations() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "batch_actions",
+            "description": "Executes 1 to 5 sequential desktop steps in ONE fast round-trip (e.g. [click(search_box), type_text('burgers', submit=true)] or [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])]). Stops immediately if any step requires approval or is blocked.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "steps": {
+                        "type": "ARRAY",
+                        "description": "Ordered list of 1 to 5 action steps to execute sequentially.",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "tool": {
+                                    "type": "STRING",
+                                    "enum": [
+                                        "launch_or_focus_app",
+                                        "click",
+                                        "move_mouse",
+                                        "type_text",
+                                        "press_keys",
+                                        "scroll",
+                                        "wait_ms"
+                                    ],
+                                    "description": "Action tool name for this step."
+                                },
+                                "app_name": { "type": "STRING" },
+                                "x": { "type": "INTEGER" },
+                                "y": { "type": "INTEGER" },
+                                "button": {
+                                    "type": "STRING",
+                                    "enum": ["left", "right", "middle"]
+                                },
+                                "double_click": { "type": "BOOLEAN" },
+                                "target_label": { "type": "STRING" },
+                                "text": { "type": "STRING" },
+                                "submit": { "type": "BOOLEAN" },
+                                "keys": {
+                                    "type": "ARRAY",
+                                    "items": { "type": "STRING" }
+                                },
+                                "direction": {
+                                    "type": "STRING",
+                                    "enum": ["up", "down", "left", "right"]
+                                },
+                                "amount": { "type": "INTEGER" },
+                                "ms": { "type": "INTEGER" }
+                            },
+                            "required": ["tool"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }
+        }),
+        json!({
             "name": "wait_and_look",
             "description": "Waits briefly (200 to 2000 ms) for UI or page load and returns a fresh screen and accessibility observation.",
             "parameters": {
@@ -218,9 +283,17 @@ pub fn desktop_tool_declarations() -> Vec<Value> {
         }),
         json!({
             "name": "read_screen_elements",
-            "description": "Returns the latest active window title, open window list across workspaces, monitor dimensions, and numbered clickable UI elements with normalized 0..1000 center coordinates."
+            "description": "Returns the latest active window title, visible window boxes, open window list across workspaces, monitor dimensions, and numbered clickable UI elements with normalized 0..1000 center coordinates."
         }),
-    ]
+    ];
+    if non_blocking {
+        for decl in &mut decls {
+            if let Some(obj) = decl.as_object_mut() {
+                obj.insert("behavior".to_owned(), json!("NON_BLOCKING"));
+            }
+        }
+    }
+    decls
 }
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -352,6 +425,16 @@ pub struct GeminiLiveConfig {
     #[serde(default)]
     #[zeroize(skip)]
     pub desktop_tools_enabled: bool,
+    /// Whether to tag desktop `functionDeclarations` with `"behavior": "NON_BLOCKING"` so Gemini
+    /// Live can speak conversationally immediately while tools execute concurrently.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub non_blocking_tools: bool,
+    /// Optional `generationConfig.thinkingConfig.thinkingBudget` token cap (e.g. `0` or `128`)
+    /// to eliminate multi-second silent thinking pauses before the first spoken word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub thinking_budget: Option<u32>,
     /// Optional explicit custom `functionDeclarations` overriding or extending the default set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[zeroize(skip)]
@@ -374,6 +457,8 @@ impl GeminiLiveConfig {
             input_sample_rate: SAMPLE_RATE_16K,
             automatic_activity_detection: false,
             desktop_tools_enabled: false,
+            non_blocking_tools: false,
+            thinking_budget: None,
             tools: Vec::new(),
         }
     }
@@ -399,6 +484,21 @@ impl GeminiLiveConfig {
         self
     }
 
+    /// Enables or disables `"behavior": "NON_BLOCKING"` on desktop `functionDeclarations`.
+    #[must_use]
+    pub const fn with_non_blocking_tools(mut self, enabled: bool) -> Self {
+        self.non_blocking_tools = enabled;
+        self
+    }
+
+    /// Configures `generationConfig.thinkingConfig.thinkingBudget` (for example `Some(128)` or
+    /// `Some(0)`) to keep time-to-first-spoken-word crisp.
+    #[must_use]
+    pub const fn with_thinking_budget(mut self, budget: Option<u32>) -> Self {
+        self.thinking_budget = budget;
+        self
+    }
+
     /// Supplies explicit custom `functionDeclarations` for `setup.tools`.
     #[must_use]
     pub fn with_tools(mut self, tools: Vec<Value>) -> Self {
@@ -411,7 +511,7 @@ impl GeminiLiveConfig {
         if !self.tools.is_empty() {
             self.tools.clone()
         } else if self.desktop_tools_enabled {
-            desktop_tool_declarations()
+            desktop_tool_declarations_with_behavior(self.non_blocking_tools)
         } else {
             Vec::new()
         }
@@ -424,18 +524,37 @@ impl GeminiLiveConfig {
             resumption["handle"] = json!(handle);
         }
 
+        let mut gen_config = json!({
+            "responseModalities": self.response_modalities,
+        });
+        if let Some(budget) = self.thinking_budget {
+            gen_config["thinkingConfig"] = json!({
+                "thinkingBudget": budget
+            });
+        }
+
+        let aad = if self.automatic_activity_detection {
+            json!({
+                "disabled": false,
+                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                "silenceDurationMs": 350,
+                "prefixPaddingMs": 100
+            })
+        } else {
+            json!({
+                "disabled": true
+            })
+        };
+
         let mut setup = json!({
             "model": self.model,
-            "generationConfig": {
-                "responseModalities": self.response_modalities,
-            },
+            "generationConfig": gen_config,
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
             "realtimeInputConfig": {
                 "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
-                "automaticActivityDetection": {
-                    "disabled": !self.automatic_activity_detection
-                }
+                "automaticActivityDetection": aad
             },
             "sessionResumption": resumption,
         });
@@ -1083,11 +1202,15 @@ pub fn build_tool_response_payload(responses: &[ToolCallResponse]) -> Value {
     let function_responses: Vec<Value> = responses
         .iter()
         .map(|r| {
-            json!({
+            let mut obj = json!({
                 "id": r.id,
                 "name": r.name,
                 "response": r.response,
-            })
+            });
+            if let Some(ref sched) = r.scheduling {
+                obj["scheduling"] = json!(sched);
+            }
+            obj
         })
         .collect();
     json!({

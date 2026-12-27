@@ -797,7 +797,7 @@ async fn openai_realtime_transport_loopback_ws_24k_barge_in_tools_and_pruning() 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lock() {
-    // 1. Verify setup payload serialization includes all 9 Skydive desktop functionDeclarations.
+    // 1. Verify setup payload serialization includes all 10 Skydive desktop functionDeclarations.
     let declarations = desktop_tool_declarations();
     let names: Vec<&str> = declarations
         .iter()
@@ -813,6 +813,7 @@ async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lo
             "press_keys",
             "scroll",
             "open_url",
+            "batch_actions",
             "wait_and_look",
             "read_screen_elements",
         ]
@@ -835,7 +836,7 @@ async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lo
             .pointer("/setup/tools/0/functionDeclarations")
             .and_then(Value::as_array)
             .expect("setup.tools[0].functionDeclarations present");
-        assert_eq!(fn_decls.len(), 9);
+        assert_eq!(fn_decls.len(), 10);
         ws.send(Message::Text(
             json!({ "setupComplete": {} }).to_string().into(),
         ))
@@ -992,6 +993,7 @@ async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lo
             id: "call_open_brave_1".to_owned(),
             name: "launch_or_focus_app".to_owned(),
             response: json!({ "ok": true, "active_window": "Brave" }),
+            scheduling: None,
         }])
         .await
         .expect("send toolResponse");
@@ -1025,4 +1027,67 @@ async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lo
 
     let _ = client.close().await;
     server.await.expect("mock skydive server completed");
+}
+
+#[test]
+fn gemini_live_non_blocking_thinking_budget_fast_vad_and_scheduling_payload() {
+    let cfg = GeminiLiveConfig::new("wss://example.test/ws", "models/gemini-live-test")
+        .with_desktop_tools(true)
+        .with_non_blocking_tools(true)
+        .with_thinking_budget(Some(128))
+        .with_automatic_activity_detection(true);
+
+    let setup = cfg.build_setup_payload();
+    assert_eq!(
+        setup.pointer("/setup/generationConfig/thinkingConfig/thinkingBudget"),
+        Some(&json!(128))
+    );
+    assert_eq!(
+        setup.pointer("/setup/realtimeInputConfig/automaticActivityDetection/disabled"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        setup.pointer("/setup/realtimeInputConfig/automaticActivityDetection/silenceDurationMs"),
+        Some(&json!(350))
+    );
+    assert_eq!(
+        setup.pointer(
+            "/setup/realtimeInputConfig/automaticActivityDetection/endOfSpeechSensitivity"
+        ),
+        Some(&json!("END_SENSITIVITY_HIGH"))
+    );
+    let decls = setup
+        .pointer("/setup/tools/0/functionDeclarations")
+        .and_then(Value::as_array)
+        .expect("functionDeclarations");
+    assert_eq!(decls.len(), 10);
+    assert!(
+        decls
+            .iter()
+            .all(|d| d.get("behavior").and_then(Value::as_str) == Some("NON_BLOCKING")),
+        "all desktop declarations must carry behavior=NON_BLOCKING when enabled"
+    );
+
+    let payload = symbiosis_audio::build_tool_response_payload(&[
+        ToolCallResponse {
+            id: "c1".to_owned(),
+            name: "click".to_owned(),
+            response: json!({ "ok": true }),
+            scheduling: Some("WHEN_IDLE".to_owned()),
+        },
+        ToolCallResponse {
+            id: "c2".to_owned(),
+            name: "click".to_owned(),
+            response: json!({ "ok": false }),
+            scheduling: Some("INTERRUPT".to_owned()),
+        },
+    ]);
+    assert_eq!(
+        payload.pointer("/toolResponse/functionResponses/0/scheduling"),
+        Some(&json!("WHEN_IDLE"))
+    );
+    assert_eq!(
+        payload.pointer("/toolResponse/functionResponses/1/scheduling"),
+        Some(&json!("INTERRUPT"))
+    );
 }

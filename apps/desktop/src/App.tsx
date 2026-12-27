@@ -97,6 +97,24 @@ function mapBrokerModeToUi(raw: string): OperatingMode {
   }
 }
 
+/**
+ * Reconciles low-level broker runtime mode (`assist` | `confirm_risky` | `observe` | `preempted`)
+ * from SSE `connected` / `island_updated` / `mode_changed` frames with the authoritative
+ * user-selected safety profile from `/v1/safety`.
+ *
+ * Crucially, `ApprovalProfile::HandsFreeAuto` runs in runtime `Mode::Assist` ("assist") on the
+ * broker, so runtime `"assist"` MUST NEVER overwrite `"hands_free_auto"` into Watch Only!
+ */
+export function mergeRuntimeModeWithSafety(
+  runtimeMode: string,
+  safetyMode: OperatingMode
+): OperatingMode {
+  if (runtimeMode === "preempted") {
+    return "preempted";
+  }
+  return safetyMode;
+}
+
 export interface SessionEventAction {
   refreshReplay?: boolean;
   refreshApprovals?: boolean;
@@ -214,6 +232,7 @@ export function App() {
   });
   const [activeApproval, setActiveApproval] = useState<ActiveApprovalPayload | null>(null);
   const openApprovalRef = useRef<((item: PendingApprovalView) => Promise<void>) | null>(null);
+  const safetyModeRef = useRef<OperatingMode>("hands_free_auto");
 
   const pushConversation = useCallback((role: "user" | "assistant", text: string) => {
     const clean = text.trim();
@@ -368,7 +387,9 @@ export function App() {
       if (cancelled) return;
       setLiveBroker(snapshot.live);
       setBrokerConnectError(snapshot.connectError);
-      setMode(safety.mode ?? snapshot.status.mode);
+      const authoritativeSafetyMode = safety.mode ?? "hands_free_auto";
+      safetyModeRef.current = authoritativeSafetyMode;
+      setMode(mergeRuntimeModeWithSafety(snapshot.status.mode, authoritativeSafetyMode));
       setSurface(snapshot.status.surface);
 
       const hydratedListening = snapshot.live
@@ -513,9 +534,8 @@ export function App() {
           );
           unlisteners.push(
             await listen<OperatingMode>("symbiosis:mode-changed", (event) => {
-              const nextMode = mapBrokerModeToUi(event.payload);
+              const nextMode = mergeRuntimeModeWithSafety(event.payload, safetyModeRef.current);
               setMode(nextMode);
-              setSafetySettings((prev) => ({ ...prev, mode: nextMode }));
             })
           );
           unlisteners.push(
@@ -562,6 +582,7 @@ export function App() {
           );
           unlisteners.push(
             await listen<SafetySettings>("symbiosis:safety-updated", (event) => {
+              safetyModeRef.current = event.payload.mode;
               setSafetySettings(event.payload);
               setMode(event.payload.mode);
             })
@@ -658,7 +679,7 @@ export function App() {
               pushStreamEvent("voice", `Voice error: ${evt.error}`, "danger");
             }
           } else if (evt.stream_event === "island_updated") {
-            setMode(evt.island.mode);
+            setMode(mergeRuntimeModeWithSafety(evt.island.mode, safetyModeRef.current));
             setSurface(evt.island.surface);
             setVoiceState((prev) => ({
               ...prev,
@@ -694,6 +715,7 @@ export function App() {
             );
           } else if (evt.stream_event === "safety_policy_updated") {
             const uiMode = mapBrokerModeToUi(evt.safety.mode);
+            safetyModeRef.current = uiMode;
             setMode(uiMode);
             setSafetySettings({
               mode: uiMode,
@@ -745,11 +767,10 @@ export function App() {
               setStatusText(`Stopped · ${routed.preempted.reason || "Emergency Stop"}`);
             }
             if (routed.modeChanged) {
-              setMode(routed.modeChanged);
-              setSafetySettings((prev) => ({ ...prev, mode: routed.modeChanged! }));
+              setMode(mergeRuntimeModeWithSafety(routed.modeChanged, safetyModeRef.current));
             }
           } else if (evt.stream_event === "connected") {
-            setMode(evt.mode);
+            setMode(mergeRuntimeModeWithSafety(evt.mode, safetyModeRef.current));
             setWaveformBars(evt.island.waveform_bars);
             setStatusText(evt.island.status_text);
           }
@@ -971,16 +992,22 @@ export function App() {
 
   const handleUpdateSafetySettings = async (patch: SafetySettingsPatch) => {
     const updated = await brokerClient.updateSafetySettings(patch);
+    safetyModeRef.current = updated.mode;
     setSafetySettings(updated);
     setMode(updated.mode);
   };
 
   const handleModeChange = (nextMode: OperatingMode) => {
-    const prev = mode;
+    const prevMode = mode;
+    const prevSafetyMode = safetyModeRef.current;
+    safetyModeRef.current = nextMode;
     setMode(nextMode);
+    setSafetySettings((prev) => ({ ...prev, mode: nextMode }));
     void handleUpdateSafetySettings({ mode: nextMode }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
-      setMode(prev);
+      safetyModeRef.current = prevSafetyMode;
+      setMode(prevMode);
+      setSafetySettings((prev) => ({ ...prev, mode: prevSafetyMode }));
       setStatusText(msg);
       pushStreamEvent("safety", `Mode switch failed: ${msg}`, "danger");
     });

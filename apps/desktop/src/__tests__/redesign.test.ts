@@ -1,6 +1,8 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   FONT_OPTIONS,
   ISLAND_ANCHOR_OPTIONS,
@@ -20,7 +22,9 @@ import {
   transitionIslandActivity,
 } from "../components/DynamicIslandWindow";
 import { BrokerClient } from "../lib/brokerClient";
-import { toSimpleControlLevel } from "../components/SmallModeView";
+import { SmallModeView, toSimpleControlLevel } from "../components/SmallModeView";
+import { mergeRuntimeModeWithSafety } from "../App";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 describe("Owner-Approved Redesign: Base UI Stack, Themes, Fonts, Styles & Liquid Glass", () => {
   it("uses @base-ui/react exclusively with ZERO @radix-ui packages", () => {
@@ -230,6 +234,115 @@ describe("Owner-Approved Redesign: Base UI Stack, Themes, Fonts, Styles & Liquid
     expect(toSimpleControlLevel("confirm_risky")).toBe("confirm_risky");
     expect(toSimpleControlLevel("assist")).toBe("assist");
     expect(toSimpleControlLevel("observe")).toBe("assist");
+
+    // CRITICAL REGRESSION: SSE `connected` / `island_updated` / `mode_changed` carry broker
+    // runtime_mode `"assist"` for `hands_free_auto` — merging MUST preserve `"hands_free_auto"`!
+    expect(mergeRuntimeModeWithSafety("assist", "hands_free_auto")).toBe("hands_free_auto");
+    expect(mergeRuntimeModeWithSafety("confirm_risky", "confirm_risky")).toBe("confirm_risky");
+    expect(mergeRuntimeModeWithSafety("observe", "assist")).toBe("assist");
+    expect(mergeRuntimeModeWithSafety("preempted", "hands_free_auto")).toBe("preempted");
+  });
+
+  it("highlights ONLY the active Control Level button with Base UI pressed attrs and updates /v1/safety", async () => {
+    const renderControlHtml = (mode: "hands_free_auto" | "confirm_risky" | "assist" | "observe") =>
+      renderToStaticMarkup(
+        React.createElement(
+          TooltipProvider,
+          null,
+          React.createElement(SmallModeView, {
+            mode,
+            onModeChange: vi.fn(),
+            voiceListening: false,
+            isSpeaking: false,
+            speakReplies: true,
+            onSpeakRepliesChange: vi.fn(),
+            onToggleVoice: vi.fn(),
+            onEmergencyStop: vi.fn(),
+            waveformBars: [4, 4, 4, 4],
+            conversation: [],
+            onSubmitCommand: async () => undefined,
+            pendingApprovalCount: 0,
+            onOpenPendingApproval: vi.fn(),
+            nativeIslandVisible: false,
+            onToggleIsland: vi.fn(),
+            onExpandLargeMode: vi.fn(),
+            onOpenSettings: vi.fn(),
+            activeAccountLabel: "Gemini Live",
+            micLabel: "Default Mic",
+            liveBroker: true,
+          })
+        )
+      );
+
+    const extractButtonTag = (html: string, label: string) => {
+      const re = new RegExp(`<button[^>]*>${label}</button>`);
+      const match = html.match(re);
+      expect(match, `expected button '${label}' in rendered SmallModeView`).toBeTruthy();
+      return match![0];
+    };
+
+    // 1. hands_free_auto -> ONLY Auto has aria-pressed="true" + data-pressed + high-contrast primary classes
+    const autoHtml = renderControlHtml("hands_free_auto");
+    const autoBtn = extractButtonTag(autoHtml, "Auto");
+    const askBtn1 = extractButtonTag(autoHtml, "Ask First");
+    const watchBtn1 = extractButtonTag(autoHtml, "Watch Only");
+    expect(autoBtn).toContain('aria-pressed="true"');
+    expect(autoBtn).toContain("data-pressed");
+    expect(autoBtn).toContain("data-[pressed]:bg-primary");
+    expect(autoBtn).toContain("data-[pressed]:text-primary-foreground");
+    expect(askBtn1).toContain('aria-pressed="false"');
+    expect(watchBtn1).toContain('aria-pressed="false"');
+
+    // 2. confirm_risky -> ONLY Ask First is pressed
+    const askHtml = renderControlHtml("confirm_risky");
+    expect(extractButtonTag(askHtml, "Auto")).toContain('aria-pressed="false"');
+    expect(extractButtonTag(askHtml, "Ask First")).toContain('aria-pressed="true"');
+    expect(extractButtonTag(askHtml, "Watch Only")).toContain('aria-pressed="false"');
+
+    // 3. assist / observe (guide / dry_run) -> ONLY Watch Only is pressed
+    for (const roMode of ["assist", "observe"] as const) {
+      const watchHtml = renderControlHtml(roMode);
+      expect(extractButtonTag(watchHtml, "Auto")).toContain('aria-pressed="false"');
+      expect(extractButtonTag(watchHtml, "Ask First")).toContain('aria-pressed="false"');
+      expect(extractButtonTag(watchHtml, "Watch Only")).toContain('aria-pressed="true"');
+    }
+
+    // 4. Clicking each of the 3 levels sends the exact expected mode to PUT /v1/safety
+    const sentModes: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as { mode: string } : { mode: "hands_free_auto" };
+      sentModes.push(body.mode);
+      return new Response(
+        JSON.stringify({
+          safety: {
+            mode: body.mode,
+            confirm_send: false,
+            confirm_new_recipient: true,
+            confirm_system_settings: false,
+          },
+          runtime_mode: body.mode === "hands_free_auto" ? "assist" : body.mode === "confirm_risky" ? "confirm_risky" : "observe",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const client = new BrokerClient();
+      (client as unknown as { connection: { port: number; token: string } }).connection = {
+        port: 47777,
+        token: "test-token",
+      };
+      const r1 = await client.updateSafetySettings({ mode: "confirm_risky" });
+      expect(r1.mode).toBe("confirm_risky");
+      const r2 = await client.updateSafetySettings({ mode: "assist" });
+      expect(r2.mode).toBe("assist");
+      const r3 = await client.updateSafetySettings({ mode: "hands_free_auto" });
+      expect(r3.mode).toBe("hands_free_auto");
+      expect(sentModes).toEqual(["confirm_risky", "guide", "hands_free_auto"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   it("never applies native island click-through while hidden or non-frameless", () => {
