@@ -57,6 +57,7 @@ export interface DynamicIslandWindowProps {
   summonNonce?: number;
   liveBroker?: boolean;
   framelessWindow?: boolean;
+  windowVisible?: boolean;
   isLight: boolean;
 }
 
@@ -139,6 +140,19 @@ export function shouldIslandBeRevealed(input: {
   if (input.pointerInside || input.edgeHovered) return true;
   if (input.recentActivityActive) return true;
   return false;
+}
+
+/**
+ * Pure guard deciding whether the Dynamic Island should invoke native click-through IPC
+ * (`set_island_click_through`). Avoids invoking it while the native island window or document
+ * is hidden (preventing GTK/Wayland click-through updates on unrealized windows).
+ */
+export function shouldApplyIslandClickThrough(input: {
+  framelessWindow: boolean;
+  windowVisible: boolean;
+  documentHidden?: boolean;
+}): boolean {
+  return input.framelessWindow && input.windowVisible && input.documentHidden !== true;
 }
 
 /** Pure human-readable status copy for the Dynamic Island. */
@@ -270,6 +284,7 @@ export function DynamicIslandWindow({
   summonNonce = 0,
   liveBroker = false,
   framelessWindow = true,
+  windowVisible = true,
   isLight,
 }: DynamicIslandWindowProps) {
   const [pointerInside, setPointerInside] = useState(false);
@@ -364,17 +379,28 @@ export function DynamicIslandWindow({
     }
     wasRevealedRef.current = revealed;
 
-    if (!framelessWindow || !onSetClickThrough) return;
+    const docHidden = typeof document !== "undefined" ? document.hidden : false;
+    if (
+      !onSetClickThrough ||
+      !shouldApplyIslandClickThrough({
+        framelessWindow,
+        windowVisible,
+        documentHidden: docHidden,
+      })
+    ) {
+      return undefined;
+    }
     if (revealed) {
       onSetClickThrough(false);
     } else {
       const timer = window.setTimeout(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
         onSetClickThrough(true);
       }, 310);
       return () => window.clearTimeout(timer);
     }
     return undefined;
-  }, [revealed, framelessWindow, onSetClickThrough]);
+  }, [revealed, framelessWindow, windowVisible, onSetClickThrough]);
 
   // Keyboard shortcuts: Double-Escape stops immediately; Space hold for Push-to-Talk.
   useEffect(() => {

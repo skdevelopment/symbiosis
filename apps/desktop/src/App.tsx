@@ -1178,6 +1178,7 @@ export function App() {
           summonNonce={islandSummonNonce}
           liveBroker={liveBroker}
           framelessWindow
+          windowVisible={nativeIslandVisible}
           isLight={isLight}
         />
       </div>

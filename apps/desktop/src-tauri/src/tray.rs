@@ -60,13 +60,16 @@ pub fn toggle_island_window(app: &AppHandle, visible: Option<bool>) -> Result<bo
             .and_then(|s| s.prefs.lock().ok().map(|p| p.anchor))
             .unwrap_or(IslandAnchor::TopCenter);
         let _ = island::position_island_window_for_anchor(app, anchor);
-        let _ = window.set_ignore_cursor_events(false);
         window.show().map_err(|err| err.to_string())?;
+        if let Some(state) = app.try_state::<IslandRuntimeState>() {
+            state.visible.store(true, Ordering::SeqCst);
+        }
+        let _ = island::safe_set_island_ignore_cursor_events(app, false);
     } else {
+        if let Some(state) = app.try_state::<IslandRuntimeState>() {
+            state.visible.store(false, Ordering::SeqCst);
+        }
         window.hide().map_err(|err| err.to_string())?;
-    }
-    if let Some(state) = app.try_state::<IslandRuntimeState>() {
-        state.visible.store(next_visible, Ordering::SeqCst);
     }
     let _ = app.emit("symbiosis:island-visibility", next_visible);
     Ok(next_visible)

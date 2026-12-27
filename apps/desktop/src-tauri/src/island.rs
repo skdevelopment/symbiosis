@@ -186,6 +186,74 @@ pub fn parse_hyprctl_cursorpos(raw: &str) -> Option<(f64, f64)> {
     }
 }
 
+/// Pure guard deciding whether native click-through (`set_ignore_cursor_events`) is safe
+/// to invoke on the Dynamic Island window.
+///
+/// On Linux GTK/Wayland (`tao` 0.35), calling `WindowRequest::CursorIgnoreEvents(true)` on
+/// a hidden or unrealized `gtk::ApplicationWindow` unwraps `gtk_window.window()` (`None`)
+/// inside a `GLib` FFI callback and aborts the process. Requiring tracked visibility, OS
+/// window visibility, and a realized native surface (`GdkWindow`) prevents this crash.
+#[allow(clippy::fn_params_excessive_bools)]
+pub const fn can_set_island_ignore_cursor_events(
+    state_visible: bool,
+    window_visible: bool,
+    native_surface_ready: bool,
+) -> bool {
+    state_visible && window_visible && native_surface_ready
+}
+
+/// Safely updates pointer click-through (`set_ignore_cursor_events`) on the Dynamic Island
+/// window without ever invoking it while the window is hidden or unrealized on GTK/Wayland.
+///
+/// Returns `Ok(ignore)` when the update is dispatched for a visible island window, or
+/// `Ok(false)` when skipped because the island window is currently hidden.
+pub fn safe_set_island_ignore_cursor_events(app: &AppHandle, ignore: bool) -> Result<bool, String> {
+    let window = app
+        .get_webview_window("island")
+        .ok_or_else(|| "Dynamic Island window ('island') is not configured".to_owned())?;
+
+    let state_visible = app
+        .try_state::<IslandRuntimeState>()
+        .is_none_or(|state| state.visible.load(Ordering::SeqCst));
+    let window_visible = window.is_visible().unwrap_or(false);
+    if !can_set_island_ignore_cursor_events(state_visible, window_visible, true) {
+        return Ok(false);
+    }
+
+    let app_handle = app.clone();
+    app.run_on_main_thread(move || {
+        let state_still_visible = app_handle
+            .try_state::<IslandRuntimeState>()
+            .is_none_or(|state| state.visible.load(Ordering::SeqCst));
+        let Some(island_window) = app_handle.get_webview_window("island") else {
+            return;
+        };
+        let still_visible = island_window.is_visible().unwrap_or(false);
+
+        #[cfg(target_os = "linux")]
+        let native_surface_ready = {
+            use gtk::prelude::WidgetExt;
+            island_window
+                .gtk_window()
+                .is_ok_and(|gtk_win| gtk_win.is_realized() && gtk_win.window().is_some())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let native_surface_ready = true;
+
+        if can_set_island_ignore_cursor_events(
+            state_still_visible,
+            still_visible,
+            native_surface_ready,
+        ) {
+            let _ = island_window.set_ignore_cursor_events(ignore);
+            let _ = app_handle.emit("symbiosis:island-click-through", ignore);
+        }
+    })
+    .map_err(|err| err.to_string())?;
+
+    Ok(ignore)
+}
+
 /// Enforces true borderless, chromeless, fully transparent `WebView` styling on the
 /// `island` and `approval` windows (critical on Linux `WebKitGTK` so no gray/white box paints).
 pub fn configure_transparent_overlay_windows(app: &AppHandle) {
@@ -384,8 +452,8 @@ pub fn spawn_edge_hover_monitor(app: AppHandle) {
                         last_in_edge = in_edge;
                         last_in_island = in_island;
 
-                        if in_edge && let Some(window) = app.get_webview_window("island") {
-                            let _ = window.set_ignore_cursor_events(false);
+                        if in_edge {
+                            let _ = safe_set_island_ignore_cursor_events(&app, false);
                         }
 
                         let _ = app.emit(
@@ -508,5 +576,16 @@ mod tests {
             Some((1919.0, 1079.0))
         );
         assert_eq!(parse_hyprctl_cursorpos("invalid"), None);
+    }
+
+    #[test]
+    fn guards_ignore_cursor_events_against_hidden_or_unrealized_gtk_windows() {
+        // Must refuse click-through updates whenever hidden or GTK surface is unrealized
+        // (prevents tao 0.35 Linux event_loop panic on `window.window().unwrap()`).
+        assert!(!can_set_island_ignore_cursor_events(false, false, false));
+        assert!(!can_set_island_ignore_cursor_events(false, true, true));
+        assert!(!can_set_island_ignore_cursor_events(true, false, true));
+        assert!(!can_set_island_ignore_cursor_events(true, true, false));
+        assert!(can_set_island_ignore_cursor_events(true, true, true));
     }
 }

@@ -15,6 +15,7 @@ import {
 import {
   deriveIslandActivityState,
   deriveIslandTalkStatus,
+  shouldApplyIslandClickThrough,
   shouldIslandBeRevealed,
   transitionIslandActivity,
 } from "../components/DynamicIslandWindow";
@@ -229,5 +230,36 @@ describe("Owner-Approved Redesign: Base UI Stack, Themes, Fonts, Styles & Liquid
     expect(toSimpleControlLevel("confirm_risky")).toBe("confirm_risky");
     expect(toSimpleControlLevel("assist")).toBe("assist");
     expect(toSimpleControlLevel("observe")).toBe("assist");
+  });
+
+  it("never applies native island click-through while hidden or non-frameless", () => {
+    expect(
+      shouldApplyIslandClickThrough({
+        framelessWindow: true,
+        windowVisible: false,
+        documentHidden: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldApplyIslandClickThrough({
+        framelessWindow: true,
+        windowVisible: true,
+        documentHidden: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldApplyIslandClickThrough({
+        framelessWindow: false,
+        windowVisible: true,
+        documentHidden: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldApplyIslandClickThrough({
+        framelessWindow: true,
+        windowVisible: true,
+        documentHidden: false,
+      })
+    ).toBe(true);
   });
 });

@@ -190,14 +190,7 @@ fn sync_appearance(app: tauri::AppHandle, appearance: serde_json::Value) -> bool
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 fn set_island_click_through(app: tauri::AppHandle, ignore: bool) -> Result<bool, String> {
-    let window = app
-        .get_webview_window("island")
-        .ok_or_else(|| "Dynamic Island window ('island') is not configured".to_owned())?;
-    window
-        .set_ignore_cursor_events(ignore)
-        .map_err(|err| err.to_string())?;
-    let _ = app.emit("symbiosis:island-click-through", ignore);
-    Ok(ignore)
+    island::safe_set_island_ignore_cursor_events(&app, ignore)
 }
 
 /// Synchronizes the active Liquid Glass `ThemeSpec` across both Studio and Island windows

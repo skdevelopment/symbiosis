@@ -115,11 +115,15 @@ pub fn summon_dynamic_island(app: &AppHandle) {
     let _ = crate::position_island_window_top_center(app);
     if let Some(window) = app.get_webview_window("island") {
         let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-        let _ = window.set_ignore_cursor_events(false);
         let _ = window.show();
+        if let Some(state) = app.try_state::<crate::island::IslandRuntimeState>() {
+            state
+                .visible
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = crate::island::safe_set_island_ignore_cursor_events(app, false);
         let _ = window.set_focus();
-    }
-    if let Some(state) = app.try_state::<crate::island::IslandRuntimeState>() {
+    } else if let Some(state) = app.try_state::<crate::island::IslandRuntimeState>() {
         state
             .visible
             .store(true, std::sync::atomic::Ordering::SeqCst);
