@@ -65,8 +65,8 @@ pub use local_stt_manager::{
 };
 pub use playback::{
     AudioSpeaker, DEFAULT_GEMINI_TTS_MODEL, DEFAULT_SELF_HEAR_TAIL_MS, EarconKind,
-    PlaybackSinkKind, pcm16_duration_ms, speak_text_reply, synthesize_earcon_pcm16,
-    synthesize_gemini_tts_pcm16,
+    PlaybackCompletion, PlaybackSinkKind, TRAILING_SILENCE_DRAIN_MS, pcm16_duration_ms,
+    speak_text_reply, synthesize_earcon_pcm16, synthesize_gemini_tts_pcm16, trailing_silence_pcm16,
 };
 pub use realtime::{
     DEFAULT_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig,

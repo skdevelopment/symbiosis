@@ -23,8 +23,8 @@ use thiserror::Error;
 
 pub use app_launch::{
     ResolvedDesktopApp, SafeLaunchTarget, extract_safe_launch_target, is_forbidden_binary_name,
-    linux_desktop_application_dirs, parse_desktop_entry_str, resolve_linux_desktop_entry_in_dirs,
-    validate_safe_launch_target,
+    is_installed_app_available, levenshtein_distance, linux_desktop_application_dirs,
+    parse_desktop_entry_str, resolve_linux_desktop_entry_in_dirs, validate_safe_launch_target,
 };
 pub use diagnostics::{
     CapabilitiesSnapshot, CheckStatus, DiagnosticCheck, HostDiagnostics, LinuxDiagnostics,
@@ -34,15 +34,15 @@ pub use diagnostics::{
 pub use fake::FakeDesktop;
 pub use imaging::{
     HdrToSdrLut, LUMA_GRID_HEIGHT, LUMA_GRID_LEN, LUMA_GRID_WIDTH, LumaGrid, blackout_bgra_rects,
-    blackout_rgb_rects, blackout_rgba_rects, encode_bgra_to_jpeg, encode_rgb_to_jpeg,
-    is_excluded_vault_window, should_exclude_window,
+    blackout_rgb_rects, blackout_rgba_rects, encode_bgra_to_jpeg, encode_bgra_to_jpeg_scaled,
+    encode_rgb_to_jpeg, encode_rgb_to_jpeg_scaled, is_excluded_vault_window, should_exclude_window,
 };
 pub use input_common::{
     DEFAULT_PREEMPTION_GRACE_MS, DoubleEscapeDetector, DynamicXkbKeymapBuilder, HeldInputLedger,
     KeyChord, KeyModifier, LogicalKey, OwnedHeldInput, PreemptionGate, PriorityReleaseChannel,
-    SYMBIOSIS_EVENT_TAG, SYMBIOSIS_EVENT_TAG_U64, SYMBIOSIS_EVENT_TAG_USIZE, ScrollDelta,
-    default_input_ledger_journal_path, parse_key_chord, parse_scroll_payload,
-    unicode_to_x11_keysym, us_qwerty_evdev_for_char,
+    SYMBIOSIS_EVENT_TAG, SYMBIOSIS_EVENT_TAG_U64, SYMBIOSIS_EVENT_TAG_USIZE,
+    SYNTHETIC_POINTER_SUPPRESS_MS, ScrollDelta, default_input_ledger_journal_path, parse_key_chord,
+    parse_scroll_payload, unicode_to_x11_keysym, us_qwerty_evdev_for_char,
 };
 pub use perception::{
     CaretFlickerDetector, MotionRing, PASSWORD_BLACKOUT_PAD_PX, password_blackout_rects,
@@ -156,6 +156,11 @@ pub trait PreemptionMonitor: Send + Sync {
     /// command never causes false-positive preemption.
     fn set_preemption_armed(&self, _armed: bool) {}
 
+    /// Arms or disarms physical `Esc x2` preemption independently of mouse-takeover
+    /// monitoring (used during planning so `Esc x2` cancels immediately without mouse
+    /// twitches aborting the turn).
+    fn set_escape_preemption_armed(&self, _armed: bool) {}
+
     /// Clears any stale preemption signal and resets the pointer baseline.
     fn reset_preemption_baseline(&self) {}
 }
@@ -229,6 +234,10 @@ impl PreemptionMonitor for NativeDesktopDriver {
 
     fn set_preemption_armed(&self, armed: bool) {
         self.inner.set_preemption_armed(armed);
+    }
+
+    fn set_escape_preemption_armed(&self, armed: bool) {
+        self.inner.set_escape_preemption_armed(armed);
     }
 
     fn reset_preemption_baseline(&self) {

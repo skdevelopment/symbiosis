@@ -808,6 +808,12 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
             Orchestrator::with_runtime(cfg, Arc::clone(&driver), Arc::clone(&runtime))
                 .with_decider(decider);
         if let Some(p) = planner {
+            let prewarm_p = Arc::clone(&p);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    prewarm_p.prewarm().await;
+                });
+            }
             orchestrator = orchestrator.with_planner(p);
         }
         if let Some(ref mgr) = approval_manager {
@@ -964,6 +970,10 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
         .await
         {
             Ok(Some((new_planner, brain, display))) => {
+                let prewarm_p = Arc::clone(&new_planner);
+                tokio::spawn(async move {
+                    prewarm_p.prewarm().await;
+                });
                 self.orchestrator
                     .lock()
                     .await
@@ -1128,6 +1138,15 @@ fn build_spoken_confirmation(utterance: &str, outcome: &TurnOutcome) -> String {
     let trimmed = utterance.trim();
     let lower = trimmed.to_ascii_lowercase();
     if let TurnOutcome::InstantCompleted { rule } = outcome {
+        if rule == "tab.new_in_app" {
+            return "Opened a new tab.".to_owned();
+        }
+        if rule == "tab.close_in_app" {
+            return "Closed tab.".to_owned();
+        }
+        if rule == "window.new_in_app" {
+            return "Opened a new window.".to_owned();
+        }
         if rule == "open.app" || rule == "open.url" {
             let target = trimmed
                 .strip_prefix("open ")
@@ -1317,6 +1336,18 @@ where
                     decider_name,
                     supervisor_active,
                 };
+                broker.runtime().log_session(
+                    "INFO",
+                    "broker.start",
+                    &format!(
+                        "addr={} driver={} mode={:?} planner=\"{}\" decider={}",
+                        info.addr,
+                        info.driver_kind.as_str(),
+                        info.mode,
+                        info.planner_name.as_deref().unwrap_or("none"),
+                        info.decider_name
+                    ),
+                );
                 on_ready(&info);
                 return bound
                     .serve_with_graceful_shutdown(
@@ -1390,6 +1421,18 @@ where
         decider_name,
         supervisor_active,
     };
+    broker.runtime().log_session(
+        "INFO",
+        "broker.start",
+        &format!(
+            "addr={} driver={} mode={:?} planner=\"{}\" decider={}",
+            info.addr,
+            info.driver_kind.as_str(),
+            info.mode,
+            info.planner_name.as_deref().unwrap_or("none"),
+            info.decider_name
+        ),
+    );
     on_ready(&info);
     bound
         .serve_with_graceful_shutdown(

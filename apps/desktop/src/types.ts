@@ -453,6 +453,20 @@ export interface ReplayResponse {
   steps: ReplayStep[];
 }
 
+export interface SessionLogEntry {
+  timestamp_ms: number;
+  iso_time: string;
+  level: string;
+  stage: string;
+  message: string;
+}
+
+export interface SessionLogsResponse {
+  session_id: string;
+  log_file_path?: string | null;
+  entries: SessionLogEntry[];
+}
+
 export interface WorkflowDefinition {
   id: string;
   name: string;

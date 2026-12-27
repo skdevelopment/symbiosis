@@ -599,3 +599,69 @@ async fn voice_devices_and_native_test_mic_endpoints_require_auth_and_return_str
     assert_eq!(result.sample_rate, 16_000);
     assert_eq!(result.waveform_bars.len(), 16);
 }
+
+#[tokio::test]
+async fn logs_endpoint_requires_bearer_auth_and_returns_redacted_session_entries() {
+    let dir = std::env::temp_dir().join(format!(
+        "symbiosis-api-logs-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::ConfirmRisky,
+        &host_capabilities(),
+        Some(dir.clone()),
+    ));
+    runtime.log_session(
+        "INFO",
+        "voice.turn",
+        "transcript=\"Open a new tab in Brave\" Authorization: Bearer tok_super_secret_999",
+    );
+    runtime.log_session(
+        "INFO",
+        "exec",
+        "action=KeyChord target=\"Ctrl+T\" status=ok",
+    );
+
+    let app = build_loopback_router(Arc::new(ApiState::with_runtime(
+        LocalOriginGuard::new(SecretString::new(BEARER)),
+        runtime,
+    )));
+
+    // Unauthenticated GET /v1/logs MUST return 401.
+    let unauth = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("/v1/logs?limit=10")
+        .header(header::HOST, "127.0.0.1:47777")
+        .body(Body::empty())
+        .expect("req");
+    assert_eq!(
+        app.clone().oneshot(unauth).await.expect("resp").status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Authenticated GET /v1/logs?limit=10 returns redacted structured entries.
+    let resp = app
+        .oneshot(req(
+            Method::GET,
+            "/v1/logs?limit=10",
+            Some("http://127.0.0.1:1420"),
+            None,
+        ))
+        .await
+        .expect("logs");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: symbiosis_api::SessionLogsResponse =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65_536).await.expect("b"))
+            .expect("json");
+    assert_eq!(body.entries.len(), 2);
+    assert!(
+        body.log_file_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("session.log"))
+    );
+    assert!(!body.entries[0].message.contains("tok_super_secret_999"));
+    assert!(body.entries[0].message.contains("[REDACTED]"));
+    assert_eq!(body.entries[1].stage, "exec");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

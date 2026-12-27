@@ -20,6 +20,8 @@ pub enum InstantCommand {
     Resume,
     /// Deterministic desktop [`Action`] ready for `ScopeGuard` + `SafetyGate` evaluation.
     Action(Box<Action>),
+    /// Deterministic multi-step desktop [`Action`] sequence (e.g., focus/launch Brave -> `Ctrl+T`).
+    Sequence(Vec<Action>),
 }
 
 /// Successful match produced by [`InstantMatcher`].
@@ -200,6 +202,15 @@ impl InstantMatcher {
             });
         }
 
+        // 8b. Multi-step compound app actions (e.g., "open a new tab in Brave", "close tab in Chrome")
+        if let Some((rule, actions)) = self.match_compound_app_sequence(&normalized) {
+            return Some(InstantMatch {
+                command: InstantCommand::Sequence(actions),
+                rule_name: rule.to_owned(),
+                normalized_utterance: normalized,
+            });
+        }
+
         // 9. Open app or URL (focuses existing window if open, otherwise safely launches app/URL)
         if let Some((rule, target, payload)) =
             match_open_app_or_url(&normalized, active_window_id, active_app)
@@ -218,6 +229,92 @@ impl InstantMatcher {
         }
 
         None
+    }
+
+    fn match_compound_app_sequence(
+        &mut self,
+        normalized: &str,
+    ) -> Option<(&'static str, Vec<Action>)> {
+        let primary_mod = if cfg!(target_os = "macos") {
+            "Super"
+        } else {
+            "Ctrl"
+        };
+
+        let (rule, app_raw, chord, use_launch) = if let Some(app) = normalized
+            .strip_prefix("open a new tab in ")
+            .or_else(|| normalized.strip_prefix("open new tab in "))
+            .or_else(|| normalized.strip_prefix("new tab in "))
+        {
+            ("tab.new_in_app", app, format!("{primary_mod}+T"), true)
+        } else if let Some(app) = normalized
+            .strip_prefix("close a tab in ")
+            .or_else(|| normalized.strip_prefix("close this tab in "))
+            .or_else(|| normalized.strip_prefix("close tab in "))
+        {
+            ("tab.close_in_app", app, format!("{primary_mod}+W"), false)
+        } else if let Some(app) = normalized
+            .strip_prefix("reopen tab in ")
+            .or_else(|| normalized.strip_prefix("reopen closed tab in "))
+        {
+            (
+                "tab.reopen_in_app",
+                app,
+                format!("{primary_mod}+Shift+T"),
+                false,
+            )
+        } else if let Some(app) = normalized
+            .strip_prefix("open a new window in ")
+            .or_else(|| normalized.strip_prefix("open new window in "))
+            .or_else(|| normalized.strip_prefix("new window in "))
+        {
+            ("window.new_in_app", app, format!("{primary_mod}+N"), true)
+        } else {
+            let app = normalized
+                .strip_prefix("refresh in ")
+                .or_else(|| normalized.strip_prefix("reload in "))?;
+            ("nav.refresh_in_app", app, format!("{primary_mod}+R"), false)
+        };
+
+        let clean_app = app_raw.trim();
+        if !is_plausible_app_target(clean_app) {
+            return None;
+        }
+        let app_display = title_case_app(clean_app);
+        let win_id = format!("win-{}", clean_app.replace(' ', "-"));
+        let step1 = self.build_action(
+            if use_launch {
+                ActionKind::LaunchApp
+            } else {
+                ActionKind::FocusWindow
+            },
+            Some(TargetRef {
+                window_id: win_id.clone(),
+                app_name: app_display.clone(),
+                domain: None,
+                control_id: None,
+                label: Some(format!("Focus {app_display}")),
+                bounds: None,
+                is_password_field: false,
+            }),
+            Some(app_display.clone()),
+            vec!["instant_tier0".to_owned(), "compound_app".to_owned()],
+        );
+        let step2 = self.build_action(
+            ActionKind::KeyChord,
+            Some(TargetRef {
+                window_id: win_id,
+                app_name: app_display,
+                domain: None,
+                control_id: None,
+                label: Some(format!("KeyChord {chord}")),
+                bounds: None,
+                is_password_field: false,
+            }),
+            Some(chord),
+            vec!["instant_tier0".to_owned(), "compound_app".to_owned()],
+        );
+        Some((rule, vec![step1, step2]))
     }
 
     fn build_action(
@@ -357,10 +454,10 @@ fn match_tab_or_window(normalized: &str) -> Option<(&'static str, ActionKind, St
                 "Ctrl+Shift+Tab".to_owned(),
             ));
         }
-        "new tab" | "open new tab" => {
+        "new tab" | "open new tab" | "open a new tab" => {
             return Some(("tab.new", ActionKind::KeyChord, format!("{primary_mod}+T")));
         }
-        "close tab" | "close this tab" => {
+        "close tab" | "close this tab" | "close a tab" | "close current tab" => {
             return Some((
                 "tab.close",
                 ActionKind::KeyChord,
@@ -492,12 +589,9 @@ fn match_open_app_or_url(
         return Some(("open.url", target, full_url));
     }
 
-    // Avoid hijacking conversational phrases like "open the settings dialog in mail" -> planner.
-    if raw_target.starts_with("the ")
-        || raw_target.contains(" in ")
-        || raw_target.contains(" on ")
-        || raw_target.contains(" for ")
-    {
+    // Avoid hijacking conversational / UI-object phrases like "open a new email",
+    // "open a new tab in brave", "open the settings dialog in mail", or "open my inbox" -> planner.
+    if !is_plausible_app_target(raw_target) {
         return None;
     }
 
@@ -512,6 +606,83 @@ fn match_open_app_or_url(
         is_password_field: false,
     };
     Some(("open.app", target, app_display))
+}
+
+/// Returns `true` only when `raw_target` looks like a concrete desktop application name
+/// rather than a conversational phrase or UI object (`"a new email"`, `"the link"`,
+/// `"a new tab in brave"`, `"my inbox"`, `"settings in mail"`, etc.).
+fn is_plausible_app_target(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+
+    // Leading articles, determiners, pronouns, or adjectives indicate a UI object, not an app.
+    if matches!(
+        words[0],
+        "a" | "an"
+            | "the"
+            | "my"
+            | "this"
+            | "that"
+            | "some"
+            | "new"
+            | "another"
+            | "next"
+            | "previous"
+            | "last"
+            | "first"
+            | "all"
+            | "up"
+    ) {
+        return false;
+    }
+
+    // Prepositions inside the phrase mean compound intent ("<object> in <app>").
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "in" | "on" | "for" | "to" | "from" | "with" | "of" | "at" | "into" | "about"
+        )
+    }) {
+        return false;
+    }
+
+    // Reject common UI object nouns so Tier-0 never tries to launch a fake app named "Email" or "Tab".
+    if matches!(
+        trimmed,
+        "email"
+            | "new email"
+            | "mail message"
+            | "message"
+            | "draft"
+            | "reply"
+            | "compose"
+            | "inbox"
+            | "tab"
+            | "tabs"
+            | "window"
+            | "file"
+            | "folder"
+            | "link"
+            | "page"
+            | "document"
+            | "chat"
+            | "conversation"
+            | "menu"
+            | "dialog"
+            | "popup"
+            | "button"
+            | "thread"
+    ) {
+        return false;
+    }
+
+    true
 }
 
 fn parse_url_or_domain(raw: &str) -> Option<(String, String)> {
@@ -666,5 +837,57 @@ mod tests {
         };
         let gate = SafetyGate::new();
         assert_eq!(gate.classify(&action).risk_tier, RiskTier::HardForbidden);
+    }
+
+    #[test]
+    fn never_hijacks_ui_objects_and_supports_compound_new_tab_in_browser() {
+        let mut matcher = InstantMatcher::new();
+
+        // Conversational / UI-object phrases MUST fall through to AI Planner (NEVER fake open.app!).
+        for non_app in [
+            "Open a new email",
+            "open an email",
+            "open the settings in mail",
+            "open my inbox",
+            "open this link",
+            "open new message",
+            "open draft",
+        ] {
+            assert!(
+                matcher
+                    .match_utterance(non_app, "win-1", "Thunderbird")
+                    .is_none(),
+                "Tier-0 must NOT hijack '{non_app}' as a fake app"
+            );
+        }
+
+        // "open a new tab" -> single KeyChord
+        let new_tab = matcher
+            .match_utterance("Open a new tab", "win-1", "Brave")
+            .expect("open a new tab");
+        assert_eq!(new_tab.rule_name, "tab.new");
+        assert!(matches!(
+            new_tab.command,
+            InstantCommand::Action(ref act) if act.kind == ActionKind::KeyChord
+        ));
+
+        // "open a new tab in Brave" -> deterministic 2-step sequence [LaunchApp("Brave"), KeyChord(Ctrl+T)]
+        let brave_tab = matcher
+            .match_utterance("Open a new tab in Brave.", "win-1", "Desktop")
+            .expect("open a new tab in Brave");
+        assert_eq!(brave_tab.rule_name, "tab.new_in_app");
+        let InstantCommand::Sequence(steps) = brave_tab.command else {
+            panic!("expected InstantCommand::Sequence");
+        };
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].kind, ActionKind::LaunchApp);
+        assert_eq!(steps[0].payload.as_deref(), Some("Brave"));
+        assert_eq!(steps[1].kind, ActionKind::KeyChord);
+        assert!(
+            steps[1]
+                .payload
+                .as_deref()
+                .is_some_and(|p| p.ends_with("+T"))
+        );
     }
 }

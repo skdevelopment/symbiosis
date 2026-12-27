@@ -92,6 +92,8 @@ pub enum VoiceEvent {
     EmergencyStopTriggered { source: String },
     /// Assistant output audio delta streamed from a cloud full-duplex Live WebSocket.
     AssistantAudioDelta { pcm16_le: Vec<u8>, sample_rate: u32 },
+    /// Assistant finished streaming audio for the current turn (drain cleanly to EOF, NEVER kill!).
+    AssistantTurnComplete,
     /// Actionable voice / cloud WebSocket error surfaced immediately to UI & `/v1/voice/status`.
     Error { message: String },
     /// Active voice mode hot-swapped cleanly at runtime.
@@ -1202,6 +1204,7 @@ impl CloudPumpState {
     ) -> PumpAction {
         match event {
             Ok(RealtimeEvent::SessionReady { .. }) => {
+                let _ = events_tx.send(VoiceEvent::AssistantTurnComplete);
                 let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Listening));
             }
             Ok(RealtimeEvent::TranscriptDelta {
@@ -1303,6 +1306,7 @@ impl CloudPumpState {
             Ok(RealtimeEvent::Interrupted { reason }) => {
                 speaking.store(false, Ordering::Release);
                 let _ = events_tx.send(VoiceEvent::BargeInInterrupt { reason });
+                let _ = events_tx.send(VoiceEvent::AssistantTurnComplete);
                 let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Listening));
             }
             Ok(RealtimeEvent::TurnComplete) => {
@@ -1318,6 +1322,7 @@ impl CloudPumpState {
                     });
                     self.active_gen = self.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
                 }
+                let _ = events_tx.send(VoiceEvent::AssistantTurnComplete);
                 let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Listening));
             }
             Ok(RealtimeEvent::SessionResumptionUpdate { handle, resumable }) => {

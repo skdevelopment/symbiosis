@@ -47,7 +47,7 @@ pub use vla::{
 };
 
 /// Default immutable system prompt used when callers do not supply a custom prefix.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Symbiosis, a precision desktop planner. Emit one desktop action per line as a compact JSON object or DSL command (e.g., CLICK(x, y), TYPE \"text\", KEY_CHORD \"Ctrl+S\") followed by a brief rationale.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Symbiosis, a fast precision desktop vision-to-action planner. Respond ONLY with a compact JSON array of executable desktop actions (no prose, no markdown). Supported actions: focus_window, open_app, click, double_click, right_click, type, press (key_chord), scroll, done. Example for 'open a new tab in Brave': [{\"action\":\"focus_window\",\"app\":\"Brave\"},{\"action\":\"press\",\"key\":\"Ctrl+T\"}]";
 
 /// Supported zero-SDK HTTP/WS or local inference backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -261,6 +261,10 @@ pub trait PlannerProvider: Send + Sync {
         events.push(Ok(PlannerStreamEvent::Done(resp)));
         Ok(Box::pin(futures_util::stream::iter(events)))
     }
+
+    /// Optionally pre-warms underlying persistent connections or sandboxed CLI sessions in the
+    /// background so the first user turn avoids cold-boot / TLS handshake latency.
+    async fn prewarm(&self) {}
 }
 
 /// Consumes a [`PlannerStream`] into a consolidated [`PlannerResponse`].

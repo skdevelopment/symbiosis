@@ -259,6 +259,13 @@ impl PreemptionMonitor for LinuxDesktopDriver {
         }
     }
 
+    fn set_escape_preemption_armed(&self, armed: bool) {
+        match self {
+            Self::Wayland(d) => d.set_escape_preemption_armed(armed),
+            Self::X11(d) => d.set_escape_preemption_armed(armed),
+        }
+    }
+
     fn reset_preemption_baseline(&self) {
         match self {
             Self::Wayland(d) => d.reset_preemption_baseline(),

@@ -934,6 +934,16 @@ impl<D: DesktopDriver> Orchestrator<D> {
         let mut masked_password_boxes = 0_u32;
         let mut caret_flickers_suppressed = 0_usize;
 
+        let source_label = if input.is_voice { "voice" } else { "text" };
+        self.runtime.log_session(
+            "INFO",
+            "turn.start",
+            &format!(
+                "source={source_label} mode={:?} utterance=\"{}\"",
+                self.config.mode, input.utterance
+            ),
+        );
+
         // === STAGE 1: Audio / Voice Ingestion (`TripleClapDetector` + `BargeInFilter`) ===
         let t_audio = Instant::now();
         let mut clap_ts_us = now_ms.saturating_mul(1_000);
@@ -1086,14 +1096,20 @@ impl<D: DesktopDriver> Orchestrator<D> {
             }
         }
 
-        // Arm physical hardware preemption ONLY for the duration of this active turn so
-        // idle mouse motion before/after commands never causes false-positive takeovers.
-        let _preempt_arm_guard = PreemptionArmGuard::arm(Arc::clone(&self.driver));
+        // Arm ONLY Escape×2 hardware preemption during planning/capture so the user can
+        // always abort immediately, while mouse-takeover preemption stays DISARMED during
+        // slow network/planner I/O and arms strictly at Stage 3 OS input execution!
+        let _escape_preempt_guard = EscapePreemptionGuard::arm(Arc::clone(&self.driver));
         self.motion_ring.clear();
 
         let t_preempt = Instant::now();
         if let Some((reason, lat_us)) = self.check_preemption(&input.physical_mouse_samples).await {
             ledger.preemption_check_us += elapsed_us(t_preempt);
+            self.runtime.log_session(
+                "WARN",
+                "preempt",
+                &format!("stage=turn_start reason=\"{reason}\" latency_us={lat_us}"),
+            );
             let notice = self.emergency_stop(&reason, now_ms).await;
             return self.finish_report(
                 &input.utterance,
@@ -1123,6 +1139,14 @@ impl<D: DesktopDriver> Orchestrator<D> {
         ledger.instant_match_us += elapsed_us(t_instant);
 
         if let Some(matched) = instant_match {
+            self.runtime.log_session(
+                "INFO",
+                "tier0.match",
+                &format!(
+                    "rule={} normalized=\"{}\" latency_us={}",
+                    matched.rule_name, matched.normalized_utterance, ledger.instant_match_us
+                ),
+            );
             match matched.command {
                 InstantCommand::Stop => {
                     let notice = self
@@ -1207,39 +1231,69 @@ impl<D: DesktopDriver> Orchestrator<D> {
                             turn_replay,
                         );
                     }
-                    // Bind to live window/app if target was generic "Desktop", but preserve
-                    // explicit app target for `open <app>` / `focus <app>` so SafetyGate catches
-                    // vault apps (e.g. `open 1Password`) deterministically!
-                    let t_cap = Instant::now();
-                    if let Ok(frame) = self.driver.capture_frame().await {
-                        ledger.capture_us += elapsed_us(t_cap);
-                        masked_password_boxes = masked_password_boxes.saturating_add(
-                            u32::try_from(frame.blackout_rects.len()).unwrap_or(u32::MAX),
-                        );
-                        if let Some(target) = instant_action.target.as_mut()
-                            && target.window_id == "win-active"
-                        {
-                            target.window_id.clone_from(&frame.active_window_id);
-                            target.app_name.clone_from(&frame.active_app_name);
+                    // Skip expensive screenshot + AT-SPI2 capture for Tier-0 LaunchApp /
+                    // FocusWindow (cuts `open Thunderbird` from ~140ms to <30ms!).
+                    let skip_capture = matches!(
+                        instant_action.kind,
+                        ActionKind::LaunchApp | ActionKind::FocusWindow
+                    );
+                    let frame = if skip_capture {
+                        synthetic_instant_frame(now_ms, &instant_action)
+                    } else {
+                        let t_cap = Instant::now();
+                        if let Ok(f) = self.driver.capture_frame().await {
+                            ledger.capture_us += elapsed_us(t_cap);
+                            masked_password_boxes = masked_password_boxes.saturating_add(
+                                u32::try_from(f.blackout_rects.len()).unwrap_or(u32::MAX),
+                            );
+                            f
+                        } else {
+                            ledger.capture_us += elapsed_us(t_cap);
+                            synthetic_instant_frame(now_ms, &instant_action)
                         }
-                        // Gate through ScopeGuard + L0 SafetyGate + Approval + CommitGuard!
-                        let step_outcome = self
-                            .gate_and_execute_step(
-                                &instant_action,
-                                &scope,
-                                &frame,
-                                None,
-                                "Tier 0 Instant (<1 ms)",
-                                active_surface,
-                                self.effective_dry_run(input.dry_run),
-                                self.effective_guide_only(input.guide_only),
-                                &input.speculative_completion_speech,
-                                now_ms,
-                                0,
-                                &mut ledger,
-                                &mut turn_replay,
-                            )
-                            .await;
+                    };
+                    if let Some(target) = instant_action.target.as_mut()
+                        && target.window_id == "win-active"
+                    {
+                        target.window_id.clone_from(&frame.active_window_id);
+                        target.app_name.clone_from(&frame.active_app_name);
+                    }
+
+                    // Gate through ScopeGuard + L0 SafetyGate + Approval + CommitGuard!
+                    let step_outcome = self
+                        .gate_and_execute_step(
+                            &instant_action,
+                            &scope,
+                            &frame,
+                            None,
+                            "Tier 0 Instant (<1 ms)",
+                            active_surface,
+                            self.effective_dry_run(input.dry_run),
+                            self.effective_guide_only(input.guide_only),
+                            &input.speculative_completion_speech,
+                            now_ms,
+                            0,
+                            &mut ledger,
+                            &mut turn_replay,
+                        )
+                        .await;
+
+                    // If Tier-0 `open.app` could not find a matching installed desktop app AND
+                    // an AI planner is configured, fall cleanly through to the AI Planner
+                    // instead of failing the turn!
+                    if matched.rule_name == "open.app"
+                        && self.planner.is_some()
+                        && let StepOutcome::Failed(ref err_reason) = step_outcome
+                        && is_missing_app_launch_error(err_reason)
+                    {
+                        self.runtime.log_session(
+                            "INFO",
+                            "tier0.fallthrough",
+                            &format!(
+                                "rule=open.app reason=\"app not installed; routing to planner\" detail=\"{err_reason}\""
+                            ),
+                        );
+                    } else {
                         return self.finalize_single_step_turn(
                             &input.utterance,
                             step_outcome,
@@ -1252,9 +1306,143 @@ impl<D: DesktopDriver> Orchestrator<D> {
                             turn_replay,
                         );
                     }
-                    ledger.capture_us += elapsed_us(t_cap);
+                }
+                InstantCommand::Sequence(actions) => {
+                    if self.config.mode == Mode::Preempted {
+                        return self.finish_report(
+                            &input.utterance,
+                            TurnOutcome::Preempted {
+                                reason: "Orchestrator is in Preempted mode; say 'resume' first"
+                                    .to_owned(),
+                                latency_us: 0,
+                            },
+                            planner_calls,
+                            decider_calls,
+                            steps_executed,
+                            masked_password_boxes,
+                            caret_flickers_suppressed,
+                            Vec::new(),
+                            0,
+                            Some("Paused from earlier stop; say resume when ready.".to_owned()),
+                            ledger,
+                            turn_replay,
+                        );
+                    }
+                    let is_dry = self.effective_dry_run(input.dry_run);
+                    let is_guide = self.effective_guide_only(input.guide_only);
+                    self.voice_guard.begin_action();
+                    for s in &input.speculative_completion_speech {
+                        let _ = self.voice_guard.submit_utterance(s.clone());
+                    }
+                    let mut seq_outcome: Option<StepOutcome> = None;
+                    let total_steps = actions.len();
+                    for (idx, act) in actions.into_iter().enumerate() {
+                        if let Some((reason, lat_us)) = self.check_preemption(&[]).await {
+                            let settlement = self
+                                .voice_guard
+                                .settle_detailed(ActionSettlement::Preempted, Some(&reason));
+                            let _ = self.emergency_stop(&reason, now_ms).await;
+                            return self.finish_report(
+                                &input.utterance,
+                                TurnOutcome::Preempted {
+                                    reason,
+                                    latency_us: lat_us,
+                                },
+                                planner_calls,
+                                decider_calls,
+                                steps_executed,
+                                masked_password_boxes,
+                                caret_flickers_suppressed,
+                                settlement.released_utterances,
+                                settlement.dropped_utterances,
+                                settlement.honest_notice,
+                                ledger,
+                                turn_replay,
+                            );
+                        }
+                        let frame = synthetic_instant_frame(now_ms, &act);
+                        let step_now = now_ms.saturating_add((idx as u64) * 50);
+                        let res = self
+                            .gate_and_execute_step_within_turn(
+                                &act,
+                                &scope,
+                                &frame,
+                                None,
+                                "Tier 0 Instant Sequence (<1 ms)",
+                                active_surface,
+                                is_dry,
+                                is_guide,
+                                step_now,
+                                steps_executed,
+                                &mut ledger,
+                                &mut turn_replay,
+                            )
+                            .await;
+                        match res {
+                            StepOutcome::Executed => {
+                                steps_executed += 1;
+                                // Allow focused window to receive keyboard focus before next chord.
+                                if idx + 1 < total_steps
+                                    && !is_dry
+                                    && !is_guide
+                                    && matches!(
+                                        act.kind,
+                                        ActionKind::FocusWindow | ActionKind::LaunchApp
+                                    )
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                                }
+                            }
+                            other => {
+                                seq_outcome = Some(other);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(other) = seq_outcome {
+                        return self.finalize_single_step_turn(
+                            &input.utterance,
+                            other,
+                            Some(matched.rule_name),
+                            planner_calls,
+                            decider_calls,
+                            masked_password_boxes,
+                            caret_flickers_suppressed,
+                            ledger,
+                            turn_replay,
+                        );
+                    }
+                    let settlement = self
+                        .voice_guard
+                        .settle_detailed(ActionSettlement::Succeeded, None);
+                    return self.finish_report(
+                        &input.utterance,
+                        TurnOutcome::InstantCompleted {
+                            rule: matched.rule_name,
+                        },
+                        planner_calls,
+                        decider_calls,
+                        steps_executed,
+                        masked_password_boxes,
+                        caret_flickers_suppressed,
+                        settlement.released_utterances,
+                        settlement.dropped_utterances,
+                        settlement.honest_notice,
+                        ledger,
+                        turn_replay,
+                    );
                 }
             }
+        } else {
+            self.runtime.log_session(
+                "INFO",
+                "tier0.fallthrough",
+                &format!(
+                    "reason=\"no deterministic rule matched\" utterance=\"{}\"",
+                    input.utterance
+                ),
+            );
         }
 
         // If already in Preempted mode and command wasn't Resume/Stop, refuse to act.
@@ -1333,6 +1521,20 @@ impl<D: DesktopDriver> Orchestrator<D> {
             }
         };
         ledger.a11y_fetch_us += elapsed_us(t_a11y);
+        self.runtime.log_session(
+            "INFO",
+            "capture",
+            &format!(
+                "app=\"{}\" size={}x{} capture_ms={:.1} a11y_ms={:.1} controls={} masked_pw={}",
+                frame.active_app_name,
+                frame.signature.width,
+                frame.signature.height,
+                us_to_ms_f64(ledger.capture_us),
+                us_to_ms_f64(ledger.a11y_fetch_us),
+                controls.len(),
+                frame.blackout_rects.len()
+            ),
+        );
 
         self.runtime.publish(BrokerStreamEvent::Session {
             event: SessionEvent::ObservationCaptured {
@@ -1737,6 +1939,7 @@ impl<D: DesktopDriver> Orchestrator<D> {
 
             let t_plan = Instant::now();
             planner_calls += 1;
+            let planner_name = planner.profile().display_name.clone();
             let mut stream = match planner
                 .plan_stream_with_options(&plan_req, &plan_opts)
                 .await
@@ -1744,6 +1947,14 @@ impl<D: DesktopDriver> Orchestrator<D> {
                 Ok(s) => s,
                 Err(err) => {
                     ledger.planner_stream_us += elapsed_us(t_plan);
+                    self.runtime.log_session(
+                        "ERROR",
+                        "planner",
+                        &format!(
+                            "backend=\"{planner_name}\" latency_ms={:.1} error=\"{err}\"",
+                            t_plan.elapsed().as_secs_f64() * 1_000.0
+                        ),
+                    );
                     let settlement = self
                         .voice_guard
                         .settle_detailed(ActionSettlement::Failed, Some(&err.to_string()));
@@ -1769,6 +1980,8 @@ impl<D: DesktopDriver> Orchestrator<D> {
 
             let mut emitted_in_round = 0_usize;
             let mut planner_done_needs_more = false;
+            let round_plan_start = t_plan;
+            let mut planned_summaries: Vec<String> = Vec::new();
 
             loop {
                 let t_wait = Instant::now();
@@ -1780,6 +1993,14 @@ impl<D: DesktopDriver> Orchestrator<D> {
                 let event = match item {
                     Ok(ev) => ev,
                     Err(err) => {
+                        self.runtime.log_session(
+                            "ERROR",
+                            "planner",
+                            &format!(
+                                "backend=\"{planner_name}\" latency_ms={:.1} error=\"{err}\"",
+                                round_plan_start.elapsed().as_secs_f64() * 1_000.0
+                            ),
+                        );
                         let settlement = self
                             .voice_guard
                             .settle_detailed(ActionSettlement::Failed, Some(&err.to_string()));
@@ -1812,9 +2033,29 @@ impl<D: DesktopDriver> Orchestrator<D> {
                     }
                     PlannerStreamEvent::Done(resp) => {
                         planner_done_needs_more = resp.needs_more_context;
+                        self.runtime.log_session(
+                            "INFO",
+                            "planner",
+                            &format!(
+                                "backend=\"{planner_name}\" latency_ms={:.1} actions={} plan=[{}]",
+                                round_plan_start.elapsed().as_secs_f64() * 1_000.0,
+                                emitted_in_round,
+                                planned_summaries.join(", ")
+                            ),
+                        );
                     }
                     PlannerStreamEvent::ActionEmitted(raw_action) => {
                         emitted_in_round += 1;
+                        planned_summaries.push(format!(
+                            "{:?}({})",
+                            raw_action.kind,
+                            raw_action
+                                .target
+                                .as_ref()
+                                .and_then(|t| t.label.as_deref())
+                                .or(raw_action.payload.as_deref())
+                                .unwrap_or("")
+                        ));
 
                         // Mid-batch hardware preemption check BEFORE every emitted action!
                         let t_mid_p = Instant::now();
@@ -1939,6 +2180,24 @@ impl<D: DesktopDriver> Orchestrator<D> {
                                     matched_ctrl.as_ref(),
                                 ) {
                                     proven_steps.push(rs);
+                                }
+
+                                // Allow compositor focus transitions to settle before next action
+                                // in a multi-step sequence (e.g. FocusWindow("Brave") -> Ctrl+T).
+                                if matches!(
+                                    grounded_action.kind,
+                                    ActionKind::FocusWindow | ActionKind::LaunchApp
+                                ) && !self.effective_dry_run(input.dry_run)
+                                    && !self.effective_guide_only(input.guide_only)
+                                {
+                                    let settle_ms = if grounded_action.kind == ActionKind::LaunchApp
+                                    {
+                                        200
+                                    } else {
+                                        120
+                                    };
+                                    tokio::time::sleep(std::time::Duration::from_millis(settle_ms))
+                                        .await;
                                 }
 
                                 // Stage 14: Post-Action Settle (`CaretFlickerDetector` + `ProgressGuard`)
@@ -2892,6 +3151,9 @@ impl<D: DesktopDriver> Orchestrator<D> {
         ledger.safety_gate_us += elapsed_us(t_commit);
 
         // === STAGE 13: Foreground-First / Best-Effort BG Execution + Live HUD Scene ===
+        // Arm physical mouse-takeover preemption ONLY for Stage 3 OS input execution (with a
+        // fresh cursor baseline snapshot) so slow planner I/O never false-preempts the turn!
+        let _exec_preempt_guard = ExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
         let t_exec = Instant::now();
         let target_bounds = action
             .target
@@ -2922,10 +3184,27 @@ impl<D: DesktopDriver> Orchestrator<D> {
         }
 
         let driver_res = self.driver.execute(&exec_action).await;
-        ledger.execution_us += elapsed_us(t_exec);
+        let exec_elapsed_us = elapsed_us(t_exec);
+        ledger.execution_us += exec_elapsed_us;
+        let target_desc = exec_action
+            .target
+            .as_ref()
+            .and_then(|t| t.label.as_deref())
+            .or(exec_action.payload.as_deref())
+            .unwrap_or("");
 
         match driver_res {
             Ok(()) => {
+                self.runtime.log_session(
+                    "INFO",
+                    "exec",
+                    &format!(
+                        "action={:?} target=\"{target_desc}\" risk={:?} status=ok exec_ms={:.1}",
+                        exec_action.kind,
+                        decision.risk_tier,
+                        us_to_ms_f64(exec_elapsed_us)
+                    ),
+                );
                 self.runtime.publish(BrokerStreamEvent::Session {
                     event: SessionEvent::ActionExecuted {
                         session_id: self.session_id.clone(),
@@ -2954,6 +3233,16 @@ impl<D: DesktopDriver> Orchestrator<D> {
                 StepOutcome::Executed
             }
             Err(err) => {
+                self.runtime.log_session(
+                    "ERROR",
+                    "exec",
+                    &format!(
+                        "action={:?} target=\"{target_desc}\" risk={:?} status=error exec_ms={:.1} error=\"{err}\"",
+                        exec_action.kind,
+                        decision.risk_tier,
+                        us_to_ms_f64(exec_elapsed_us)
+                    ),
+                );
                 self.runtime.publish(BrokerStreamEvent::Session {
                     event: SessionEvent::ActionExecuted {
                         session_id: self.session_id.clone(),
@@ -3247,9 +3536,9 @@ impl<D: DesktopDriver> Orchestrator<D> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn finish_report(
-        &self,
+        &mut self,
         utterance: &str,
         outcome: TurnOutcome,
         planner_calls: usize,
@@ -3261,8 +3550,107 @@ impl<D: DesktopDriver> Orchestrator<D> {
         dropped_speech_count: usize,
         honest_voice_notice: Option<String>,
         latency: LatencyLedger,
-        replay: Vec<TurnReplayRecord>,
+        mut replay: Vec<TurnReplayRecord>,
     ) -> TurnReport {
+        // Ensure EVERY turn — including failed planner turns, early blocks, preemptions,
+        // and zero-action responses — records a clear redacted step in `/v1/replay` so no
+        // epoch ever silently vanishes.
+        if replay.is_empty() && !utterance.trim().is_empty() {
+            let (status, verdict, risk_tier) = match &outcome {
+                TurnOutcome::Completed => (
+                    "Completed (No Actions)".to_owned(),
+                    "Planner completed without emitting OS actions".to_owned(),
+                    RiskTier::ReadOnly,
+                ),
+                TurnOutcome::InstantCompleted { rule } => (
+                    "Executed".to_owned(),
+                    format!("Instant Tier-0 ({rule})"),
+                    RiskTier::Standard,
+                ),
+                TurnOutcome::Blocked { reason } => (
+                    "Blocked".to_owned(),
+                    reason.clone(),
+                    RiskTier::HardForbidden,
+                ),
+                TurnOutcome::Preempted { reason, .. } => {
+                    ("Preempted".to_owned(), reason.clone(), RiskTier::ReadOnly)
+                }
+                TurnOutcome::Failed { reason } => {
+                    ("Failed".to_owned(), reason.clone(), RiskTier::Standard)
+                }
+                other => (
+                    format!("{other:?}"),
+                    "Turn settled".to_owned(),
+                    RiskTier::Standard,
+                ),
+            };
+            let ts = unix_now_ms();
+            let redacted_utt = self.privacy_redactor.redact(utterance).redacted_text;
+            let redacted_verdict = self.privacy_redactor.redact(&verdict).redacted_text;
+            let next_epoch = u64::try_from(self.replay_timeline.len() + 1).unwrap_or(1);
+            let record = TurnReplayRecord {
+                step_index: 0,
+                epoch: next_epoch,
+                timestamp_ms: ts,
+                app_name: "Desktop".to_owned(),
+                surface: self.config.surface,
+                action_id: format!("turn-{}", &Uuid::new_v4().to_string()[..8]),
+                action_summary: format!("Turn: {redacted_utt}"),
+                grounding_tier: if planner_calls > 0 {
+                    "Streaming Planner".to_owned()
+                } else {
+                    "Orchestrator Turn".to_owned()
+                },
+                risk_tier,
+                safety_verdict: redacted_verdict,
+                masked_password_boxes,
+                status,
+                caret_flicker_suppressed: false,
+                latency: latency.clone(),
+            };
+            self.runtime.record_replay_step(symbiosis_api::ReplayStep {
+                epoch: record.epoch,
+                action_id: record.action_id.clone(),
+                timestamp_ms: record.timestamp_ms,
+                app: record.app_name.clone(),
+                surface: record.surface,
+                action_summary: record.action_summary.clone(),
+                grounding_tier: record.grounding_tier.clone(),
+                risk_tier: record.risk_tier,
+                safety_verdict: record.safety_verdict.clone(),
+                masked_password_boxes: record.masked_password_boxes,
+                status: record.status.clone(),
+                latency: record.latency.to_api_breakdown(),
+            });
+            if self.replay_timeline.len() >= MAX_ORCHESTRATOR_REPLAY_RECORDS {
+                let overflow = self.replay_timeline.len() - MAX_ORCHESTRATOR_REPLAY_RECORDS + 1;
+                self.replay_timeline.drain(..overflow);
+            }
+            self.replay_timeline.push(record.clone());
+            replay.push(record);
+        }
+
+        self.runtime.log_session(
+            if matches!(outcome, TurnOutcome::Failed { .. }) {
+                "ERROR"
+            } else if matches!(outcome, TurnOutcome::Blocked { .. } | TurnOutcome::Preempted { .. }) {
+                "WARN"
+            } else {
+                "INFO"
+            },
+            "turn.done",
+            &format!(
+                "outcome={:?} steps={} planner_calls={} total_ms={:.1} capture_ms={:.1} planner_ms={:.1} exec_ms={:.1}",
+                outcome,
+                steps_executed,
+                planner_calls,
+                latency.total_ms(),
+                us_to_ms_f64(latency.capture_us + latency.a11y_fetch_us),
+                us_to_ms_f64(latency.decider_directed_us + latency.planner_stream_us),
+                us_to_ms_f64(latency.execution_us),
+            ),
+        );
+
         TurnReport {
             session_id: self.session_id.clone(),
             utterance: utterance.to_owned(),
@@ -3282,6 +3670,33 @@ impl<D: DesktopDriver> Orchestrator<D> {
     }
 }
 
+fn synthetic_instant_frame(now_ms: u64, action: &Action) -> CapturedFrame {
+    let (win_id, app_name) = action.target.as_ref().map_or_else(
+        || ("win-active".to_owned(), "Desktop".to_owned()),
+        |t| (t.window_id.clone(), t.app_name.clone()),
+    );
+    CapturedFrame {
+        signature: symbiosis_protocol::FrameSignature {
+            epoch: 0,
+            width: 1920,
+            height: 1080,
+            pixel_hash: "tier0-no-capture".to_owned(),
+            dirty_rects: Vec::new(),
+            captured_at_ms: now_ms,
+        },
+        blackout_rects: Vec::new(),
+        active_window_id: win_id,
+        active_app_name: app_name,
+    }
+}
+
+fn is_missing_app_launch_error(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("could not find installed desktop application")
+        || lower.contains("could not launch application")
+        || lower.contains("could not find windows application")
+}
+
 enum StepOutcome {
     Executed,
     DryRun(String),
@@ -3294,22 +3709,44 @@ enum StepOutcome {
     Failed(String),
 }
 
-/// RAII guard that arms physical preemption monitoring on a [`DesktopDriver`] for the exact
-/// lifetime of an active execution turn and guarantees disarming on drop (even on early return).
-struct PreemptionArmGuard<D: DesktopDriver> {
+/// RAII guard that arms ONLY `Esc x2` hardware preemption across planning/capture so the user
+/// can always abort immediately without accidental mouse twitches during planner network I/O
+/// aborting the turn.
+struct EscapePreemptionGuard<D: DesktopDriver> {
     driver: Arc<D>,
 }
 
-impl<D: DesktopDriver> PreemptionArmGuard<D> {
+impl<D: DesktopDriver> EscapePreemptionGuard<D> {
+    fn arm(driver: Arc<D>) -> Self {
+        driver.set_escape_preemption_armed(true);
+        Self { driver }
+    }
+}
+
+impl<D: DesktopDriver> Drop for EscapePreemptionGuard<D> {
+    fn drop(&mut self) {
+        self.driver.set_escape_preemption_armed(false);
+    }
+}
+
+/// RAII guard that arms physical mouse-takeover preemption strictly during Stage 3 OS input
+/// execution (taking a fresh cursor baseline right as execution begins) and restores
+/// escape-only arming when execution finishes.
+struct ExecutionPreemptionGuard<D: DesktopDriver> {
+    driver: Arc<D>,
+}
+
+impl<D: DesktopDriver> ExecutionPreemptionGuard<D> {
     fn arm(driver: Arc<D>) -> Self {
         driver.set_preemption_armed(true);
         Self { driver }
     }
 }
 
-impl<D: DesktopDriver> Drop for PreemptionArmGuard<D> {
+impl<D: DesktopDriver> Drop for ExecutionPreemptionGuard<D> {
     fn drop(&mut self) {
         self.driver.set_preemption_armed(false);
+        self.driver.set_escape_preemption_armed(true);
     }
 }
 
@@ -3572,6 +4009,11 @@ fn infer_semantic_tags(utterance: &str) -> Vec<String> {
         }
     }
     tags
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn us_to_ms_f64(us: u64) -> f64 {
+    us as f64 / 1_000.0
 }
 
 #[allow(clippy::cast_possible_truncation)]

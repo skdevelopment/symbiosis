@@ -32,6 +32,7 @@ use crate::config::{
     default_secret_key_for_provider, parse_provider_preset, validate_no_secret_in_text,
     validate_optional_url,
 };
+use crate::logs::{SessionLogEntry, SessionLogStore, SessionLogsResponse};
 
 const MAX_REPLAY_STEPS: usize = 2_000;
 const MAX_PENDING_APPROVALS: usize = 128;
@@ -166,6 +167,7 @@ pub struct BrokerRuntimeState {
     secret_store: RwLock<Option<Arc<dyn SecretStore>>>,
     execution_hook: RwLock<Option<Arc<dyn LiveExecutionHook>>>,
     config_dir: Option<PathBuf>,
+    session_logs: SessionLogStore,
     events_tx: broadcast::Sender<BrokerStreamEvent>,
 }
 
@@ -290,8 +292,32 @@ impl BrokerRuntimeState {
             approval_ipc_secret,
             secret_store: RwLock::new(None),
             execution_hook: RwLock::new(None),
+            session_logs: SessionLogStore::new(
+                config_dir.as_deref().map(|d| d.join("session.log")),
+                config_dir.is_some(),
+            ),
             config_dir,
             events_tx,
+        }
+    }
+
+    /// Appends a single-line redacted structured log entry to the in-memory log ring buffer,
+    /// `stderr` (when running live with a config dir), and the rolling `0600` `session.log` file.
+    pub fn log_session(&self, level: &str, stage: &str, message: &str) -> SessionLogEntry {
+        self.session_logs.record(level, stage, message)
+    }
+
+    /// Returns the most recent redacted session logs for `GET /v1/logs?limit=N`.
+    pub fn session_logs(&self, limit: usize) -> SessionLogsResponse {
+        let session_id = self.read_state().session_id.clone();
+        let log_file_path = self
+            .session_logs
+            .file_path()
+            .map(|p| p.display().to_string());
+        SessionLogsResponse {
+            session_id,
+            log_file_path,
+            entries: self.session_logs.recent(limit),
         }
     }
 

@@ -68,6 +68,22 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
     ) -> Self {
         let speaker = Arc::new(AudioSpeaker::spawn_host());
         speaker.set_muted(!runtime.talkback_enabled());
+        let log_runtime = Arc::clone(&runtime);
+        speaker.set_completion_listener(move |ev| {
+            log_runtime.log_session(
+                "INFO",
+                "speaker",
+                &format!(
+                    "sink={} rate={}Hz bytes={} audio_ms={} drain_ms={} reason={}",
+                    ev.sink,
+                    ev.sample_rate,
+                    ev.bytes_written,
+                    ev.audio_duration_ms,
+                    ev.drain_duration_ms,
+                    ev.reason
+                ),
+            );
+        });
         Self {
             driver,
             runtime,
@@ -393,6 +409,11 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 Ok(VoiceEvent::FinalTranscript { text, .. }) => {
                                     let clean = text.trim().to_owned();
                                     if !clean.is_empty() {
+                                        event_runtime.log_session(
+                                            "INFO",
+                                            "voice.turn",
+                                            &format!("source=voice transcript=\"{clean}\""),
+                                        );
                                         if event_runtime.talkback_enabled()
                                             && !event_speaker.is_playback_active()
                                         {
@@ -807,6 +828,12 @@ pub async fn dispatch_voice_event_with_speaker(
                 && runtime.talkback_enabled()
             {
                 sp.play_pcm16(pcm16_le, sample_rate);
+            }
+        }
+        VoiceEvent::AssistantTurnComplete => {
+            // NEVER kill playback on turnComplete: flush + append trailing silence + drain cleanly!
+            if let Some(sp) = speaker {
+                sp.finish_turn();
             }
         }
         VoiceEvent::BargeInInterrupt { .. } => {
