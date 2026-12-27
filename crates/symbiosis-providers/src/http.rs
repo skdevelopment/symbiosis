@@ -155,6 +155,44 @@ impl HttpTransport {
         Ok(())
     }
 
+    /// Sends a `GET` request with an optional per-request timeout and returns the raw UTF-8 body.
+    pub async fn get_text(
+        &self,
+        endpoint_path: &str,
+        extra_headers: &[(&str, &str)],
+        timeout_override: Option<Duration>,
+    ) -> Result<String, ProviderError> {
+        let url = self.endpoint_url(endpoint_path);
+        let headers = build_headers(extra_headers, false)?;
+        let mut req = self.client.get(&url).headers(headers);
+        if let Some(t) = timeout_override {
+            req = req.timeout(t);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| ProviderError::Transport(sanitize_reqwest_error(e)))?;
+
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(ProviderError::RedirectBlocked);
+        }
+
+        let text = response
+            .text()
+            .await
+            .map_err(|e| ProviderError::Transport(sanitize_reqwest_error(e)))?;
+
+        if !status.is_success() {
+            return Err(ProviderError::HttpStatus {
+                status: status.as_u16(),
+                message: truncate_for_error(&text, 512),
+            });
+        }
+
+        Ok(text)
+    }
+
     /// Sends a JSON `POST` and returns the raw UTF-8 response body.
     pub async fn post_json(
         &self,

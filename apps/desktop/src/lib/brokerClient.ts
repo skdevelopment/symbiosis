@@ -14,6 +14,8 @@ import type {
   CreateWorkflowRequest,
   DoctorDiagnostics,
   ExecutionSurface,
+  GrounderStatusResponse,
+  GrounderTestResponse,
   IslandAnchor,
   IslandPreferences,
   MicTestResponse,
@@ -36,6 +38,7 @@ import type {
   StopResponse,
   StudioWindowMode,
   ThemeSpec,
+  UpdateGrounderRequest,
   UpdateProvidersRequest,
   VoiceBridgeState,
   VoiceDevicesResponse,
@@ -446,6 +449,63 @@ function createDefaultVoiceState(): VoiceBridgeState {
   };
 }
 
+export function createDefaultGrounderStatus(): GrounderStatusResponse {
+  return {
+    config: {
+      backend: "auto",
+      local_url: "http://127.0.0.1:8090",
+      local_model: "Dexter-1-0.8B",
+      cloud_fallback: "gemini_computer_use",
+      gemini_model: "gemini-3.5-flash-lite",
+      openai_model: "gpt-4.1-mini",
+      claude_model: "claude-sonnet-4-6",
+      openrouter_model: "bytedance/ui-tars-1.5-7b",
+      timeout_ms: 2500,
+      refine_click_with_label: true,
+    },
+    local_health: {
+      reachable: false,
+      url: "http://127.0.0.1:8090",
+      loaded_model: null,
+      status_label: "Not running",
+      setup_command: "llama-server -hf SteelmanLabs/Dexter-1-0.8B-GGUF --port 8090 -ngl 99",
+    },
+    gemini_ready: false,
+    openai_ready: false,
+    claude_ready: false,
+    openrouter_ready: false,
+    status_badge: "Not Configured",
+    resolved_backend: "a11y_fallback",
+    openrouter_presets: [
+      {
+        id: "bytedance/ui-tars-1.5-7b",
+        label: "UI-TARS 1.5 7B",
+        description: "ByteDance screen-trained GUI grounding model",
+      },
+      {
+        id: "hcompany/holo-3.1-9b",
+        label: "Holo 3.1 9B",
+        description: "High-precision desktop & web UI localizer",
+      },
+      {
+        id: "microsoft/fara-7b",
+        label: "Fara 7B",
+        description: "Compact computer-use grounding model",
+      },
+      {
+        id: "groundnext/groundnext-7b",
+        label: "GroundNext 7B",
+        description: "Dedicated dense-screen UI element localizer",
+      },
+      {
+        id: "qwen/qwen2.5-vl-72b-instruct",
+        label: "Qwen2.5-VL 72B",
+        description: "Large vision-language fallback on OpenRouter",
+      },
+    ],
+  };
+}
+
 function createPreviewSnapshot(): {
   status: StatusResponse;
   providers: ProvidersResponse;
@@ -455,6 +515,7 @@ function createPreviewSnapshot(): {
   accounts: ProviderAccountsReport;
   safety: SafetySettings;
   voice: VoiceBridgeState;
+  grounder: GrounderStatusResponse;
   savedSecrets: Record<string, string>;
   activeApproval: ActiveApprovalPayload | null;
 } {
@@ -721,6 +782,7 @@ function createPreviewSnapshot(): {
     accounts: createDefaultProviderAccounts(),
     safety: createDefaultSafetySettings(),
     voice: createDefaultVoiceState(),
+    grounder: createDefaultGrounderStatus(),
     savedSecrets: {},
     activeApproval: null,
   };
@@ -1971,6 +2033,120 @@ export class BrokerClient {
       executed,
       verdict,
       reasons: [verdict],
+    };
+  }
+
+  /**
+   * Fetches live GUI grounder config, local GPU `llama-server` health, and cloud readiness
+   * from `GET /v1/grounder`.
+   */
+  public async getGrounderStatus(): Promise<GrounderStatusResponse> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<GrounderStatusResponse>("get_grounder_status");
+      } catch {
+        // fall through to direct HTTP or preview
+      }
+    }
+    if (this.connection) {
+      return this.fetchJson<GrounderStatusResponse>("/v1/grounder");
+    }
+    return this.preview.grounder;
+  }
+
+  /**
+   * Updates `[grounder]` settings via `PUT /v1/grounder` (persists to `0600 config.toml`
+   * and hot-reloads the live grounder).
+   */
+  public async updateGrounderConfig(
+    patch: UpdateGrounderRequest
+  ): Promise<GrounderStatusResponse> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<GrounderStatusResponse>("update_grounder_config", { patch });
+      } catch {
+        // fall through to direct HTTP or preview
+      }
+    }
+    if (this.connection) {
+      return this.fetchJson<GrounderStatusResponse>("/v1/grounder", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+    }
+    const nextConfig = {
+      ...this.preview.grounder.config,
+      ...patch,
+    };
+    const nextBadge =
+      nextConfig.backend === "local_llama"
+        ? this.preview.grounder.local_health.reachable
+          ? "Local GPU Ready"
+          : "Not Running"
+        : nextConfig.backend === "gemini_computer_use"
+          ? this.preview.grounder.gemini_ready
+            ? "Gemini Ready"
+            : "Not Configured"
+          : nextConfig.backend === "openai_computer_use"
+            ? this.preview.grounder.openai_ready
+              ? "OpenAI Ready"
+              : "Not Configured"
+            : nextConfig.backend === "claude_computer_use"
+              ? this.preview.grounder.claude_ready
+                ? "Claude Ready"
+                : "Not Configured"
+              : nextConfig.backend === "openrouter_gui"
+                ? this.preview.grounder.openrouter_ready
+                  ? "OpenRouter Ready"
+                  : "Not Configured"
+                : this.preview.grounder.gemini_ready
+                  ? "Gemini Ready"
+                  : "Not Configured";
+
+    this.preview.grounder = {
+      ...this.preview.grounder,
+      config: nextConfig,
+      local_health: {
+        ...this.preview.grounder.local_health,
+        url: nextConfig.local_url,
+      },
+      status_badge: nextBadge,
+      resolved_backend:
+        nextConfig.backend === "auto" ? nextConfig.cloud_fallback : nextConfig.backend,
+    };
+    return this.preview.grounder;
+  }
+
+  /**
+   * Runs a non-destructive live GUI grounder self-test (`POST /v1/grounder/test`).
+   */
+  public async testGrounder(target?: string): Promise<GrounderTestResponse> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<GrounderTestResponse>("test_grounder", {
+          target: target ?? null,
+        });
+      } catch {
+        // fall through to direct HTTP or preview
+      }
+    }
+    if (this.connection) {
+      return this.fetchJson<GrounderTestResponse>("/v1/grounder/test", {
+        method: "POST",
+        body: JSON.stringify({ target: target ?? null }),
+      });
+    }
+    const effTarget = target?.trim() || "most prominent button or sidebar item";
+    return {
+      ok: true,
+      backend: this.preview.grounder.resolved_backend,
+      target: effTarget,
+      x: 2058,
+      y: 312,
+      normalized_x: 40,
+      normalized_y: 217,
+      latency_ms: 215,
+      message: `Preview test grounded "${effTarget}" to (2058, 312) [norm 40, 217] in 215 ms`,
     };
   }
 

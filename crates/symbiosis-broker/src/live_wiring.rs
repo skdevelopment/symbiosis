@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use symbiosis_api::{
-    BrokerRuntimeState, LiveExecutionHook, MicTestResponse, SessionCommandRequest,
-    SessionCommandResponse, TestMicRequest, VoiceDevicesResponse, VoiceInputMode, VoiceMode,
-    VoiceReadinessSnapshot,
+    BrokerRuntimeState, GrounderBackendKind, GrounderTestRequest, GrounderTestResponse,
+    LiveExecutionHook, MicTestResponse, SessionCommandRequest, SessionCommandResponse,
+    TestMicRequest, VoiceDevicesResponse, VoiceInputMode, VoiceMode, VoiceReadinessSnapshot,
 };
 use symbiosis_decider::{
     ApiSecret, CompositeDecider, DEFAULT_GEMINI_LOGPROBS_MODEL, DEFAULT_OPENAI_LOGPROBS_MODEL,
@@ -30,11 +30,13 @@ use symbiosis_protocol::{
     Action, ActionKind, ApprovalChallenge, ApprovalProfile, Mode, RiskTier, ToctouSnapshot,
 };
 use symbiosis_providers::{
-    AnthropicMessagesProvider, CliBridgeProtocol, CliBridgeSandboxSpec,
-    DEFAULT_GEMINI_FAST_VISION_MODEL, GeminiFastVisionClient, GeminiProvider, OpenAiCompatProvider,
-    OpenAiResponsesProvider, PlannerProvider, ProviderError, ProviderKind, ProviderProfile,
-    ProviderSecret, SandboxedCliBridgeProvider, WireProtocol, build_account_bridge_provider,
-    builtin_provider_catalog, detect_provider_accounts, primary_available_account,
+    AnthropicMessagesProvider, AutoCascadeGrounder, ClaudeComputerUseGrounder, CliBridgeProtocol,
+    CliBridgeSandboxSpec, DEFAULT_GEMINI_FAST_VISION_MODEL, GeminiComputerUseGrounder,
+    GeminiFastVisionClient, GeminiProvider, GuiGrounder, LocalLlamaGrounder, OpenAiCompatProvider,
+    OpenAiComputerUseGrounder, OpenAiResponsesProvider, OpenRouterGuiGrounder, PlannerProvider,
+    ProviderError, ProviderKind, ProviderProfile, ProviderSecret, SandboxedCliBridgeProvider,
+    WireProtocol, build_account_bridge_provider, builtin_provider_catalog,
+    detect_provider_accounts, primary_available_account,
 };
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -50,7 +52,7 @@ use crate::engine::{ApprovalProvider, compute_toctou_pixel_diff_ratio};
 use crate::instant::InstantMatcher;
 use crate::live_tools::{
     DEFAULT_FAST_VISION_MAX_STEPS, DesktopToolExecutor, FastVisionLoopOutcome,
-    run_fast_gemini_vision_loop,
+    ToolTranslationError, capture_desktop_observation, run_fast_gemini_vision_loop,
 };
 use crate::voice_bridge::LiveVoiceBridge;
 use crate::{Broker, BrokerConfig, Orchestrator, OrchestratorConfig, TurnInput, TurnOutcome};
@@ -696,7 +698,22 @@ async fn resolve_gemini_api_key_for_wiring(
     runtime: Option<&BrokerRuntimeState>,
     secret_store: Option<&dyn SecretStore>,
 ) -> Option<String> {
-    for key in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+    resolve_named_secret_for_wiring(
+        runtime,
+        secret_store,
+        &["provider.gemini.api_key", "voice.gemini_live.api_key"],
+        "GEMINI_API_KEY",
+    )
+    .await
+}
+
+async fn resolve_named_secret_for_wiring(
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+    store_keys: &[&str],
+    env_var: &str,
+) -> Option<String> {
+    for key in store_keys {
         if let Some(rt) = runtime
             && let Some(s) = rt.get_vaulted_secret(key)
         {
@@ -712,10 +729,145 @@ async fn resolve_gemini_api_key_for_wiring(
             return Some(v.trim().to_owned());
         }
     }
-    std::env::var("GEMINI_API_KEY")
+    std::env::var(env_var)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+}
+
+async fn build_cloud_grounder(
+    kind: GrounderBackendKind,
+    config: &SymbiosisConfig,
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+) -> Option<Arc<dyn GuiGrounder>> {
+    let gcfg = &config.grounder;
+    let timeout_ms = gcfg.timeout_ms.clamp(200, 5_000);
+    match kind {
+        GrounderBackendKind::GeminiComputerUse => {
+            let key = resolve_gemini_api_key_for_wiring(runtime, secret_store).await?;
+            let client = GeminiComputerUseGrounder::new(
+                "https://generativelanguage.googleapis.com",
+                ProviderSecret::new(key),
+                gcfg.gemini_model.clone(),
+                timeout_ms,
+            )
+            .ok()?;
+            Some(Arc::new(client))
+        }
+        GrounderBackendKind::OpenAiComputerUse => {
+            let key = resolve_named_secret_for_wiring(
+                runtime,
+                secret_store,
+                &["provider.openai.api_key"],
+                "OPENAI_API_KEY",
+            )
+            .await?;
+            let client = OpenAiComputerUseGrounder::new(
+                "https://api.openai.com",
+                ProviderSecret::new(key),
+                gcfg.openai_model.clone(),
+                timeout_ms,
+            )
+            .ok()?;
+            Some(Arc::new(client))
+        }
+        GrounderBackendKind::ClaudeComputerUse => {
+            let key = resolve_named_secret_for_wiring(
+                runtime,
+                secret_store,
+                &["provider.anthropic.api_key"],
+                "ANTHROPIC_API_KEY",
+            )
+            .await?;
+            let client = ClaudeComputerUseGrounder::new(
+                "https://api.anthropic.com",
+                ProviderSecret::new(key),
+                gcfg.claude_model.clone(),
+                timeout_ms,
+            )
+            .ok()?;
+            Some(Arc::new(client))
+        }
+        GrounderBackendKind::OpenRouterGui => {
+            let key = resolve_named_secret_for_wiring(
+                runtime,
+                secret_store,
+                &["provider.openrouter_zdr.api_key"],
+                "OPENROUTER_API_KEY",
+            )
+            .await?;
+            let client = OpenRouterGuiGrounder::new(
+                "https://openrouter.ai/api",
+                ProviderSecret::new(key),
+                gcfg.openrouter_model.clone(),
+                timeout_ms,
+            )
+            .ok()?;
+            Some(Arc::new(client))
+        }
+        GrounderBackendKind::Auto | GrounderBackendKind::LocalLlama => None,
+    }
+}
+
+/// Builds the configured pluggable [`GuiGrounder`] from `[grounder]` in [`SymbiosisConfig`].
+pub async fn build_live_grounder(
+    config: &SymbiosisConfig,
+    secret_store: Option<&dyn SecretStore>,
+) -> Option<Arc<dyn GuiGrounder>> {
+    build_live_grounder_with_runtime(config, None, secret_store).await
+}
+
+async fn build_live_grounder_with_runtime(
+    config: &SymbiosisConfig,
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+) -> Option<Arc<dyn GuiGrounder>> {
+    let gcfg = &config.grounder;
+    let timeout_ms = gcfg.timeout_ms.clamp(200, 5_000);
+    match gcfg.backend {
+        GrounderBackendKind::Auto => {
+            let local = LocalLlamaGrounder::new(
+                gcfg.local_url.clone(),
+                gcfg.local_model.clone(),
+                timeout_ms,
+            )
+            .ok()
+            .map(Arc::new);
+
+            let preferred = if gcfg.cloud_fallback.is_cloud() {
+                gcfg.cloud_fallback
+            } else {
+                GrounderBackendKind::GeminiComputerUse
+            };
+            let mut cloud = build_cloud_grounder(preferred, config, runtime, secret_store).await;
+            if cloud.is_none() {
+                for fallback_kind in [
+                    GrounderBackendKind::GeminiComputerUse,
+                    GrounderBackendKind::OpenAiComputerUse,
+                    GrounderBackendKind::ClaudeComputerUse,
+                    GrounderBackendKind::OpenRouterGui,
+                ] {
+                    if fallback_kind == preferred {
+                        continue;
+                    }
+                    if let Some(found) =
+                        build_cloud_grounder(fallback_kind, config, runtime, secret_store).await
+                    {
+                        cloud = Some(found);
+                        break;
+                    }
+                }
+            }
+            Some(Arc::new(AutoCascadeGrounder::new(local, cloud, timeout_ms)))
+        }
+        GrounderBackendKind::LocalLlama => {
+            LocalLlamaGrounder::new(gcfg.local_url.clone(), gcfg.local_model.clone(), timeout_ms)
+                .ok()
+                .map(|g| Arc::new(g) as Arc<dyn GuiGrounder>)
+        }
+        cloud_kind => build_cloud_grounder(cloud_kind, config, runtime, secret_store).await,
+    }
 }
 
 /// Builds a live [`Orchestrator`] wired with the configured [`CompositeDecider`] and
@@ -878,6 +1030,23 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
             Arc::clone(&driver),
             Arc::clone(&runtime),
         ));
+        // Attach the configured pluggable GUI grounder asynchronously on startup so
+        // `click_target` works immediately without blocking sync construction.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let init_exec = Arc::clone(&tool_executor);
+            let init_runtime = Arc::clone(&runtime);
+            let init_store = secret_store.clone();
+            handle.spawn(async move {
+                let cfg = init_runtime.config().config;
+                let g = build_live_grounder_with_runtime(
+                    &cfg,
+                    Some(init_runtime.as_ref()),
+                    init_store.as_deref(),
+                )
+                .await;
+                init_exec.set_grounder(g);
+            });
+        }
         let voice_bridge = LiveVoiceBridge::with_services(
             Arc::clone(&driver),
             Arc::clone(&runtime),
@@ -1221,12 +1390,110 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
         }
         // Invalidate cached Fast Vision client so newly saved Gemini keys take effect immediately.
         *self.fast_vision_client.lock().await = None;
+        // Hot-reload dedicated GUI grounder so newly saved Gemini/OpenAI/Claude/OpenRouter keys
+        // take effect immediately!
+        let new_grounder =
+            build_live_grounder_with_runtime(config, Some(self.runtime.as_ref()), store_ref).await;
+        self.tool_executor.set_grounder(new_grounder);
         // Hot-reload active voice bridge & refresh STT readiness after provider/secret update!
         let snap = self
             .voice_bridge
             .set_mode(config.voice.mode, config.voice.input_mode)
             .await;
         self.runtime.update_voice_readiness(snap);
+    }
+
+    async fn on_grounder_changed(&self, config: &SymbiosisConfig) {
+        let new_grounder = build_live_grounder_with_runtime(
+            config,
+            Some(self.runtime.as_ref()),
+            self.secret_store.as_deref(),
+        )
+        .await;
+        self.tool_executor.set_grounder(new_grounder);
+        self.runtime.log_session(
+            "INFO",
+            "grounder.config",
+            &format!(
+                "backend={} local_url={} cloud_fallback={} timeout_ms={}",
+                config.grounder.backend.as_str(),
+                config.grounder.local_url,
+                config.grounder.cloud_fallback.as_str(),
+                config.grounder.timeout_ms,
+            ),
+        );
+    }
+
+    async fn on_test_grounder(&self, req: &GrounderTestRequest) -> Option<GrounderTestResponse> {
+        let target = req
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("most prominent button or sidebar item")
+            .to_owned();
+
+        // Ensure grounder reflects the very latest config + secrets before running the self-test.
+        let cfg = self.runtime.config().config;
+        let fresh_grounder = build_live_grounder_with_runtime(
+            &cfg,
+            Some(self.runtime.as_ref()),
+            self.secret_store.as_deref(),
+        )
+        .await;
+        self.tool_executor.set_grounder(fresh_grounder);
+
+        let obs = match capture_desktop_observation(self.driver.as_ref(), true).await {
+            Ok(o) => o,
+            Err(err) => {
+                return Some(GrounderTestResponse {
+                    ok: false,
+                    backend: cfg.grounder.backend.as_str().to_owned(),
+                    target,
+                    x: None,
+                    y: None,
+                    normalized_x: None,
+                    normalized_y: None,
+                    latency_ms: 0.0,
+                    message: format!("Capture unavailable for grounder test: {err}"),
+                });
+            }
+        };
+
+        match self
+            .tool_executor
+            .ground_target_on_observation(&target, &obs)
+            .await
+        {
+            Ok(res) => Some(GrounderTestResponse {
+                ok: true,
+                backend: res.backend.clone(),
+                target,
+                x: Some(res.x),
+                y: Some(res.y),
+                normalized_x: Some(res.normalized_x),
+                normalized_y: Some(res.normalized_y),
+                latency_ms: res.latency_ms,
+                message: format!(
+                    "Grounded via {} to ({}, {}) [norm {}, {}] in {:.0} ms",
+                    res.backend, res.x, res.y, res.normalized_x, res.normalized_y, res.latency_ms
+                ),
+            }),
+            Err(
+                ToolTranslationError::SecurityBlocked(reason)
+                | ToolTranslationError::InvalidArgs(reason),
+            ) => Some(GrounderTestResponse {
+                ok: false,
+                backend: cfg.grounder.backend.as_str().to_owned(),
+                target,
+                x: None,
+                y: None,
+                normalized_x: None,
+                normalized_y: None,
+                latency_ms: 0.0,
+                message: reason,
+            }),
+        }
     }
 
     async fn on_capture_live_toctou(

@@ -20,17 +20,18 @@ use symbiosis_protocol::{
     SessionEvent, TargetRef, ThemeSpec, ToctouSnapshot,
 };
 use symbiosis_providers::{
-    ProviderKind, ProviderProfile, builtin_provider_catalog, detect_provider_accounts,
-    primary_available_account,
+    LOCAL_LLAMA_HEALTH_TIMEOUT_MS, ProviderKind, ProviderProfile, builtin_provider_catalog,
+    detect_provider_accounts, openrouter_gui_grounder_presets, primary_available_account,
+    probe_local_llama_health,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::config::{
-    CliBridgePreset, ConfigError, ConfigResponse, DeciderConfig, DeciderKind, ProviderConfig,
-    SymbiosisConfig, VoiceInputMode, VoiceMode, atomic_write_private, default_env_var_for_provider,
-    default_secret_key_for_provider, parse_provider_preset, validate_no_secret_in_text,
-    validate_optional_url,
+    CliBridgePreset, ConfigError, ConfigResponse, DeciderConfig, DeciderKind, GrounderBackendKind,
+    GrounderConfig, ProviderConfig, SymbiosisConfig, VoiceInputMode, VoiceMode,
+    atomic_write_private, default_env_var_for_provider, default_secret_key_for_provider,
+    parse_provider_preset, validate_no_secret_in_text, validate_optional_url,
 };
 use crate::logs::{SessionLogEntry, SessionLogStore, SessionLogsResponse};
 
@@ -41,14 +42,15 @@ const MAX_DENIED_NONCES: usize = 4_096;
 const MAX_TOCTOU_AGE_MS: u64 = 5_000;
 use crate::models::{
     AccountsResponse, ApprovalAttestRequest, ApprovalAttestResponse, BrokerStreamEvent,
-    CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest, DoctorResponse, LatencyBreakdown,
+    CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest, DoctorResponse,
+    GrounderStatusResponse, GrounderTestRequest, GrounderTestResponse, LatencyBreakdown,
     MicTestResponse, PendingApprovalView, ProviderView, ProvidersResponse, ReplayResponse,
     ReplayStep, SafetyResponse, SaveSecretRequest, SaveSecretResponse, SelectAccountRequest,
     SelectAccountResponse, SessionCommandRequest, SessionCommandResponse, SessionSpend,
     StatusResponse, StopResponse, System1DeciderTier, TestApprovalResponse, TestMicRequest,
-    UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest, VoiceDevicesResponse,
-    VoiceReadinessSnapshot, VoiceState, VoiceStatusResponse, VoiceTranscriptRequest,
-    VoiceTranscriptResponse, WorkflowDefinition,
+    UpdateGrounderRequest, UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest,
+    VoiceDevicesResponse, VoiceReadinessSnapshot, VoiceState, VoiceStatusResponse,
+    VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
 };
 
 /// Optional async hook wired by `symbiosis-broker` to connect loopback API mutations
@@ -58,6 +60,10 @@ use crate::models::{
 #[async_trait]
 pub trait LiveExecutionHook: Send + Sync {
     async fn on_provider_changed(&self, _config: &SymbiosisConfig) {}
+    async fn on_grounder_changed(&self, _config: &SymbiosisConfig) {}
+    async fn on_test_grounder(&self, _req: &GrounderTestRequest) -> Option<GrounderTestResponse> {
+        None
+    }
     async fn on_execute_approved_action(&self, _action: &Action) -> Result<(), String> {
         Ok(())
     }
@@ -878,6 +884,237 @@ impl BrokerRuntimeState {
         }
 
         Ok(self.config())
+    }
+
+    /// Returns the currently configured `[grounder]` settings.
+    pub fn grounder_config(&self) -> GrounderConfig {
+        self.read_state().user_config.grounder.clone()
+    }
+
+    /// Probes local `llama-server` health and cloud API key readiness and returns the live
+    /// [`GrounderStatusResponse`] for `GET /v1/grounder`.
+    #[allow(clippy::too_many_lines)]
+    pub async fn grounder_status_live(&self) -> GrounderStatusResponse {
+        let cfg = self.grounder_config();
+        let local_health =
+            probe_local_llama_health(&cfg.local_url, LOCAL_LLAMA_HEALTH_TIMEOUT_MS).await;
+
+        let providers_snap = self.providers_live().await;
+        let is_configured = |kind: ProviderKind| {
+            providers_snap
+                .providers
+                .iter()
+                .any(|p| p.profile.kind == kind && p.api_key_configured)
+        };
+        let gemini_ready = is_configured(ProviderKind::Gemini);
+        let openai_ready = is_configured(ProviderKind::OpenAi);
+        let claude_ready = is_configured(ProviderKind::Anthropic);
+        let openrouter_ready = is_configured(ProviderKind::OpenRouterZdr);
+
+        let cloud_ready_for = |kind: GrounderBackendKind| match kind {
+            GrounderBackendKind::GeminiComputerUse => gemini_ready,
+            GrounderBackendKind::OpenAiComputerUse => openai_ready,
+            GrounderBackendKind::ClaudeComputerUse => claude_ready,
+            GrounderBackendKind::OpenRouterGui => openrouter_ready,
+            GrounderBackendKind::Auto | GrounderBackendKind::LocalLlama => false,
+        };
+
+        let (resolved_backend, status_badge) = match cfg.backend {
+            GrounderBackendKind::Auto => {
+                if local_health.reachable {
+                    ("local_llama".to_owned(), "Local GPU Ready".to_owned())
+                } else if cloud_ready_for(cfg.cloud_fallback) {
+                    (
+                        cfg.cloud_fallback.as_str().to_owned(),
+                        match cfg.cloud_fallback {
+                            GrounderBackendKind::GeminiComputerUse => "Gemini Ready".to_owned(),
+                            GrounderBackendKind::OpenAiComputerUse => "OpenAI Ready".to_owned(),
+                            GrounderBackendKind::ClaudeComputerUse => "Claude Ready".to_owned(),
+                            GrounderBackendKind::OpenRouterGui => "OpenRouter Ready".to_owned(),
+                            _ => "Cloud Ready".to_owned(),
+                        },
+                    )
+                } else if gemini_ready {
+                    ("gemini_computer_use".to_owned(), "Gemini Ready".to_owned())
+                } else if openai_ready {
+                    ("openai_computer_use".to_owned(), "OpenAI Ready".to_owned())
+                } else if claude_ready {
+                    ("claude_computer_use".to_owned(), "Claude Ready".to_owned())
+                } else if openrouter_ready {
+                    ("openrouter_gui".to_owned(), "OpenRouter Ready".to_owned())
+                } else {
+                    ("a11y_fallback".to_owned(), "Not Configured".to_owned())
+                }
+            }
+            GrounderBackendKind::LocalLlama => {
+                if local_health.reachable {
+                    ("local_llama".to_owned(), "Local GPU Ready".to_owned())
+                } else {
+                    ("local_llama".to_owned(), "Not Running".to_owned())
+                }
+            }
+            GrounderBackendKind::GeminiComputerUse => (
+                "gemini_computer_use".to_owned(),
+                if gemini_ready {
+                    "Gemini Ready".to_owned()
+                } else {
+                    "Not Configured".to_owned()
+                },
+            ),
+            GrounderBackendKind::OpenAiComputerUse => (
+                "openai_computer_use".to_owned(),
+                if openai_ready {
+                    "OpenAI Ready".to_owned()
+                } else {
+                    "Not Configured".to_owned()
+                },
+            ),
+            GrounderBackendKind::ClaudeComputerUse => (
+                "claude_computer_use".to_owned(),
+                if claude_ready {
+                    "Claude Ready".to_owned()
+                } else {
+                    "Not Configured".to_owned()
+                },
+            ),
+            GrounderBackendKind::OpenRouterGui => (
+                "openrouter_gui".to_owned(),
+                if openrouter_ready {
+                    "OpenRouter Ready".to_owned()
+                } else {
+                    "Not Configured".to_owned()
+                },
+            ),
+        };
+
+        GrounderStatusResponse {
+            config: cfg,
+            local_health,
+            gemini_ready,
+            openai_ready,
+            claude_ready,
+            openrouter_ready,
+            status_badge,
+            resolved_backend,
+            openrouter_presets: openrouter_gui_grounder_presets(),
+        }
+    }
+
+    /// Validates, persists (`0600` `config.toml`), hot-reloads the live grounder hook, and
+    /// returns the updated [`GrounderStatusResponse`] for `PUT /v1/grounder`.
+    pub async fn update_grounder_live(
+        &self,
+        req: UpdateGrounderRequest,
+    ) -> Result<GrounderStatusResponse, String> {
+        let next_cfg = {
+            let mut cfg = self.read_state().user_config.clone();
+            if let Some(backend) = req.backend {
+                cfg.grounder.backend = backend;
+            }
+            if let Some(url) = req.local_url
+                && !url.trim().is_empty()
+            {
+                url.trim().clone_into(&mut cfg.grounder.local_url);
+            }
+            if let Some(model) = req.local_model
+                && !model.trim().is_empty()
+            {
+                model.trim().clone_into(&mut cfg.grounder.local_model);
+            }
+            if let Some(cf) = req.cloud_fallback {
+                if !cf.is_cloud() {
+                    return Err(
+                        "cloud_fallback must be one of gemini_computer_use, openai_computer_use, claude_computer_use, or openrouter_gui"
+                            .to_owned(),
+                    );
+                }
+                cfg.grounder.cloud_fallback = cf;
+            }
+            if let Some(m) = req.gemini_model
+                && !m.trim().is_empty()
+            {
+                m.trim().clone_into(&mut cfg.grounder.gemini_model);
+            }
+            if let Some(m) = req.openai_model
+                && !m.trim().is_empty()
+            {
+                m.trim().clone_into(&mut cfg.grounder.openai_model);
+            }
+            if let Some(m) = req.claude_model
+                && !m.trim().is_empty()
+            {
+                m.trim().clone_into(&mut cfg.grounder.claude_model);
+            }
+            if let Some(m) = req.openrouter_model
+                && !m.trim().is_empty()
+            {
+                m.trim().clone_into(&mut cfg.grounder.openrouter_model);
+            }
+            if let Some(timeout_ms) = req.timeout_ms {
+                cfg.grounder.timeout_ms = timeout_ms.clamp(200, 5_000);
+            }
+            if let Some(refine) = req.refine_click_with_label {
+                cfg.grounder.refine_click_with_label = refine;
+            }
+            cfg.validate().map_err(|e| e.to_string())?;
+            cfg
+        };
+
+        if let Some(dir) = self.config_dir.as_deref() {
+            next_cfg
+                .save_to_path(&dir.join("config.toml"))
+                .map_err(|e| e.to_string())?;
+        }
+
+        {
+            self.write_state().user_config = next_cfg.clone();
+        }
+
+        if let Some(hook) = self.current_execution_hook() {
+            hook.on_grounder_changed(&next_cfg).await;
+        }
+
+        Ok(self.grounder_status_live().await)
+    }
+
+    /// Runs a live grounder self-test via [`LiveExecutionHook::on_test_grounder`] (or reports
+    /// live readiness status when no live broker hook is attached).
+    pub async fn test_grounder_live(&self, req: GrounderTestRequest) -> GrounderTestResponse {
+        if let Some(hook) = self.current_execution_hook()
+            && let Some(resp) = hook.on_test_grounder(&req).await
+        {
+            return resp;
+        }
+        let target = req
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("active window center")
+            .to_owned();
+        let status = self.grounder_status_live().await;
+        let ok = status.status_badge != "Not Configured" && status.status_badge != "Not Running";
+        GrounderTestResponse {
+            ok,
+            backend: status.resolved_backend.clone(),
+            target,
+            x: None,
+            y: None,
+            normalized_x: None,
+            normalized_y: None,
+            latency_ms: 0.0,
+            message: if ok {
+                format!(
+                    "Grounder ready ({}: {}). Attach live desktop capture for end-to-end coordinate test.",
+                    status.resolved_backend, status.status_badge
+                )
+            } else {
+                format!(
+                    "Grounder not ready ({}). Start local llama-server or configure a cloud API key.",
+                    status.status_badge
+                )
+            },
+        }
     }
 
     /// Tears down any wired live execution hooks (voice subprocesses, isolated native approval

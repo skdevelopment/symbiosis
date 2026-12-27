@@ -7,10 +7,12 @@ use symbiosis_protocol::{
     ApprovalAttestation, ApprovalChallenge, ApprovalProfile, ExecutionSurface, Mode, Rect,
     RiskTier, SafetyPolicyConfig, SessionEvent, ThemeSpec, ToctouSnapshot,
 };
-use symbiosis_providers::{DetectedAccount, ProviderKind, ProviderProfile};
+use symbiosis_providers::{
+    DetectedAccount, LocalLlamaHealth, OpenRouterGrounderPreset, ProviderKind, ProviderProfile,
+};
 use zeroize::ZeroizeOnDrop;
 
-use crate::config::{VoiceInputMode, VoiceMode};
+use crate::config::{GrounderBackendKind, GrounderConfig, VoiceInputMode, VoiceMode};
 
 /// Owned, JSON-deserializable snapshot of host [`OsCapabilities`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -730,4 +732,72 @@ pub struct DoctorResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_store_warning: Option<String>,
     pub timestamp_ms: u64,
+}
+
+/// Live GUI grounder configuration and readiness snapshot returned by `GET /v1/grounder`
+/// and `PUT /v1/grounder`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrounderStatusResponse {
+    pub config: GrounderConfig,
+    pub local_health: LocalLlamaHealth,
+    pub gemini_ready: bool,
+    pub openai_ready: bool,
+    pub claude_ready: bool,
+    pub openrouter_ready: bool,
+    /// Human-readable active status badge (e.g. `"Local GPU Ready"`, `"Gemini Ready"`, `"Not Configured"`).
+    pub status_badge: String,
+    /// Active backend currently resolved for grounding calls (e.g. `"local_llama"`, `"gemini_computer_use"`, `"fallback_only"`).
+    pub resolved_backend: String,
+    pub openrouter_presets: Vec<OpenRouterGrounderPreset>,
+}
+
+/// Partial or full update payload accepted by `PUT /v1/grounder`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateGrounderRequest {
+    #[serde(default)]
+    pub backend: Option<GrounderBackendKind>,
+    #[serde(default)]
+    pub local_url: Option<String>,
+    #[serde(default)]
+    pub local_model: Option<String>,
+    #[serde(default)]
+    pub cloud_fallback: Option<GrounderBackendKind>,
+    #[serde(default)]
+    pub gemini_model: Option<String>,
+    #[serde(default)]
+    pub openai_model: Option<String>,
+    #[serde(default)]
+    pub claude_model: Option<String>,
+    #[serde(default)]
+    pub openrouter_model: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub refine_click_with_label: Option<bool>,
+}
+
+/// Optional request payload for `POST /v1/grounder/test`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrounderTestRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Structured live self-test result returned by `POST /v1/grounder/test`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrounderTestResponse {
+    pub ok: bool,
+    pub backend: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_x: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_y: Option<u16>,
+    pub latency_ms: f64,
+    pub message: String,
 }

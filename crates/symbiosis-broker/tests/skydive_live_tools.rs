@@ -656,3 +656,431 @@ async fn fast_vision_loop_aborts_immediately_on_preemption() {
         .await;
     assert!(matches!(direct.status, DesktopToolStatus::Preempted { .. }));
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn click_target_grounder_resolves_multimonitor_logs_and_enforces_all_safety_invariants() {
+    use async_trait::async_trait;
+    use symbiosis_providers::{
+        GrounderError, GuiGrounder, GuiGroundingRequest, GuiGroundingResult,
+    };
+
+    struct FixedPointGrounder {
+        backend: String,
+        pt: Point,
+        norm: (u16, u16),
+        calls: Arc<AtomicUsize>,
+        seen_jpeg_len: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl GuiGrounder for FixedPointGrounder {
+        fn backend_name(&self) -> &str {
+            &self.backend
+        }
+
+        async fn ground(
+            &self,
+            req: &GuiGroundingRequest<'_>,
+        ) -> Result<GuiGroundingResult, GrounderError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.seen_jpeg_len
+                .store(req.jpeg_frame.len(), Ordering::Release);
+            Ok(GuiGroundingResult {
+                x: self.pt.x,
+                y: self.pt.y,
+                normalized_x: self.norm.0,
+                normalized_y: self.norm.1,
+                confidence: 0.96,
+                backend: self.backend.clone(),
+                latency_ms: 215.0,
+            })
+        }
+    }
+
+    struct FailingGrounder;
+
+    #[async_trait]
+    impl GuiGrounder for FailingGrounder {
+        fn backend_name(&self) -> &'static str {
+            "failing_grounder"
+        }
+
+        async fn ground(
+            &self,
+            _req: &GuiGroundingRequest<'_>,
+        ) -> Result<GuiGroundingResult, GrounderError> {
+            Err(GrounderError::Timeout {
+                backend: "failing_grounder".to_owned(),
+                timeout_ms: 2500,
+            })
+        }
+    }
+
+    let dp1 = Rect {
+        x: 1920,
+        y: 0,
+        width: 3440,
+        height: 1440,
+    };
+    let driver = Arc::new(FakeDesktop::new("hypr:0x101", "orca-ide"));
+    driver.set_monitor_bounds(dp1);
+
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_jpeg = Arc::new(AtomicUsize::new(0));
+    let grounder = Arc::new(FixedPointGrounder {
+        backend: "local_llama".to_owned(),
+        pt: Point { x: 2058, y: 312 },
+        norm: (40, 217),
+        calls: Arc::clone(&calls),
+        seen_jpeg_len: Arc::clone(&seen_jpeg),
+    });
+
+    let executor =
+        DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime)).with_grounder(grounder);
+
+    // 1. Top-level `click_target` resolves exact global pixels on DP-1 & logs `[grounder] ...`!
+    let res = executor
+        .execute_tool_call(
+            "call-ct-1",
+            "click_target",
+            &json!({ "target": "Symbiosis agent in Orca left sidebar" }),
+        )
+        .await;
+    assert_eq!(res.status, DesktopToolStatus::Executed);
+    assert_eq!(driver.cursor(), Point { x: 2058, y: 312 });
+    assert_eq!(
+        res.response_json["grounder"]["backend"],
+        json!("local_llama")
+    );
+    assert_eq!(res.response_json["grounder"]["x"], json!(2058));
+    assert_eq!(res.response_json["grounder"]["y"], json!(312));
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    let logs = runtime.session_logs(20);
+    assert!(
+        logs.entries.iter().any(|e| {
+            e.stage == "grounder"
+                && e.message.contains("[grounder] backend=local_llama")
+                && e.message.contains("px=(2058, 312)")
+                && e.message.contains("norm=(40, 217)")
+        }),
+        "expected structured [grounder] log entry, got {:?}",
+        logs.entries
+    );
+
+    // 2. `click_target` works cleanly inside `batch_actions`!
+    let batch_res = executor
+        .execute_tool_call(
+            "call-ct-batch",
+            "batch_actions",
+            &json!({
+                "steps": [
+                    { "tool": "click_target", "target": "Search bar in Orca" },
+                    { "tool": "type_text", "text": "hello", "submit": true }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(batch_res.status, DesktopToolStatus::Executed);
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+
+    // 3. Security: Grounded target landing on a password box MUST be hard-blocked!
+    let pw_driver = Arc::new(FakeDesktop::new("win-login", "Brave"));
+    pw_driver.set_monitor_bounds(dp1);
+    pw_driver.set_controls(vec![ControlNode {
+        id: "pw-box".to_owned(),
+        window_id: "win-login".to_owned(),
+        role: ControlRole::PasswordField,
+        label: "Password".to_owned(),
+        bounds: Rect {
+            x: 2000,
+            y: 280,
+            width: 140,
+            height: 60,
+        },
+        enabled: true,
+        focused: false,
+        is_password: true,
+    }]);
+    let pw_runtime = make_test_runtime(&pw_driver, ApprovalProfile::HandsFreeAuto);
+    let pw_exec = DesktopToolExecutor::new(Arc::clone(&pw_driver), Arc::clone(&pw_runtime))
+        .with_grounder(Arc::new(FixedPointGrounder {
+            backend: "gemini_computer_use".to_owned(),
+            pt: Point { x: 2058, y: 312 },
+            norm: (40, 217),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_jpeg_len: Arc::new(AtomicUsize::new(0)),
+        }));
+    let pw_res = pw_exec
+        .execute_tool_call(
+            "call-pw-ground",
+            "click_target",
+            &json!({ "target": "input field" }),
+        )
+        .await;
+    assert!(
+        matches!(pw_res.status, DesktopToolStatus::BlockedBySafety { .. }),
+        "grounded click on password box MUST be blocked; got {:?}",
+        pw_res.status
+    );
+    assert_eq!(pw_driver.executed_actions().len(), 0);
+
+    // 4. Security: Excluded password vault active MUST NEVER invoke grounder or execute!
+    let vault_calls = Arc::new(AtomicUsize::new(0));
+    let vault_driver = Arc::new(FakeDesktop::new("win-1p", "1Password"));
+    let vault_runtime = make_test_runtime(&vault_driver, ApprovalProfile::HandsFreeAuto);
+    let vault_exec =
+        DesktopToolExecutor::new(Arc::clone(&vault_driver), Arc::clone(&vault_runtime))
+            .with_grounder(Arc::new(FixedPointGrounder {
+                backend: "gemini_computer_use".to_owned(),
+                pt: Point { x: 100, y: 100 },
+                norm: (100, 100),
+                calls: Arc::clone(&vault_calls),
+                seen_jpeg_len: Arc::new(AtomicUsize::new(0)),
+            }));
+    let vault_res = vault_exec
+        .execute_tool_call(
+            "call-vault-ground",
+            "click_target",
+            &json!({ "target": "Unlock" }),
+        )
+        .await;
+    assert!(matches!(
+        vault_res.status,
+        DesktopToolStatus::BlockedBySafety { .. }
+    ));
+    assert_eq!(
+        vault_calls.load(Ordering::Acquire),
+        0,
+        "grounder MUST NOT be called when an excluded password vault is active"
+    );
+
+    // 5. Security: Negation parity guard blocks clicking "Don't Allow" for target "Allow"!
+    let neg_driver = Arc::new(FakeDesktop::new("win-dialog", "Brave"));
+    neg_driver.set_monitor_bounds(dp1);
+    neg_driver.set_controls(vec![ControlNode {
+        id: "btn-dont-allow".to_owned(),
+        window_id: "win-dialog".to_owned(),
+        role: ControlRole::Button,
+        label: "Don't Allow".to_owned(),
+        bounds: Rect {
+            x: 2010,
+            y: 290,
+            width: 120,
+            height: 44,
+        },
+        enabled: true,
+        focused: false,
+        is_password: false,
+    }]);
+    let neg_runtime = make_test_runtime(&neg_driver, ApprovalProfile::HandsFreeAuto);
+    let neg_exec = DesktopToolExecutor::new(Arc::clone(&neg_driver), Arc::clone(&neg_runtime))
+        .with_grounder(Arc::new(FixedPointGrounder {
+            backend: "local_llama".to_owned(),
+            pt: Point { x: 2058, y: 312 },
+            norm: (40, 217),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_jpeg_len: Arc::new(AtomicUsize::new(0)),
+        }));
+    let neg_res = neg_exec
+        .execute_tool_call("call-neg", "click_target", &json!({ "target": "Allow" }))
+        .await;
+    assert!(
+        matches!(neg_res.status, DesktopToolStatus::BlockedBySafety { .. }),
+        "negation guard MUST block Allow -> Don't Allow, got {:?}",
+        neg_res.status
+    );
+    assert_eq!(neg_driver.executed_actions().len(), 0);
+
+    // 6. Security: Grounded "Place Order" MUST still be intercepted by SafetyGate (AwaitingApproval)!
+    let pay_driver = Arc::new(FakeDesktop::new("win-shop", "Brave"));
+    pay_driver.set_monitor_bounds(dp1);
+    let pay_runtime = make_test_runtime(&pay_driver, ApprovalProfile::HandsFreeAuto);
+    let pay_exec = DesktopToolExecutor::new(Arc::clone(&pay_driver), Arc::clone(&pay_runtime))
+        .with_grounder(Arc::new(FixedPointGrounder {
+            backend: "gemini_computer_use".to_owned(),
+            pt: Point { x: 2400, y: 800 },
+            norm: (140, 556),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_jpeg_len: Arc::new(AtomicUsize::new(0)),
+        }));
+    let pay_res = pay_exec
+        .execute_tool_call(
+            "call-pay-ground",
+            "click_target",
+            &json!({ "target": "Place Order" }),
+        )
+        .await;
+    assert!(
+        matches!(pay_res.status, DesktopToolStatus::AwaitingApproval { .. }),
+        "grounded Place Order click MUST require human approval; got {:?}",
+        pay_res.status
+    );
+    assert_eq!(pay_driver.executed_actions().len(), 0);
+
+    // 7. `click(x, y, target_label)` falls back cleanly to supplied `(x, y)` if grounder times out!
+    let fb_driver = Arc::new(FakeDesktop::new("win-fb", "Brave"));
+    fb_driver.set_monitor_bounds(dp1);
+    let fb_runtime = make_test_runtime(&fb_driver, ApprovalProfile::HandsFreeAuto);
+    let fb_exec = DesktopToolExecutor::new(Arc::clone(&fb_driver), Arc::clone(&fb_runtime))
+        .with_grounder(Arc::new(FailingGrounder));
+    let fb_res = fb_exec
+        .execute_tool_call(
+            "call-fb",
+            "click",
+            &json!({ "x": 500, "y": 500, "target_label": "Search bar" }),
+        )
+        .await;
+    assert_eq!(fb_res.status, DesktopToolStatus::Executed);
+    assert_eq!(
+        fb_driver.cursor(),
+        normalized_to_desktop_pixel(500, 500, dp1)
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn grounder_api_get_put_persists_to_config_toml_and_hot_reloads() {
+    use symbiosis_api::{
+        ApiState, GrounderBackendKind, LocalOriginGuard, SymbiosisConfig, build_loopback_router,
+    };
+    use symbiosis_policy::SecretString;
+    use tower::ServiceExt;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("symbiosis-grounder-api-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+
+    let driver = FakeDesktop::default();
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::ConfirmRisky,
+        &driver.capabilities(),
+        Some(temp_dir.clone()),
+    ));
+    let state = Arc::new(ApiState::with_runtime(
+        LocalOriginGuard::new(SecretString::new("tok-grounder".to_owned())),
+        Arc::clone(&runtime),
+    ));
+    let app = build_loopback_router(state);
+
+    // 1. GET /v1/grounder returns defaults + OpenRouter presets + setup command.
+    let get_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/v1/grounder")
+                .header("Host", "127.0.0.1:47777")
+                .header("Authorization", "Bearer tok-grounder")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("get /v1/grounder");
+    assert_eq!(get_resp.status(), axum::http::StatusCode::OK);
+    let get_body = axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let get_json: Value = serde_json::from_slice(&get_body).unwrap();
+    assert_eq!(get_json["config"]["backend"], json!("auto"));
+    assert_eq!(
+        get_json["config"]["local_url"],
+        json!("http://127.0.0.1:8090")
+    );
+    assert!(
+        get_json["local_health"]["setup_command"]
+            .as_str()
+            .unwrap()
+            .contains("llama-server")
+    );
+    assert!(get_json["openrouter_presets"].as_array().unwrap().len() >= 4);
+
+    // 2. PUT /v1/grounder updates backend + models and persists cleanly to 0600 config.toml!
+    let put_payload = json!({
+        "backend": "openrouter_gui",
+        "local_url": "http://127.0.0.1:8095",
+        "openrouter_model": "hcompany/holo-3.1-9b",
+        "timeout_ms": 1800,
+        "refine_click_with_label": false
+    })
+    .to_string();
+    let put_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri("/v1/grounder")
+                .header("Host", "127.0.0.1:47777")
+                .header("Authorization", "Bearer tok-grounder")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(put_payload))
+                .unwrap(),
+        )
+        .await
+        .expect("put /v1/grounder");
+    assert_eq!(put_resp.status(), axum::http::StatusCode::OK);
+    let put_body = axum::body::to_bytes(put_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let put_json: Value = serde_json::from_slice(&put_body).unwrap();
+    assert_eq!(put_json["config"]["backend"], json!("openrouter_gui"));
+    assert_eq!(
+        put_json["config"]["local_url"],
+        json!("http://127.0.0.1:8095")
+    );
+    assert_eq!(
+        put_json["config"]["openrouter_model"],
+        json!("hcompany/holo-3.1-9b")
+    );
+    assert_eq!(put_json["config"]["timeout_ms"], json!(1800));
+    assert_eq!(put_json["config"]["refine_click_with_label"], json!(false));
+
+    // Reload persisted config.toml from disk to verify persistence!
+    let loaded = SymbiosisConfig::load_or_default(&temp_dir.join("config.toml")).expect("reload");
+    assert_eq!(loaded.grounder.backend, GrounderBackendKind::OpenRouterGui);
+    assert_eq!(loaded.grounder.local_url, "http://127.0.0.1:8095");
+    assert_eq!(loaded.grounder.openrouter_model, "hcompany/holo-3.1-9b");
+    assert_eq!(loaded.grounder.timeout_ms, 1800);
+    assert!(!loaded.grounder.refine_click_with_label);
+
+    // 3. Security: PUT /v1/grounder rejects plaintext secret tokens in model/URL fields!
+    let bad_put = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri("/v1/grounder")
+                .header("Host", "127.0.0.1:47777")
+                .header("Authorization", "Bearer tok-grounder")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({ "gemini_model": "AIzaSyLeakedSecretKey12345" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("bad put");
+    assert_eq!(bad_put.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // 4. POST /v1/grounder/test responds cleanly!
+    let test_resp = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/grounder/test")
+                .header("Host", "127.0.0.1:47777")
+                .header("Authorization", "Bearer tok-grounder")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({ "target": "Write button" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("post /v1/grounder/test");
+    assert_eq!(test_resp.status(), axum::http::StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

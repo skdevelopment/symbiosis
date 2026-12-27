@@ -8,6 +8,8 @@ import { SettingsVoiceTab } from "./SettingsVoiceTab";
 import type { StreamFeedItem } from "./LiveCommandPanel";
 import type {
   ApprovalCategory,
+  GrounderStatusResponse,
+  GrounderTestResponse,
   IslandPreferences,
   MicTestResponse,
   ProviderAccountKind,
@@ -19,6 +21,7 @@ import type {
   SaveSecretResponse,
   SettingsSubTab,
   ThemeSpec,
+  UpdateGrounderRequest,
   UpdateProvidersRequest,
   VoiceBridgeState,
   VoiceDevicesResponse,
@@ -48,11 +51,15 @@ export interface SettingsPanelProps {
   accounts: ProviderAccountsReport;
   providers: ProvidersResponse;
   savedSecrets: Record<string, string>;
+  grounder?: GrounderStatusResponse;
   onSelectAccount: (accountId: ProviderAccountKind, tosOptIn?: boolean) => Promise<void>;
   onRefreshAccounts: () => Promise<void>;
   onSaveSecret: (provider: string, secret: string) => Promise<SaveSecretResponse>;
   onSelectLocalModel: (backend: ProviderKind, baseUrl: string, model: string) => Promise<void>;
   onSaveProviders: (update: UpdateProvidersRequest) => Promise<void>;
+  onUpdateGrounder?: (patch: UpdateGrounderRequest) => Promise<void>;
+  onTestGrounder?: (target?: string) => Promise<GrounderTestResponse>;
+  onRefreshGrounder?: () => Promise<void>;
   safety: SafetySettings;
   onUpdateSafety: (patch: SafetySettingsPatch) => Promise<void>;
   onTriggerTestApproval: (category: ApprovalCategory) => Promise<void>;
@@ -77,11 +84,15 @@ export function SettingsPanel({
   accounts,
   providers,
   savedSecrets,
+  grounder,
   onSelectAccount,
   onRefreshAccounts,
   onSaveSecret,
   onSelectLocalModel,
   onSaveProviders,
+  onUpdateGrounder,
+  onTestGrounder,
+  onRefreshGrounder,
   safety,
   onUpdateSafety,
   onTriggerTestApproval,
@@ -153,10 +164,14 @@ export function SettingsPanel({
             accounts={accounts}
             providers={providers}
             savedSecrets={savedSecrets}
+            grounder={grounder}
             onSelectAccount={onSelectAccount}
             onRefreshAccounts={onRefreshAccounts}
             onSaveSecret={onSaveSecret}
             onSelectLocalModel={onSelectLocalModel}
+            onUpdateGrounder={onUpdateGrounder}
+            onTestGrounder={onTestGrounder}
+            onRefreshGrounder={onRefreshGrounder}
           />
         </TabsContent>
 
@@ -171,7 +186,9 @@ export function SettingsPanel({
         <TabsContent value="advanced">
           <SettingsAdvancedTab
             providers={providers}
+            grounder={grounder}
             onSaveProviders={onSaveProviders}
+            onUpdateGrounder={onUpdateGrounder}
             recentEvents={recentEvents}
           />
         </TabsContent>

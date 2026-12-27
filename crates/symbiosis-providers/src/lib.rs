@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod anthropic;
 pub mod cli_bridge;
 pub mod gemini;
+pub mod grounder;
 pub mod http;
 pub mod openai_compat;
 pub mod openai_responses;
@@ -30,6 +31,17 @@ pub use cli_bridge::{CliBridgeProtocol, EphemeralScreenshotGuard, SandboxedCliBr
 pub use gemini::{
     DEFAULT_GEMINI_FAST_VISION_MODEL, FastVisionStepResponse, FastVisionToolCall,
     GeminiFastVisionClient, GeminiProvider,
+};
+pub use grounder::{
+    A11yHint, AutoCascadeGrounder, ClaudeComputerUseGrounder, CoordSpace,
+    DEFAULT_CLAUDE_GROUNDER_MODEL, DEFAULT_GEMINI_GROUNDER_MODEL, DEFAULT_GROUNDER_TIMEOUT_MS,
+    DEFAULT_LOCAL_LLAMA_MODEL, DEFAULT_LOCAL_LLAMA_SETUP_COMMAND, DEFAULT_LOCAL_LLAMA_URL,
+    DEFAULT_OPENAI_GROUNDER_MODEL, DEFAULT_OPENROUTER_GROUNDER_MODEL, GeminiComputerUseGrounder,
+    GrounderError, GroundingRequest as GuiGroundingRequest, GroundingResult as GuiGroundingResult,
+    GuiGrounder, LOCAL_LLAMA_HEALTH_TIMEOUT_MS, LocalLlamaGrounder, LocalLlamaHealth,
+    OpenAiComputerUseGrounder, OpenRouterGrounderPreset, OpenRouterGuiGrounder, ParsedCoord,
+    grounder_has_negation_parity, is_negative_label, map_parsed_coord_to_result, match_a11y_target,
+    openrouter_gui_grounder_presets, parse_grounding_coords, probe_local_llama_health,
 };
 pub use http::{
     ActionStreamParser, DEFAULT_POOL_IDLE_TIMEOUT_SECS, HttpTransport, HttpTransportConfig,

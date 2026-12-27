@@ -41,12 +41,13 @@ Rules: \
 1. ALWAYS respond conversationally RIGHT AWAY in 1 short natural sentence (2 to 6 words, for example: 'Sure, opening Thunderbird for you.', 'On it, pulling up burgers on Uber Eats.', 'Let me check Orca on the left.') BEFORE or AS you start executing tools — NEVER stay silent while thinking or running tools! \
 2. If a task takes more than 2 steps, give brief natural spoken updates as you go (for example: 'Found Cable, typing your message now.') and briefly confirm once finished — NEVER claim an action succeeded before a tool confirms it. \
 3. You already see the live screen AND receive updated active_window, monitor_bounds, visible_windows (normalized 0..1000 boxes), open_windows, and clickable ui_elements inside EVERY toolResponse — act directly without calling read_screen_elements unless the screen looks unclear. \
-4. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [click(input), type_text('burgers', submit=true)] or [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])]) so you complete them in ONE fast round-trip instead of many single clicks. \
-5. All screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor shown in the screenshot. \
-6. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
-7. If any tool returns status 'awaiting_user_approval', stop calling more tools for that action and briefly tell the user to click Allow on screen. \
-8. If any tool returns status 'blocked_by_safety', respect it immediately and briefly explain why. \
-9. If the user interrupts or says stop, stop acting immediately.";
+4. To click any small button, sidebar item, coding agent, tab, icon, or text field accurately, prefer click_target(target=\"...\") with a clear visual description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Search bar in Discord') — Symbiosis resolves it with a dedicated pixel-accurate GUI grounder! \
+5. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [click_target('Search bar'), type_text('burgers', submit=true)] or [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])]) so you complete them in ONE fast round-trip instead of many single clicks. \
+6. When using raw click(x, y) or move_mouse(x, y), screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor shown in the screenshot. \
+7. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
+8. If any tool returns status 'awaiting_user_approval', stop calling more tools for that action and briefly tell the user to click Allow on screen. \
+9. If any tool returns status 'blocked_by_safety', respect it immediately and briefly explain why. \
+10. If the user interrupts or says stop, stop acting immediately.";
 
 /// Structured response payload sent back to Gemini Live via `toolResponse.functionResponses[]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +86,29 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                     }
                 },
                 "required": ["app_name"]
+            }
+        }),
+        json!({
+            "name": "click_target",
+            "description": "Resolves a visual UI element description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Search bar in Discord') with Symbiosis's dedicated pixel-accurate GUI grounder and clicks it.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "target": {
+                        "type": "STRING",
+                        "description": "Clear visual description of the button, sidebar item, icon, tab, or field to click."
+                    },
+                    "button": {
+                        "type": "STRING",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button to click (default 'left')."
+                    },
+                    "double_click": {
+                        "type": "BOOLEAN",
+                        "description": "Whether to double-click (default false)."
+                    }
+                },
+                "required": ["target"]
             }
         }),
         json!({
@@ -230,6 +254,7 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                                     "type": "STRING",
                                     "enum": [
                                         "launch_or_focus_app",
+                                        "click_target",
                                         "click",
                                         "move_mouse",
                                         "type_text",
@@ -240,6 +265,7 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                                     "description": "Action tool name for this step."
                                 },
                                 "app_name": { "type": "STRING" },
+                                "target": { "type": "STRING" },
                                 "x": { "type": "INTEGER" },
                                 "y": { "type": "INTEGER" },
                                 "button": {
