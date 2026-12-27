@@ -9,6 +9,7 @@ use tauri::{AppHandle, CloseRequestApi, Emitter, Manager, Window};
 
 use crate::approval_window;
 use crate::broker_bridge::{self, LocalBridgeFallbackState, SafetySettingsPatch};
+use crate::island::{self, IslandAnchor, IslandRuntimeState};
 
 pub const MENU_OPEN_STUDIO: &str = "open_studio";
 pub const MENU_TOGGLE_ISLAND: &str = "toggle_island";
@@ -54,10 +55,18 @@ pub fn toggle_island_window(app: &AppHandle, visible: Option<bool>) -> Result<bo
     let currently_visible = window.is_visible().map_err(|err| err.to_string())?;
     let next_visible = visible.unwrap_or(!currently_visible);
     if next_visible {
-        let _ = crate::position_island_window_top_center(app);
+        let anchor = app
+            .try_state::<IslandRuntimeState>()
+            .and_then(|s| s.prefs.lock().ok().map(|p| p.anchor))
+            .unwrap_or(IslandAnchor::TopCenter);
+        let _ = island::position_island_window_for_anchor(app, anchor);
+        let _ = window.set_ignore_cursor_events(false);
         window.show().map_err(|err| err.to_string())?;
     } else {
         window.hide().map_err(|err| err.to_string())?;
+    }
+    if let Some(state) = app.try_state::<IslandRuntimeState>() {
+        state.visible.store(next_visible, Ordering::SeqCst);
     }
     let _ = app.emit("symbiosis:island-visibility", next_visible);
     Ok(next_visible)
@@ -254,6 +263,9 @@ pub fn handle_window_close_requested(window: &Window, api: &CloseRequestApi) {
     if window.label() == "island" {
         api.prevent_close();
         let _ = window.hide();
+        if let Some(state) = app.try_state::<IslandRuntimeState>() {
+            state.visible.store(false, Ordering::SeqCst);
+        }
         let _ = app.emit("symbiosis:island-visibility", false);
         return;
     }

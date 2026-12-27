@@ -109,14 +109,20 @@ Bind compositor shortcuts (e.g. Hyprland: `bind = ALT, SPACE, exec, symbiosis st
     )
 }
 
-/// Summons and focuses the Floating Dynamic Island, snapping it to top-center and
-/// notifying the frontend to start listening.
+/// Summons and focuses the Floating Dynamic Island, snapping it to its active edge anchor
+/// and notifying the frontend to start listening.
 pub fn summon_dynamic_island(app: &AppHandle) {
     let _ = crate::position_island_window_top_center(app);
     if let Some(window) = app.get_webview_window("island") {
+        let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
         let _ = window.set_ignore_cursor_events(false);
         let _ = window.show();
         let _ = window.set_focus();
+    }
+    if let Some(state) = app.try_state::<crate::island::IslandRuntimeState>() {
+        state
+            .visible
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let _ = app.emit("symbiosis:island-visibility", true);
     let _ = app.emit(

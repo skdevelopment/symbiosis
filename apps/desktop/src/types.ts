@@ -1,3 +1,10 @@
+export type StudioWindowMode = "small" | "large";
+
+export type StudioNavTab = "home" | "routines" | "activity" | "settings";
+
+export type SettingsSubTab = "look" | "voice" | "accounts" | "safety" | "advanced";
+
+/** Legacy alias kept for compatibility with older imports. */
 export type StudioTab =
   | "overview"
   | "replay"
@@ -36,13 +43,19 @@ export interface VoiceBridgeState {
   voice_state?: VoicePipelineState;
   voice_error?: string | null;
   talkback_enabled?: boolean;
+  waveform_bars?: number[];
   last_transcript?: string | null;
+  last_final_transcript?: string | null;
   last_assistant_reply?: string | null;
+  last_assistant_transcript?: string | null;
   mic_detected?: boolean;
   mic_device?: string | null;
   mic_status?: string | null;
   local_stt_available?: boolean;
   stt_hint?: string | null;
+  speaking?: boolean;
+  last_reply?: string | null;
+  voice_level?: number;
 }
 
 export interface VoiceInputDeviceView {
@@ -202,13 +215,46 @@ export type RiskTier =
 
 export type ThemeMode = "light" | "dark" | "system";
 
-export type ThemePresetId =
+export type WireThemePresetId =
   | "clear_liquid"
   | "obsidian_glass"
   | "aurora"
   | "solar"
   | "midnight"
   | "custom";
+
+export type ThemePresetId =
+  | "obsidian_glass"
+  | "tokyo_night"
+  | "catppuccin_mocha"
+  | "catppuccin_latte"
+  | "nord"
+  | "rose_pine"
+  | "gruvbox"
+  | "pure_light"
+  | "clear_liquid"
+  | "aurora"
+  | "solar"
+  | "midnight"
+  | "custom";
+
+export type UiStyleId = "vega" | "maia" | "nova";
+
+export type FontFamilyId =
+  | "inter"
+  | "plus_jakarta_sans"
+  | "dm_sans"
+  | "space_grotesk"
+  | "system_sans"
+  | "jetbrains_mono";
+
+export type IslandAnchor = "top-center" | "top-left" | "top-right" | "bottom-center";
+
+export interface IslandPreferences {
+  anchor: IslandAnchor;
+  autoHide: boolean;
+  edgeHover: boolean;
+}
 
 export interface GlassParams {
   surfaceOpacity: number;
@@ -224,13 +270,19 @@ export interface ThemeSpec {
   accentHex: string;
   secondaryHex: string;
   surfaceHex: string;
+  cardHex?: string;
+  mutedHex?: string;
   textHex: string;
+  fontFamily?: FontFamilyId;
+  uiStyle?: UiStyleId;
+  glassLevel?: number;
+  island?: IslandPreferences;
   glass: GlassParams;
 }
 
 /** Wire representation matching `symbiosis_protocol::ThemeSpec`. */
 export interface WireThemeSpec {
-  preset: ThemePresetId;
+  preset: WireThemePresetId;
   mode: ThemeMode;
   accent_hex: string;
   surface_hex: string;
@@ -250,6 +302,8 @@ export interface DynamicIslandState {
   voice_active: boolean;
   waveform_bars: number[];
   preemption_hint: string;
+  speaking?: boolean;
+  assistant_text?: string | null;
 }
 
 export interface CapabilitiesView {
@@ -451,6 +505,7 @@ export interface SessionCommandResponse {
   executed: boolean;
   verdict: string;
   reasons: string[];
+  reply?: string;
 }
 
 export interface StopResponse {
@@ -548,6 +603,7 @@ export type BrokerStreamEvent =
       stream_event: "assistant_transcript";
       text: string;
       is_final: boolean;
+      speaking?: boolean;
       timestamp_ms: number;
     }
   | {
@@ -639,8 +695,11 @@ export interface DoctorDiagnostics {
 export type IslandActivityState =
   | "idle"
   | "listening"
+  | "hearing"
   | "thinking"
   | "acting"
+  | "speaking"
+  | "error"
   | "confirm"
   | "preempted";
 
@@ -656,4 +715,12 @@ export interface OnboardingState {
   operatingMode: OperatingMode;
   themePreset: ThemePresetId;
   customAccentHex: string;
+}
+
+export interface ConversationEntry {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  timestampMs: number;
+  pending?: boolean;
 }

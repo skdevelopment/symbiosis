@@ -1,0 +1,313 @@
+import { useState } from "react";
+import { Check, Copy, Cpu, RefreshCw, Terminal } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { brokerClient } from "../lib/brokerClient";
+import { buildMcpClientSnippets } from "./DiagnosticsPanel";
+import type { StreamFeedItem } from "./LiveCommandPanel";
+import type {
+  DoctorDiagnostics,
+  ProvidersResponse,
+  System1DeciderTier,
+  UpdateProvidersRequest,
+} from "../types";
+
+const DECIDER_TIERS: { id: System1DeciderTier; label: string }[] = [
+  { id: "gemini_decision2", label: "Gemini Flash-Lite (Fast Decision)" },
+  { id: "open_ai_luna", label: "OpenAI Fast Decider" },
+  { id: "jev", label: "JEV Local Fast Classifier" },
+  { id: "local_nemotron8b", label: "Local Nemotron 8B" },
+  { id: "ollama_logprobs", label: "Ollama Logprobs" },
+];
+
+export interface SettingsAdvancedTabProps {
+  providers: ProvidersResponse;
+  onSaveProviders: (update: UpdateProvidersRequest) => Promise<void>;
+  recentEvents: StreamFeedItem[];
+}
+
+export function SettingsAdvancedTab({
+  providers,
+  onSaveProviders,
+  recentEvents,
+}: SettingsAdvancedTabProps) {
+  const [decider, setDecider] = useState<System1DeciderTier>(providers.active_decider);
+  const [timeoutMs, setTimeoutMs] = useState(String(providers.decider_timeout_ms));
+  const [biasCancel, setBiasCancel] = useState(providers.bias_cancellation_enabled);
+  const [savingDecider, setSavingDecider] = useState(false);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [doctor, setDoctor] = useState<DoctorDiagnostics | null>(null);
+  const [loadingDoctor, setLoadingDoctor] = useState(false);
+
+  const snippets = buildMcpClientSnippets();
+
+  const runDoctor = async () => {
+    setLoadingDoctor(true);
+    try {
+      const diag = await brokerClient.getDoctorDiagnostics();
+      setDoctor(diag);
+    } finally {
+      setLoadingDoctor(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Fast Decision Model Config */}
+      <Card size="sm" className="lg-surface border">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-primary" />
+            Fast Decision Model
+          </CardTitle>
+          <CardDescription>
+            Power-user tuning for the fast action classifier and response timeout.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="gap-3.5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium">Decision Engine</span>
+              <Select
+                value={decider}
+                onValueChange={(val) => {
+                  if (val) setDecider(val as System1DeciderTier);
+                }}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {DECIDER_TIERS.map((tier) => (
+                    <SelectItem key={tier.id} value={tier.id}>
+                      {tier.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium">Timeout (ms)</span>
+              <Input
+                type="number"
+                min={50}
+                max={5000}
+                value={timeoutMs}
+                onChange={(e) => setTimeoutMs(e.target.value)}
+                className="h-9 font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-medium">Bias Calibration</div>
+              <div className="text-[11px] text-muted-foreground">
+                Reduce candidate ordering bias during rapid action selection.
+              </div>
+            </div>
+            <Switch
+              checked={biasCancel}
+              onCheckedChange={setBiasCancel}
+              aria-label="Bias Calibration"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-emerald-500">{savedMsg}</span>
+            <Button
+              type="button"
+              size="xs"
+              disabled={savingDecider}
+              onClick={async () => {
+                setSavingDecider(true);
+                setSavedMsg(null);
+                try {
+                  const parsed = Math.max(50, Math.min(5000, Number(timeoutMs) || 250));
+                  await onSaveProviders({
+                    active_decider: decider,
+                    decider_timeout_ms: parsed,
+                    bias_cancellation_enabled: biasCancel,
+                  });
+                  setSavedMsg("Saved");
+                } finally {
+                  setSavingDecider(false);
+                }
+              }}
+            >
+              {savingDecider ? "Saving…" : "Save Model Config"}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* MCP Quick-Connect Snippets */}
+      <Card size="sm" className="lg-surface border">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Terminal className="h-4 w-4 text-primary" />
+            MCP Connect Config
+          </CardTitle>
+          <CardDescription>
+            Connect Claude Code, Codex, Cursor, OpenCode, or Antigravity via MCP.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="gap-2.5">
+          {snippets.map((item) => (
+            <div
+              key={item.id}
+              className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold">{item.name}</span>
+                  <Badge variant="outline" className="text-[10px]">
+                    {item.format}
+                  </Badge>
+                </div>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(item.snippet);
+                    setCopiedId(item.id);
+                    window.setTimeout(() => setCopiedId(null), 1600);
+                  }}
+                  className="gap-1"
+                >
+                  {copiedId === item.id ? (
+                    <>
+                      <Check className="h-3 w-3" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      Copy
+                    </>
+                  )}
+                </Button>
+              </div>
+              <pre className="overflow-x-auto rounded bg-background/80 p-2 font-mono text-[11px] text-muted-foreground">
+                {item.snippet}
+              </pre>
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+
+      {/* System Diagnostics / Doctor */}
+      <Card size="sm" className="lg-surface border">
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle>Diagnostics &amp; Doctor</CardTitle>
+              <CardDescription>
+                Inspect live OS backends, hotkeys, and broker bridge status.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={loadingDoctor}
+              onClick={() => void runDoctor()}
+              className="gap-1.5"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingDoctor ? "animate-spin" : ""}`} />
+              {doctor ? "Re-run Doctor" : "Run Doctor"}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {!doctor ? (
+            <p className="text-xs text-muted-foreground">
+              Click Run Doctor to probe capture, audio, secret store, and hotkey status.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+              <div className="rounded-md border border-border/60 p-2">
+                <div className="text-[10px] text-muted-foreground">Broker</div>
+                <div className="font-mono">
+                  {doctor.broker_connected
+                    ? `127.0.0.1:${doctor.broker_port ?? 47777}`
+                    : "Standalone Preview"}
+                </div>
+              </div>
+              <div className="rounded-md border border-border/60 p-2">
+                <div className="text-[10px] text-muted-foreground">Display &amp; OS</div>
+                <div className="font-mono">
+                  {doctor.host.os}/{doctor.host.arch} · {doctor.host.display_server}
+                </div>
+              </div>
+              <div className="rounded-md border border-border/60 p-2">
+                <div className="text-[10px] text-muted-foreground">Capture Backend</div>
+                <div className="font-mono truncate">{doctor.host.capture_backend}</div>
+              </div>
+              <div className="rounded-md border border-border/60 p-2">
+                <div className="text-[10px] text-muted-foreground">Secret Store</div>
+                <div className="font-mono truncate">{doctor.host.secret_store}</div>
+              </div>
+              <div className="rounded-md border border-border/60 p-2 sm:col-span-2">
+                <div className="text-[10px] text-muted-foreground">Hotkeys</div>
+                <div className="font-mono">
+                  Summon: {doctor.hotkeys.summon_shortcut} · Stop:{" "}
+                  {doctor.hotkeys.emergency_stop_shortcut}
+                </div>
+                {doctor.hotkeys.fallback_notice && (
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    {doctor.hotkeys.fallback_notice}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Raw Event Stream */}
+      <Card size="sm" className="lg-surface border">
+        <CardHeader>
+          <CardTitle>Raw Event Stream</CardTitle>
+          <CardDescription>Live bridge events for debugging.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {recentEvents.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No events recorded yet.</p>
+          ) : (
+            <ScrollArea className="max-h-48">
+              <div className="flex flex-col gap-1.5 font-mono text-[11px]">
+                {recentEvents.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="flex items-start gap-2 rounded bg-muted/50 px-2 py-1"
+                  >
+                    <Badge variant="outline" className="text-[9px] shrink-0">
+                      {ev.kind}
+                    </Badge>
+                    <span className="text-muted-foreground break-all">{ev.summary}</span>
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

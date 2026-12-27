@@ -14,12 +14,12 @@
     "windows": [
       {
         "label": "studio",
-        "title": "Symbiosis Studio",
+        "title": "Symbiosis",
         "url": "index.html#studio",
-        "width": 1220,
-        "height": 800,
-        "minWidth": 900,
-        "minHeight": 620,
+        "width": 410,
+        "height": 620,
+        "minWidth": 360,
+        "minHeight": 520,
         "resizable": true,
         "center": true
       },
@@ -27,14 +27,15 @@
         "label": "island",
         "title": "Symbiosis Dynamic Island",
         "url": "index.html#island",
-        "width": 680,
-        "height": 184,
+        "width": 560,
+        "height": 144,
         "resizable": false,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false,
+        "focus": false,
         "visible": false
       },
       {
