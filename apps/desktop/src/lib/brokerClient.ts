@@ -1,5 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import { fromWireThemeSpec, presetById, toWireThemeSpec } from "../theme";
+import {
+  DEFAULT_ISLAND_PREFERENCES,
+  fromWireThemeSpec,
+  presetById,
+  toWireThemeSpec,
+} from "../theme";
 import type {
   ActiveApprovalPayload,
   ApprovalCategory,
@@ -9,6 +14,8 @@ import type {
   CreateWorkflowRequest,
   DoctorDiagnostics,
   ExecutionSurface,
+  IslandAnchor,
+  IslandPreferences,
   MicTestResponse,
   OpenApprovalRequest,
   PendingApprovalsResponse,
@@ -26,6 +33,7 @@ import type {
   SessionCommandResponse,
   StatusResponse,
   StopResponse,
+  StudioWindowMode,
   ThemeSpec,
   UpdateProvidersRequest,
   VoiceBridgeState,
@@ -82,7 +90,7 @@ export function parseSseBuffer(buffer: string): {
   return { events, remainder };
 }
 
-function loadPreviewTheme(): ThemeSpec {
+export function loadSavedThemeSpec(): ThemeSpec {
   try {
     const raw = window.localStorage.getItem(PREVIEW_THEME_STORAGE_KEY);
     if (raw) {
@@ -93,6 +101,14 @@ function loadPreviewTheme(): ThemeSpec {
           ...base,
           ...parsed,
           secondaryHex: parsed.secondaryHex ?? base.secondaryHex,
+          fontFamily: parsed.fontFamily ?? base.fontFamily ?? "inter",
+          uiStyle: parsed.uiStyle ?? base.uiStyle ?? "vega",
+          glassLevel: parsed.glassLevel ?? base.glassLevel ?? 55,
+          island: {
+            ...DEFAULT_ISLAND_PREFERENCES,
+            ...(base.island ?? {}),
+            ...(parsed.island ?? {}),
+          },
           glass: { ...base.glass, ...parsed.glass },
         };
       }
@@ -101,6 +117,10 @@ function loadPreviewTheme(): ThemeSpec {
     // ignore storage errors in restricted contexts
   }
   return presetById("obsidian_glass");
+}
+
+function loadPreviewTheme(): ThemeSpec {
+  return loadSavedThemeSpec();
 }
 
 function savePreviewTheme(theme: ThemeSpec): void {
@@ -252,7 +272,16 @@ function adaptBrokerVoiceStatus(raw: Record<string, unknown>): VoiceBridgeState 
   const talkbackEnabled =
     typeof raw.talkback_enabled === "boolean" ? raw.talkback_enabled : true;
   const lastAssistantReply =
-    typeof raw.last_assistant_reply === "string" ? raw.last_assistant_reply : null;
+    typeof raw.last_assistant_reply === "string"
+      ? raw.last_assistant_reply
+      : typeof raw.last_assistant_transcript === "string"
+        ? raw.last_assistant_transcript
+        : typeof raw.last_reply === "string"
+          ? raw.last_reply
+          : null;
+  const waveformBars = Array.isArray(raw.waveform_bars)
+    ? raw.waveform_bars.filter((n): n is number => typeof n === "number")
+    : undefined;
   return {
     listening,
     voice_mode: voiceMode,
@@ -260,6 +289,7 @@ function adaptBrokerVoiceStatus(raw: Record<string, unknown>): VoiceBridgeState 
     voice_state: voiceState,
     voice_error: voiceError,
     talkback_enabled: talkbackEnabled,
+    waveform_bars: waveformBars,
     status: voiceError
       ? `Voice error: ${voiceError}`
       : micStatus && micStatus.length > 0
@@ -268,13 +298,22 @@ function adaptBrokerVoiceStatus(raw: Record<string, unknown>): VoiceBridgeState 
           ? "Listening — speak now"
           : "Click mic or press Alt+Space to talk",
     last_transcript: lastTranscript,
+    last_final_transcript:
+      typeof raw.last_final_transcript === "string" ? raw.last_final_transcript : null,
     last_assistant_reply: lastAssistantReply,
+    last_assistant_transcript:
+      typeof raw.last_assistant_transcript === "string"
+        ? raw.last_assistant_transcript
+        : lastAssistantReply,
     mic_detected: typeof raw.mic_detected === "boolean" ? raw.mic_detected : undefined,
     mic_device: typeof raw.mic_device === "string" ? raw.mic_device : null,
     mic_status: micStatus,
     local_stt_available:
       typeof raw.local_stt_available === "boolean" ? raw.local_stt_available : undefined,
     stt_hint: typeof raw.stt_hint === "string" ? raw.stt_hint : null,
+    speaking: typeof raw.speaking === "boolean" ? raw.speaking : voiceState === "speaking",
+    last_reply: lastAssistantReply,
+    voice_level: typeof raw.voice_level === "number" ? raw.voice_level : undefined,
   };
 }
 
@@ -802,6 +841,61 @@ export class BrokerClient {
     }
   }
 
+  public async positionIslandAnchor(anchor: IslandAnchor): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      await invoke("position_island_anchor", { anchor });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async setIslandPreferences(prefs: IslandPreferences): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      await invoke("set_island_preferences", {
+        anchor: prefs.anchor,
+        autoHide: prefs.autoHide,
+        edgeHover: prefs.edgeHover,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async setStudioWindowMode(mode: StudioWindowMode): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      await invoke("set_studio_window_mode", { mode });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async showStudioWindow(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      return await invoke<boolean>("show_studio_window");
+    } catch {
+      return false;
+    }
+  }
+
+  public async syncAppearance(appearance: {
+    theme: ThemeSpec;
+    speakReplies?: boolean;
+  }): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      return await invoke<boolean>("sync_appearance", { appearance });
+    } catch {
+      return false;
+    }
+  }
+
   public async setIslandClickThrough(ignore: boolean): Promise<boolean | null> {
     if (!isTauriRuntime()) return null;
     try {
@@ -961,10 +1055,21 @@ export class BrokerClient {
     return new Promise((resolve) => {
       const flush = async () => {
         this.themeSyncTimer = null;
+        const preserve = {
+          preset: theme.preset,
+          label: theme.label,
+          fontFamily: theme.fontFamily,
+          uiStyle: theme.uiStyle,
+          glassLevel: theme.glassLevel,
+          island: theme.island,
+          cardHex: theme.cardHex,
+          mutedHex: theme.mutedHex,
+        };
         if (isTauriRuntime()) {
+          void this.syncAppearance({ theme });
           try {
             const saved = await invoke<WireThemeSpec>("sync_theme", { theme: wire });
-            resolve(fromWireThemeSpec(saved, theme.secondaryHex));
+            resolve(fromWireThemeSpec(saved, theme.secondaryHex, preserve));
             return;
           } catch {
             // fall through to direct HTTP only if Tauri invoke fails
@@ -976,7 +1081,7 @@ export class BrokerClient {
               method: "PUT",
               body: JSON.stringify(wire),
             });
-            resolve(fromWireThemeSpec(saved, theme.secondaryHex));
+            resolve(fromWireThemeSpec(saved, theme.secondaryHex, preserve));
             return;
           } catch {
             // keep local theme on transient broker error

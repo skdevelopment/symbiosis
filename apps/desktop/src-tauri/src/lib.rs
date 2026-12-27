@@ -9,11 +9,12 @@
 pub mod approval_window;
 pub mod broker_bridge;
 pub mod hotkeys;
+pub mod island;
 pub mod tray;
 
 use std::sync::atomic::Ordering;
 
-use tauri::{Emitter, LogicalPosition, Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 
 use crate::approval_window::{
     ActiveApprovalPayload, ApprovalWindowState, OpenApprovalRequest, ResolveApprovalResult,
@@ -24,6 +25,7 @@ use crate::broker_bridge::{
     SaveSecretResponse, VoiceBridgeState, VoiceDevicesResponse,
 };
 use crate::hotkeys::HotkeyState;
+use crate::island::{IslandAnchor, IslandPreferencesPayload, IslandRuntimeState};
 use crate::tray::AppLifecycleState;
 
 async fn run_blocking<T, F>(task: F) -> Result<T, String>
@@ -96,49 +98,92 @@ fn toggle_island(app: tauri::AppHandle, visible: Option<bool>) -> Result<bool, S
     tray::toggle_island_window(&app, visible)
 }
 
-/// Snaps the Floating Dynamic Island window to the top-center of the active display.
+/// Snaps the Floating Dynamic Island window flush to the top-center of the active display.
 pub fn position_island_window_top_center(
     app: &tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
-    let window = app
-        .get_webview_window("island")
-        .ok_or_else(|| "Dynamic Island window ('island') is not configured".to_owned())?;
-    let monitor = window
-        .current_monitor()
-        .map_err(|err| err.to_string())?
-        .or_else(|| app.primary_monitor().ok().flatten())
-        .ok_or_else(|| "unable to resolve active display monitor".to_owned())?;
-
-    let scale = monitor.scale_factor().max(0.5);
-    let monitor_pos = monitor.position().to_logical::<f64>(scale);
-    let monitor_size = monitor.size().to_logical::<f64>(scale);
-    let window_size = window
-        .outer_size()
-        .map_or(tauri::LogicalSize::new(620.0, 152.0), |s| {
-            s.to_logical::<f64>(scale)
-        });
-
-    let x = monitor_pos.x + ((monitor_size.width - window_size.width) * 0.5).max(0.0);
-    let y = monitor_pos.y + 18.0;
-
-    window
-        .set_position(LogicalPosition::new(x, y))
-        .map_err(|err| err.to_string())?;
-
-    Ok(serde_json::json!({
-        "x": x,
-        "y": y,
-        "scale_factor": scale,
-        "monitor_width": monitor_size.width,
-        "monitor_height": monitor_size.height
-    }))
+    let anchor = app
+        .try_state::<IslandRuntimeState>()
+        .and_then(|s| s.prefs.lock().ok().map(|p| p.anchor))
+        .unwrap_or(IslandAnchor::TopCenter);
+    island::position_island_window_for_anchor(app, anchor)
 }
 
-/// Positions the Floating Dynamic Island window at the top-center of the active display.
+/// Positions the Floating Dynamic Island window at the active (or top-center) anchor.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 fn position_island_top_center(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     position_island_window_top_center(&app)
+}
+
+/// Positions the Floating Dynamic Island window flush against the requested monitor edge.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+fn position_island_anchor(
+    app: tauri::AppHandle,
+    anchor: String,
+) -> Result<serde_json::Value, String> {
+    let parsed = IslandAnchor::parse(&anchor);
+    if let Some(state) = app.try_state::<IslandRuntimeState>()
+        && let Ok(mut guard) = state.prefs.lock()
+    {
+        guard.anchor = parsed;
+    }
+    let res = island::position_island_window_for_anchor(&app, parsed)?;
+    let _ = app.emit("symbiosis:island-anchor-updated", parsed.as_str());
+    Ok(res)
+}
+
+/// Updates Dynamic Island anchor, auto-hide, and edge-hover preferences across Studio & Island.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+fn set_island_preferences(
+    app: tauri::AppHandle,
+    anchor: String,
+    auto_hide: bool,
+    edge_hover: bool,
+) -> IslandPreferencesPayload {
+    let parsed = IslandAnchor::parse(&anchor);
+    let next = IslandPreferencesPayload {
+        anchor: parsed,
+        auto_hide,
+        edge_hover,
+    };
+    if let Some(state) = app.try_state::<IslandRuntimeState>()
+        && let Ok(mut guard) = state.prefs.lock()
+    {
+        *guard = next.clone();
+    }
+    let _ = island::position_island_window_for_anchor(&app, parsed);
+    let _ = app.emit("symbiosis:island-preferences-updated", &next);
+    next
+}
+
+/// Resizes the main Studio window between Small Mode (`410×620`) and Large Mode (`1040×720`).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+fn set_studio_window_mode(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<serde_json::Value, String> {
+    island::resize_studio_window_mode(&app, &mode)
+}
+
+/// Shows, unminimizes, and focuses the main Studio window (called from the Dynamic Island).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+fn show_studio_window(app: tauri::AppHandle) -> bool {
+    tray::show_studio_window(&app);
+    true
+}
+
+/// Broadcasts rich UI appearance preferences (theme preset, font, style, glass level,
+/// island settings, speak replies) live between Studio and Dynamic Island windows.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+fn sync_appearance(app: tauri::AppHandle, appearance: serde_json::Value) -> bool {
+    let _ = app.emit("symbiosis:appearance-updated", &appearance);
+    true
 }
 
 /// Toggles pointer click-through (`set_ignore_cursor_events`) on the Dynamic Island window.
@@ -444,6 +489,7 @@ pub fn run() {
         .manage(AppLifecycleState::default())
         .manage(HotkeyState::default())
         .manage(ApprovalWindowState::default())
+        .manage(IslandRuntimeState::default())
         .manage(LocalBridgeFallbackState::default());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -459,8 +505,10 @@ pub fn run() {
             // Gracefully tolerate headless / tray-less environments without crashing startup.
             let _ = tray::setup_tray(app);
             let _ = hotkeys::register_global_hotkeys(app);
+            island::configure_transparent_overlay_windows(app.handle());
             let _ = position_island_window_top_center(app.handle());
             let _ = approval_window::position_approval_window_centered(app.handle());
+            island::spawn_edge_hover_monitor(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -475,6 +523,11 @@ pub fn run() {
             broker_status,
             toggle_island,
             position_island_top_center,
+            position_island_anchor,
+            set_island_preferences,
+            set_studio_window_mode,
+            show_studio_window,
+            sync_appearance,
             set_island_click_through,
             sync_theme,
             submit_command,

@@ -40,8 +40,8 @@ function createMemoryStorage(): Pick<Storage, "getItem" | "setItem" | "removeIte
 }
 
 describe("Liquid Glass Theme Engine & JSON Import/Export", () => {
-  it("exports and re-imports all five presets losslessly", () => {
-    expect(LIQUID_GLASS_PRESETS).toHaveLength(5);
+  it("exports and re-imports all eight preloaded presets losslessly", () => {
+    expect(LIQUID_GLASS_PRESETS).toHaveLength(8);
     for (const preset of LIQUID_GLASS_PRESETS) {
       const json = exportThemeJson(preset);
       const parsed = importThemeJson(json);
@@ -81,7 +81,7 @@ describe("Liquid Glass Theme Engine & JSON Import/Export", () => {
     );
     expect(clamped.ok).toBe(true);
     if (clamped.ok) {
-      expect(clamped.theme.glass.surfaceOpacity).toBe(0.95);
+      expect(clamped.theme.glass.surfaceOpacity).toBe(1);
       expect(clamped.theme.glass.blurRadiusPx).toBe(64);
       expect(clamped.theme.glass.borderOpacity).toBe(0.05);
       expect(clamped.theme.glass.glowIntensity).toBe(1);

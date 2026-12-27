@@ -1,44 +1,60 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Command,
+  AlertCircle,
+  ArrowUpRight,
   Mic,
   MicOff,
-  Send,
+  RotateCcw,
   ShieldAlert,
-  Sparkles,
   Square,
   Volume2,
 } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { normalizeWaveform16, useMicAnalyser } from "../lib/useMicAnalyser";
 import type {
   ExecutionSurface,
   IslandActivityState,
+  IslandAnchor,
   OperatingMode,
   SessionCommandResponse,
   VoiceEngineMode,
   VoicePipelineState,
 } from "../types";
 
+export const ISLAND_IDLE_HIDE_DELAY_MS = 4000;
+export const ISLAND_HOVER_LEAVE_HIDE_DELAY_MS = 1200;
+
 export interface DynamicIslandWindowProps {
   mode: OperatingMode;
   onModeChange: (mode: OperatingMode) => void;
   voiceListening: boolean;
+  voicePipelineState?: VoicePipelineState;
+  voiceError?: string | null;
+  isSpeaking?: boolean;
+  assistantReply?: string | null;
+  lastAssistantReply?: string | null;
   onToggleVoice: () => void;
   onStartVoice?: () => void;
   onStopVoice?: () => void;
   voiceMode?: VoiceEngineMode;
-  voicePipelineState?: VoicePipelineState;
-  voiceError?: string | null;
-  lastAssistantReply?: string | null;
   onVoiceModeChange?: (next: VoiceEngineMode) => void;
   surface: ExecutionSurface;
   waveformBars: number[];
   statusText: string;
   lastTranscript?: string | null;
   pendingApprovalCount?: number;
+  pendingApprovalSummary?: string | null;
   onOpenApprovalPopup?: () => void;
+  onDenyQuickConfirm?: () => void;
   onSubmitCommand?: (text: string) => Promise<SessionCommandResponse | void>;
   onEmergencyStop: () => void;
+  onOpenStudio?: () => void;
+  onSetClickThrough?: (ignore: boolean) => void;
+  anchor?: IslandAnchor;
+  autoHide?: boolean;
+  edgeHover?: boolean;
+  edgeHovered?: boolean;
+  summonNonce?: number;
   liveBroker?: boolean;
   framelessWindow?: boolean;
   isLight: boolean;
@@ -50,12 +66,6 @@ export interface IslandActivityPresentation {
   dotColor: string;
   pulse: boolean;
 }
-
-const VOICE_MODES: { id: VoiceEngineMode; shortLabel: string; detail: string }[] = [
-  { id: "local_whisper", shortLabel: "Local Whisper", detail: "Local CPU Whisper ($0 Offline)" },
-  { id: "gemini_live", shortLabel: "Gemini Live", detail: "Gemini Live Full-Duplex" },
-  { id: "openai_realtime", shortLabel: "OpenAI Realtime", detail: "OpenAI Realtime Full-Duplex" },
-];
 
 /**
  * Returns `true` when keyboard Spacebar should NOT be hijacked for Push-to-Talk
@@ -93,37 +103,71 @@ export function isInteractiveOrTypingTarget(target: EventTarget | null): boolean
   return false;
 }
 
-/** Pure state derivation mapping runtime mode, voice, command busy state, and pending approvals to Island indicator state. */
+/** Pure state derivation mapping runtime mode, voice pipeline state, and pending approvals to Island state. */
 export function deriveIslandActivityState(input: {
   mode: OperatingMode;
   voiceListening: boolean;
+  voicePipelineState?: VoicePipelineState;
   isThinking: boolean;
   isActing: boolean;
+  isSpeaking?: boolean;
   pendingApprovalCount: number;
 }): IslandActivityState {
   if (input.mode === "preempted") return "preempted";
   if (input.pendingApprovalCount > 0) return "confirm";
-  if (input.isThinking) return "thinking";
-  if (input.isActing) return "acting";
-  if (input.voiceListening) return "listening";
+  if (input.voicePipelineState === "error") return "error";
+  if (input.isThinking || input.voicePipelineState === "thinking") return "thinking";
+  if (input.isActing || input.voicePipelineState === "acting") return "acting";
+  if (input.isSpeaking || input.voicePipelineState === "speaking") return "speaking";
+  if (input.voicePipelineState === "hearing") return "hearing";
+  if (input.voiceListening || input.voicePipelineState === "listening") return "listening";
   return "idle";
 }
 
-/** Pure human-readable "Talk & Act" status copy for the Dynamic Island. */
+/** Pure helper determining whether the Dynamic Island should remain pulled out from the screen edge. */
+export function shouldIslandBeRevealed(input: {
+  activity: IslandActivityState;
+  voicePipelineState?: VoicePipelineState;
+  autoHide: boolean;
+  pointerInside: boolean;
+  edgeHovered: boolean;
+  recentActivityActive: boolean;
+}): boolean {
+  if (!input.autoHide) return true;
+  if (input.activity !== "idle") return true;
+  if (input.voicePipelineState && input.voicePipelineState !== "idle") return true;
+  if (input.pointerInside || input.edgeHovered) return true;
+  if (input.recentActivityActive) return true;
+  return false;
+}
+
+/** Pure human-readable status copy for the Dynamic Island. */
 export function deriveIslandTalkStatus(input: {
   activity: IslandActivityState;
+  voiceError?: string | null;
   lastTranscript?: string | null;
+  assistantReply?: string | null;
+  pendingApprovalSummary?: string | null;
   statusText?: string;
 }): string {
+  if (input.activity === "error" || input.voiceError) {
+    return `Voice error: ${input.voiceError || input.statusText || "Check microphone"}`;
+  }
   switch (input.activity) {
     case "preempted":
-      return "Stopped · Click Resume";
+      return "Stopped · Tap Resume";
     case "confirm":
-      return "Approval needed";
+      return input.pendingApprovalSummary || "Approval needed";
+    case "speaking":
+      return input.assistantReply ? `Speaking: ${input.assistantReply}` : "Speaking reply…";
     case "acting":
-      return "Acting...";
+      return input.statusText && input.statusText !== "Click mic or press Alt+Space to talk"
+        ? input.statusText
+        : "Acting...";
     case "thinking":
       return input.lastTranscript ? `Heard: ${input.lastTranscript}` : "Thinking...";
+    case "hearing":
+      return input.lastTranscript ? `Hearing: ${input.lastTranscript}` : "Hearing speech…";
     case "listening":
       return input.lastTranscript ? `Heard: ${input.lastTranscript}` : "Listening...";
     case "idle":
@@ -142,6 +186,8 @@ export function transitionIslandActivity(
     | { type: "toggle_voice"; listening: boolean }
     | { type: "command_submitted" }
     | { type: "command_result"; requiresApproval: boolean; executed: boolean }
+    | { type: "speaking_started" }
+    | { type: "speaking_finished" }
     | { type: "action_settled" }
     | { type: "emergency_stop" }
     | { type: "resume" }
@@ -162,6 +208,10 @@ export function transitionIslandActivity(
       if (event.requiresApproval) return "confirm";
       if (event.executed) return "acting";
       return "idle";
+    case "speaking_started":
+      return current === "preempted" ? "preempted" : "speaking";
+    case "speaking_finished":
+      return current === "speaking" ? "idle" : current;
     case "action_settled":
       return current === "acting" ? "listening" : current;
   }
@@ -173,10 +223,16 @@ export function activityPresentation(state: IslandActivityState): IslandActivity
       return { state, label: "Ready", dotColor: "#94A3B8", pulse: false };
     case "listening":
       return { state, label: "Listening", dotColor: "var(--lg-accent)", pulse: true };
+    case "hearing":
+      return { state, label: "Hearing", dotColor: "var(--lg-accent)", pulse: true };
     case "thinking":
       return { state, label: "Thinking", dotColor: "var(--lg-secondary)", pulse: true };
     case "acting":
       return { state, label: "Acting", dotColor: "#34D399", pulse: true };
+    case "speaking":
+      return { state, label: "Speaking", dotColor: "var(--lg-accent)", pulse: true };
+    case "error":
+      return { state, label: "Voice Error", dotColor: "#F43F5E", pulse: true };
     case "confirm":
       return { state, label: "Confirm", dotColor: "#F59E0B", pulse: true };
     case "preempted":
@@ -188,95 +244,139 @@ export function DynamicIslandWindow({
   mode,
   onModeChange,
   voiceListening,
+  voicePipelineState = "idle",
+  voiceError = null,
+  isSpeaking = false,
+  assistantReply = null,
+  lastAssistantReply = null,
   onToggleVoice,
   onStartVoice,
   onStopVoice,
-  voiceMode = "local_whisper",
-  voicePipelineState = "idle",
-  voiceError = null,
-  lastAssistantReply = null,
-  onVoiceModeChange,
   surface: _surface,
   waveformBars,
   statusText,
   lastTranscript,
   pendingApprovalCount = 0,
+  pendingApprovalSummary = null,
   onOpenApprovalPopup,
-  onSubmitCommand,
+  onDenyQuickConfirm,
   onEmergencyStop,
+  onOpenStudio,
+  onSetClickThrough,
+  anchor = "top-center",
+  autoHide = true,
+  edgeHover = true,
+  edgeHovered = false,
+  summonNonce = 0,
   liveBroker = false,
   framelessWindow = true,
   isLight,
 }: DynamicIslandWindowProps) {
-  const [inputExpanded, setInputExpanded] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [isThinking, setIsThinking] = useState(false);
-  const [isActing, setIsActing] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pointerInside, setPointerInside] = useState(false);
+  const [recentActivityActive, setRecentActivityActive] = useState(true);
   const [pttHeld, setPttHeld] = useState(false);
   const [lastEscAt, setLastEscAt] = useState(0);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [dropCycle, setDropCycle] = useState(1);
   const pttStartedCaptureRef = useRef(false);
-  const actingTimerRef = useRef<number | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const wasRevealedRef = useRef(true);
 
-  useEffect(() => {
-    return () => {
-      if (actingTimerRef.current !== null) {
-        window.clearTimeout(actingTimerRef.current);
-      }
-    };
-  }, []);
-
-  // Only open browser getUserMedia in standalone preview; when liveBroker is connected,
-  // drive waveforms strictly from broker /v1/events to prevent duplicate mic contention.
   const mic = useMicAnalyser(!liveBroker && voiceListening && mode !== "preempted");
+  const effectiveReply = lastAssistantReply ?? assistantReply;
 
   const activity = deriveIslandActivityState({
     mode,
     voiceListening: voiceListening || pttHeld,
-    isThinking,
-    isActing,
+    voicePipelineState,
+    isThinking: false,
+    isActing: false,
+    isSpeaking,
     pendingApprovalCount,
   });
   const badge = activityPresentation(activity);
-  const liveStatusLine = submitError
-    ? `Error: ${submitError}`
-    : voiceError
-      ? `Voice error: ${voiceError}`
-      : voicePipelineState === "speaking" && lastAssistantReply
-        ? `Speaking: ${lastAssistantReply}`
-        : voicePipelineState === "hearing" && lastTranscript
-          ? `Hearing: ${lastTranscript}`
-          : deriveIslandTalkStatus({
-              activity,
-              lastTranscript,
-              statusText,
-            });
+  const liveStatusLine = deriveIslandTalkStatus({
+    activity,
+    voiceError,
+    lastTranscript,
+    assistantReply: effectiveReply,
+    pendingApprovalSummary,
+    statusText,
+  });
 
-  const brokerBars16 = normalizeWaveform16(waveformBars);
-  const bars16 =
-    !liveBroker && mic.micActive
-      ? mic.bars.map((val, idx) => Math.max(val, Math.round((brokerBars16[idx] ?? 12) * 0.45)))
-      : brokerBars16;
+  const isBottom = anchor === "bottom-center";
 
-  const activeVoiceInfo =
-    VOICE_MODES.find((v) => v.id === voiceMode) ?? VOICE_MODES[0];
+  // Keep island awake briefly after summoning or activity finishes, then smoothly tuck away.
+  useEffect(() => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
 
-  const cycleVoiceMode = () => {
-    if (!onVoiceModeChange) return;
-    const idx = VOICE_MODES.findIndex((v) => v.id === voiceMode);
-    const next = VOICE_MODES[(idx + 1) % VOICE_MODES.length];
-    onVoiceModeChange(next.id);
-  };
+    if (!autoHide) {
+      setRecentActivityActive(true);
+      return;
+    }
+
+    if (
+      activity !== "idle" ||
+      voicePipelineState !== "idle" ||
+      pointerInside ||
+      (edgeHover && edgeHovered)
+    ) {
+      setRecentActivityActive(true);
+      return;
+    }
+
+    const delay =
+      summonNonce > 0 ? ISLAND_IDLE_HIDE_DELAY_MS : ISLAND_HOVER_LEAVE_HIDE_DELAY_MS;
+    hideTimerRef.current = window.setTimeout(() => {
+      hideTimerRef.current = null;
+      setRecentActivityActive(false);
+    }, delay);
+
+    return () => {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+    };
+  }, [activity, voicePipelineState, autoHide, pointerInside, edgeHover, edgeHovered, summonNonce]);
 
   useEffect(() => {
-    if (inputExpanded) {
-      inputRef.current?.focus();
+    if (summonNonce > 0) {
+      setRecentActivityActive(true);
     }
-  }, [inputExpanded]);
+  }, [summonNonce]);
 
-  // Hold Space (only when not on typing or interactive elements) for Push-to-Talk,
-  // release cleanly on window blur, and handle Double-Escape instant preemption.
+  const revealed = shouldIslandBeRevealed({
+    activity,
+    voicePipelineState,
+    autoHide,
+    pointerInside,
+    edgeHovered: edgeHover && edgeHovered,
+    recentActivityActive,
+  });
+
+  // Trigger liquid-drop meniscus animation when pulling out & toggle click-through when tucked.
+  useEffect(() => {
+    if (revealed && !wasRevealedRef.current) {
+      setDropCycle((n) => n + 1);
+    }
+    wasRevealedRef.current = revealed;
+
+    if (!framelessWindow || !onSetClickThrough) return;
+    if (revealed) {
+      onSetClickThrough(false);
+    } else {
+      const timer = window.setTimeout(() => {
+        onSetClickThrough(true);
+      }, 310);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [revealed, framelessWindow, onSetClickThrough]);
+
+  // Keyboard shortcuts: Double-Escape stops immediately; Space hold for Push-to-Talk.
   useEffect(() => {
     const releasePtt = () => {
       if (!pttStartedCaptureRef.current && !pttHeld) return;
@@ -297,21 +397,14 @@ export function DynamicIslandWindow({
         const now = Date.now();
         if (now - lastEscAt <= 450) {
           onEmergencyStop();
-          setInputExpanded(false);
           setLastEscAt(0);
         } else {
           setLastEscAt(now);
-          if (inputExpanded) setInputExpanded(false);
         }
         return;
       }
 
-      if (
-        e.code === "Space" &&
-        !e.repeat &&
-        !isInteractiveOrTypingTarget(e.target) &&
-        !inputExpanded
-      ) {
+      if (e.code === "Space" && !e.repeat && !isInteractiveOrTypingTarget(e.target)) {
         e.preventDefault();
         setPttHeld(true);
         if (!voiceListening && mode !== "preempted") {
@@ -342,7 +435,6 @@ export function DynamicIslandWindow({
     };
   }, [
     lastEscAt,
-    inputExpanded,
     onEmergencyStop,
     pttHeld,
     voiceListening,
@@ -352,48 +444,115 @@ export function DynamicIslandWindow({
     onStopVoice,
   ]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = draft.trim();
-    if (!text || !onSubmitCommand) return;
-    setDraft("");
-    setSubmitError(null);
-    setIsThinking(true);
-    try {
-      const res = await onSubmitCommand(text);
-      setIsThinking(false);
-      if (res && res.executed) {
-        setIsActing(true);
-        if (actingTimerRef.current !== null) {
-          window.clearTimeout(actingTimerRef.current);
-        }
-        actingTimerRef.current = window.setTimeout(() => {
-          actingTimerRef.current = null;
-          setIsActing(false);
-        }, 1800);
-      }
-    } catch (err) {
-      setIsThinking(false);
-      setSubmitError(err instanceof Error ? err.message : String(err));
-    }
-  };
+  const brokerBars16 = normalizeWaveform16(waveformBars);
+  const bars16 =
+    !liveBroker && mic.micActive
+      ? mic.bars.map((val, idx) => Math.max(val, Math.round((brokerBars16[idx] ?? 12) * 0.45)))
+      : brokerBars16;
 
-  const mutedText = isLight ? "text-slate-600" : "text-zinc-400";
-  const subtleBtn = isLight
-    ? "bg-slate-900/6 text-slate-700 hover:bg-slate-900/12"
-    : "bg-white/8 text-zinc-200 hover:bg-white/14";
+  const activeWave =
+    (voiceListening ||
+      pttHeld ||
+      activity === "hearing" ||
+      activity === "listening" ||
+      activity === "speaking") &&
+    mode !== "preempted" &&
+    activity !== "error";
+  const mutedText = isLight ? "text-slate-600" : "text-zinc-300/80";
 
-  const activeWave = (voiceListening || pttHeld) && mode !== "preempted";
+  const alignClass =
+    anchor === "top-left"
+      ? "items-start justify-start pl-2"
+      : anchor === "top-right"
+        ? "items-start justify-end pr-2"
+        : isBottom
+          ? "items-end justify-center"
+          : "items-start justify-center";
 
-  const content = (
-    <div className="flex flex-col items-center gap-2 w-full max-w-[656px]">
-      {/* Primary Floating Liquid Glass Pill */}
+  const pillAnimClass = revealed
+    ? isBottom
+      ? "island-pill-revealed-bottom"
+      : "island-pill-revealed-top"
+    : isBottom
+      ? "island-pill-hidden-bottom"
+      : "island-pill-hidden-top";
+
+  const pill = (
+    <div
+      className="relative flex flex-col items-center"
+      onMouseEnter={() => setPointerInside(true)}
+      onMouseLeave={() => setPointerInside(false)}
+    >
+      {/* Hidden SVG Metaball Gooey Filter for liquid-drop edge pull-out & snap */}
+      <svg className="sr-only" width="0" height="0" aria-hidden="true">
+        <defs>
+          <filter id="liquid-goo">
+            <feGaussianBlur in="SourceGraphic" stdDeviation="6" result="blur" />
+            <feColorMatrix
+              in="blur"
+              mode="matrix"
+              values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -9"
+              result="goo"
+            />
+            <feComposite in="SourceGraphic" in2="goo" operator="atop" />
+          </filter>
+        </defs>
+      </svg>
+
+      {/* Edge-attached Liquid Meniscus Droplet (stretches from monitor bezel & snaps off) */}
+      {revealed && (
+        <div
+          key={`meniscus-${dropCycle}`}
+          aria-hidden="true"
+          style={{ filter: "url(#liquid-goo)" }}
+          className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-0 ${
+            isBottom ? "bottom-0" : "top-0"
+          }`}
+        >
+          <div
+            className={`h-5 w-24 rounded-full ${
+              isBottom ? "island-meniscus-bottom" : "island-meniscus-top"
+            }`}
+            style={{
+              background:
+                "linear-gradient(180deg, rgba(var(--lg-surface-rgb, 11, 15, 23), 0.96), rgba(var(--lg-accent-rgb, 52, 211, 153), 0.52))",
+            }}
+          />
+        </div>
+      )}
+
+      {/* Chromeless Floating Liquid Glass Pill — ZERO X button, ZERO OS toolbar */}
       <div
-        data-tauri-drag-region={framelessWindow ? "" : undefined}
-        className="lg-island flex w-full items-center justify-between gap-2.5 rounded-full px-3 py-2 select-none transition-all duration-300"
+        key={`pill-${revealed ? dropCycle : "hidden"}`}
+        role="region"
+        aria-label="Symbiosis Dynamic Island"
+        className={`lg-island-pill relative z-10 flex items-center gap-2.5 rounded-full px-2.5 py-2 select-none ${pillAnimClass}`}
+        style={{
+          minWidth: activity === "idle" ? "268px" : "352px",
+          maxWidth: "528px",
+        }}
       >
-        {/* Prominent Glowing Mic Button */}
-        <div className="flex items-center gap-2.5 min-w-0">
+        {/* Left: Tactile Mic / Speaking / Error / Confirm Orb */}
+        {activity === "speaking" ? (
+          <div
+            className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
+            style={{
+              background: "linear-gradient(135deg, var(--lg-accent), var(--lg-secondary))",
+              color: "#071018",
+              boxShadow: "0 0 18px 1px rgba(var(--lg-accent-rgb), 0.55)",
+            }}
+          >
+            <Volume2 className="h-4 w-4 animate-pulse" />
+          </div>
+        ) : activity === "error" ? (
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-500/20 text-rose-400">
+            <AlertCircle className="h-4 w-4" />
+          </div>
+        ) : activity === "confirm" ? (
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-amber-400">
+            <ShieldAlert className="h-4 w-4" />
+          </div>
+        ) : (
           <button
             type="button"
             onClick={() => {
@@ -403,22 +562,17 @@ export function DynamicIslandWindow({
                 onToggleVoice();
               }
             }}
-            aria-label={activeWave ? "Stop listening" : "Start talking"}
-            title={
-              activeWave
-                ? "Listening — click to mute (or release Space)"
-                : "Click mic or press Alt+Space to talk"
-            }
-            className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all duration-200"
+            aria-label={activeWave ? "Stop listening" : "Start listening"}
+            className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all duration-200 cursor-pointer"
             style={{
               background: activeWave
                 ? "linear-gradient(135deg, var(--lg-accent), var(--lg-secondary))"
                 : isLight
                   ? "rgba(15, 23, 42, 0.1)"
                   : "rgba(255, 255, 255, 0.12)",
-              color: activeWave ? "#071018" : undefined,
+              color: activeWave ? "#071018" : "var(--foreground)",
               boxShadow: activeWave
-                ? "0 0 22px 2px rgba(var(--lg-accent-rgb), 0.65)"
+                ? "0 0 20px 2px rgba(var(--lg-accent-rgb), 0.65)"
                 : undefined,
             }}
           >
@@ -431,188 +585,156 @@ export function DynamicIslandWindow({
             {activeWave ? (
               <Mic className="relative h-4 w-4" />
             ) : (
-              <MicOff className="relative h-4 w-4 opacity-75" />
+              <MicOff className="relative h-4 w-4 opacity-80" />
             )}
           </button>
+        )}
 
-          {/* Live 16-Bar Liquid Glass Acoustic Waveform */}
+        {/* Center: Live 16-Bar Acoustic Waveform (Listening / Hearing / Speaking) */}
+        {(activity === "listening" || activity === "hearing" || activity === "speaking") && (
           <div
-            className="flex items-center gap-[2.5px] h-7 px-1"
-            aria-label="Live 16-bar acoustic waveform"
+            className="flex items-center gap-[2px] h-6 px-0.5 shrink-0"
+            aria-label="Live 16-bar voice waveform"
           >
             {bars16.map((amp, idx) => {
-              const clamped = Math.max(10, Math.min(100, amp));
-              const heightPx = activeWave ? Math.round((clamped / 100) * 24) : 4;
+              const clamped = Math.max(8, Math.min(100, amp));
+              const heightPx = Math.round((clamped / 100) * 20);
               return (
                 <span
                   key={idx}
-                  className="w-[2.5px] rounded-full transition-all duration-100"
+                  className="w-[2px] rounded-full transition-all duration-75"
                   style={{
                     height: `${Math.max(4, heightPx)}px`,
-                    opacity: activeWave ? 0.95 : 0.3,
                     backgroundColor:
-                      activity === "preempted"
-                        ? "#F43F5E"
-                        : activity === "confirm"
-                          ? "#F59E0B"
-                          : idx % 2 === 0
-                            ? "var(--lg-accent)"
-                            : "var(--lg-secondary)",
+                      idx % 2 === 0 ? "var(--lg-accent)" : "var(--lg-secondary)",
                   }}
                 />
               );
             })}
           </div>
+        )}
 
-          {/* Crystal-Clear Talk & Act Status Line */}
-          <button
-            type="button"
-            onClick={() => {
-              if (activity === "confirm" && onOpenApprovalPopup) {
-                onOpenApprovalPopup();
-              } else {
-                setInputExpanded((v) => !v);
-              }
-            }}
-            className="flex flex-col text-left min-w-0 group"
-            title={
-              activity === "confirm"
-                ? "Click to inspect pending approval"
-                : "Click to type a command silently"
-            }
-          >
-            <div className="flex items-center gap-1.5">
-              <span
-                className="inline-flex h-2 w-2 rounded-full shrink-0"
-                style={{
-                  backgroundColor: badge.dotColor,
-                  boxShadow: `0 0 8px ${badge.dotColor}`,
-                }}
-              />
-              <span className="text-xs font-semibold tracking-tight">{badge.label}</span>
-              {activity === "confirm" && (
-                <span
-                  className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-bold ${
-                    isLight
-                      ? "bg-amber-500/20 text-amber-800"
-                      : "bg-amber-500/20 text-amber-300"
-                  }`}
-                >
-                  <ShieldAlert className="h-2.5 w-2.5" />
-                  {pendingApprovalCount}
-                </span>
-              )}
-            </div>
-            <span className={`text-[11px] truncate max-w-[205px] ${mutedText}`}>
-              {liveStatusLine}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex items-center gap-1.5">
+            <span
+              className={`inline-flex h-2 w-2 rounded-full shrink-0 ${
+                badge.pulse ? "animate-pulse" : ""
+              }`}
+              style={{
+                backgroundColor: badge.dotColor,
+                boxShadow: `0 0 8px ${badge.dotColor}`,
+              }}
+            />
+            <span className="text-xs font-semibold tracking-tight text-foreground">
+              {badge.label}
             </span>
-          </button>
-        </div>
-
-        {/* Right Controls: Voice Mode Pill + Expand Type Box + Emergency Stop */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={cycleVoiceMode}
-            title={`Voice engine: ${activeVoiceInfo.detail} (click to switch)`}
-            className={`hidden sm:inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-semibold transition ${subtleBtn}`}
-          >
-            <Volume2 className="h-3 w-3" style={{ color: "var(--lg-accent-ink)" }} />
-            <span>{activeVoiceInfo.shortLabel}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setInputExpanded((v) => !v)}
-            aria-label="Toggle inline command input"
-            title="Type a command silently"
-            className={`flex h-8 w-8 items-center justify-center rounded-full transition ${subtleBtn}`}
-            style={
-              inputExpanded
-                ? {
-                    backgroundColor: "rgba(var(--lg-accent-rgb), 0.22)",
-                    color: "var(--lg-accent-ink)",
-                  }
-                : undefined
-            }
-          >
-            <Command className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (mode === "preempted") {
-                onModeChange("hands_free_auto");
-              } else {
-                onEmergencyStop();
-              }
-            }}
-            aria-label={mode === "preempted" ? "Resume session" : "Emergency Stop (Escx2)"}
-            title={mode === "preempted" ? "Resume session" : "Emergency Stop (Esc×2)"}
-            className={`flex h-8 items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition ${
-              mode === "preempted"
-                ? isLight
-                  ? "bg-emerald-500/20 text-emerald-800 hover:bg-emerald-500/30"
-                  : "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
-                : isLight
-                  ? "bg-rose-500/15 text-rose-700 hover:bg-rose-500/25"
-                  : "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
+          </div>
+          <span
+            className={`truncate text-[11px] max-w-[230px] ${
+              activity === "error" ? "text-rose-400" : mutedText
             }`}
           >
-            {mode === "preempted" ? (
-              <>
-                <Sparkles className="h-3 w-3" />
-                <span>Resume</span>
-              </>
-            ) : (
-              <>
-                <Square className="h-2.5 w-2.5 fill-current" />
-                <span className="hidden sm:inline">Esc×2</span>
-              </>
-            )}
-          </button>
+            {liveStatusLine}
+          </span>
+        </div>
+
+        {/* Right: Context-Aware Minimal Controls — ZERO X, ZERO OS Chrome */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {activity === "confirm" ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  if (onDenyQuickConfirm) {
+                    onDenyQuickConfirm();
+                  } else {
+                    onEmergencyStop();
+                  }
+                }}
+                className="rounded-full px-2.5 text-[11px]"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                onClick={() => onOpenApprovalPopup?.()}
+                className="rounded-full px-3 text-[11px] bg-amber-500 text-slate-950 hover:bg-amber-400"
+              >
+                Allow
+              </Button>
+            </>
+          ) : activity === "preempted" ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="secondary"
+              onClick={() => onModeChange("hands_free_auto")}
+              className="rounded-full px-2.5 text-[11px] gap-1"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Resume
+            </Button>
+          ) : activity === "error" ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="secondary"
+              onClick={() => onOpenStudio?.()}
+              className="rounded-full px-2.5 text-[11px] gap-1"
+            >
+              <span>Open App</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </Button>
+          ) : activity === "acting" ||
+            activity === "thinking" ||
+            activity === "speaking" ||
+            activity === "hearing" ||
+            activity === "listening" ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="destructive"
+              onClick={onEmergencyStop}
+              aria-label="Stop"
+              className="rounded-full px-2.5 text-[11px] gap-1"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              Stop
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="xs"
+              variant="secondary"
+              onClick={() => onOpenStudio?.()}
+              aria-label="Open App"
+              className="rounded-full px-2.5 text-[11px] gap-1"
+            >
+              <span>Open App</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </Button>
+          )}
         </div>
       </div>
-
-      {/* Clean Expandable Inline Text Command Box */}
-      {inputExpanded && (
-        <form
-          onSubmit={handleSubmit}
-          className="lg-island flex w-full items-center gap-2 rounded-full px-4 py-1.5 transition-all"
-        >
-          <input
-            ref={inputRef}
-            type="text"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder="Type silently (e.g. 'scroll down', 'open mail') · Enter to run · Esc to close"
-            className="flex-1 bg-transparent text-xs outline-none placeholder:opacity-60"
-          />
-          <button
-            type="submit"
-            disabled={!draft.trim() || isThinking}
-            className="flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold transition disabled:opacity-40"
-            style={{
-              backgroundColor: "rgba(var(--lg-accent-rgb), 0.22)",
-              color: "var(--lg-accent-ink)",
-            }}
-          >
-            <Send className="h-3 w-3" />
-            {isThinking ? "Thinking…" : "Act"}
-          </button>
-        </form>
-      )}
     </div>
   );
 
   if (framelessWindow) {
     return (
-      <div className="flex h-screen w-screen items-start justify-center bg-transparent px-2 pt-2">
-        {content}
+      <div
+        className={`flex h-screen w-screen bg-transparent overflow-hidden ${alignClass}`}
+      >
+        {pill}
       </div>
     );
   }
 
-  return <div className="flex w-full justify-center py-2">{content}</div>;
+  return (
+    <div className="relative flex w-full min-h-[76px] items-start justify-center overflow-visible">
+      {pill}
+    </div>
+  );
 }
