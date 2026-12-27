@@ -447,6 +447,14 @@ pub trait ApprovalProvider: Send + Sync {
         challenge: &ApprovalChallenge,
         shown_at_ms: u64,
     ) -> Result<ApprovalDelivery, ApprovalIpcError>;
+
+    /// Returns `true` when `err` indicates that the isolated native approval UI is unavailable
+    /// (for example headless execution or unattached OS window loop) so the orchestrator should
+    /// queue the challenge in `BrokerRuntimeState` as `AwaitingApproval` instead of treating it
+    /// as a hard denial.
+    fn should_queue_pending_on_error(&self, _err: &ApprovalIpcError) -> bool {
+        false
+    }
 }
 
 /// Live IPC approval provider bridging [`Orchestrator`] to an isolated `symbiosis-approval` server.
@@ -1612,11 +1620,28 @@ impl<D: DesktopDriver> Orchestrator<D> {
             }
 
             // Enforce SensitiveSiteGuard capture blackout before passing screenshot JPEG to planner.
+            // When no pre-captured JPEG was supplied by the caller, capture a live password- and
+            // vault-blacked-out JPEG directly from the active DesktopDriver so multimodal planners
+            // (agy acp, codex, BYOK vision models) see the current desktop frame safely.
             let sensitive_surface = self.evaluate_sensitive_surface(None, &frame);
             let planner_image = if sensitive_surface.requires_blackout() {
                 None
+            } else if let Some(ref supplied) = input.image_jpeg {
+                Some(supplied.clone())
             } else {
-                input.image_jpeg.clone()
+                let t_jpeg = Instant::now();
+                let captured = match self.driver.capture_masked_jpeg().await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "driver capture_masked_jpeg unavailable for planner round; continuing with A11y text"
+                        );
+                        None
+                    }
+                };
+                ledger.capture_us += elapsed_us(t_jpeg);
+                captured
             };
 
             let plan_req = PlannerRequest {
@@ -2669,6 +2694,33 @@ impl<D: DesktopDriver> Orchestrator<D> {
 
             let delivery = match provider.request_approval(&challenge, now_ms).await {
                 Ok(d) => d,
+                Err(err) if provider.should_queue_pending_on_error(&err) => {
+                    tracing::warn!(
+                        action_id = %action.id,
+                        error = %err,
+                        "isolated native approval UI unavailable; queueing challenge in BrokerRuntimeState pending approvals"
+                    );
+                    self.runtime
+                        .register_pending_approval(challenge.clone(), action.clone());
+                    ledger.approval_us += elapsed_us(t_appr);
+                    self.record_replay_step(
+                        step_index,
+                        frame,
+                        action,
+                        surface,
+                        grounding_tier,
+                        decision.risk_tier,
+                        "Awaiting physical confirmation in isolated symbiosis-approval pill",
+                        "AwaitingApproval",
+                        now_ms,
+                        ledger,
+                        turn_replay,
+                    );
+                    return StepOutcome::AwaitingApproval {
+                        action_id: action.id.clone(),
+                        challenge: Box::new(challenge),
+                    };
+                }
                 Err(err) => {
                     ledger.approval_us += elapsed_us(t_appr);
                     let reason = format!("isolated approval failed: {err}");

@@ -22,6 +22,7 @@ use symbiosis_decider::{
 };
 use symbiosis_os::{
     DesktopDriver, FakeDesktop, SecretStore, create_native_driver, create_native_secret_store,
+    default_input_ledger_journal_path,
 };
 use symbiosis_policy::SecretString;
 use symbiosis_protocol::{
@@ -38,12 +39,13 @@ use thiserror::Error;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::approval_manager::NativeApprovalManager;
 use crate::bridge::{default_bridge_path, default_config_dir, generate_bearer_token};
 use crate::config::{
     CliBridgePreset, DeciderKind, SymbiosisConfig, resolve_decider_secret_with_runtime,
     resolve_provider_secret_with_runtime,
 };
-use crate::engine::compute_toctou_pixel_diff_ratio;
+use crate::engine::{ApprovalProvider, compute_toctou_pixel_diff_ratio};
 use crate::voice_bridge::LiveVoiceBridge;
 use crate::{Broker, BrokerConfig, Orchestrator, OrchestratorConfig, TurnInput, TurnOutcome};
 
@@ -103,22 +105,29 @@ impl Default for LiveBrokerOptions {
 }
 
 /// Handle to an optionally spawned `symbiosis-supervisor` watchdog process monitoring
-/// this broker's PID so held inputs are released even on a hard crash.
+/// this broker's PID (and an inherited Unix liveness pipe FD) so held inputs are released
+/// even on a hard crash (`SIGKILL` / panic / unreaped zombie).
 #[derive(Debug)]
 pub struct SupervisorWatchdogHandle {
     child: Child,
     binary_path: PathBuf,
+    journal_path: Option<PathBuf>,
+    #[cfg(unix)]
+    parent_pipe_write_fd: Option<std::os::unix::io::OwnedFd>,
 }
 
 impl SupervisorWatchdogHandle {
     /// Looks for a sibling `symbiosis-supervisor` binary alongside the current executable
-    /// and spawns `symbiosis-supervisor --watch-pid <broker_pid>` when present.
+    /// and spawns it wired to the shared `default_input_ledger_journal_path()` (and an inherited
+    /// Unix `--parent-fd` liveness pipe).
     pub fn try_spawn_alongside_broker(broker_pid: u32) -> Option<Self> {
-        Self::try_spawn_with_journal(broker_pid, None)
+        let default_journal = default_input_ledger_journal_path();
+        Self::try_spawn_with_journal(broker_pid, Some(&default_journal))
     }
 
-    /// Spawns a sibling `symbiosis-supervisor` binary with `--watch-pid <broker_pid>` and
-    /// an optional `--journal <journal_path>` so held OS inputs are replayed/released on crash.
+    /// Spawns a sibling `symbiosis-supervisor` binary with `--watch-pid <broker_pid>`,
+    /// optional `--journal <journal_path>`, and (on Unix) an inherited anonymous liveness pipe
+    /// `--parent-fd <fd>` so held OS inputs are replayed/released instantaneously on crash.
     pub fn try_spawn_with_journal(broker_pid: u32, journal_path: Option<&Path>) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
@@ -128,15 +137,29 @@ impl SupervisorWatchdogHandle {
             "symbiosis-supervisor"
         };
         let candidate = dir.join(bin_name);
+        Self::try_spawn_binary_with_journal(&candidate, broker_pid, journal_path)
+    }
+
+    /// Spawns an explicit `symbiosis-supervisor` binary path wired with `--watch-pid`,
+    /// `--journal`, and (on Unix) an inherited anonymous liveness pipe `--parent-fd`.
+    pub fn try_spawn_binary_with_journal(
+        candidate: &Path,
+        broker_pid: u32,
+        journal_path: Option<&Path>,
+    ) -> Option<Self> {
         if !candidate.is_file() {
             return None;
         }
 
-        let mut cmd = Command::new(&candidate);
+        let mut cmd = Command::new(candidate);
         cmd.args(["--watch-pid", &broker_pid.to_string()]);
         if let Some(jpath) = journal_path {
             cmd.arg("--journal").arg(jpath);
         }
+
+        #[cfg(unix)]
+        let (read_fd_guard, write_fd_guard, parent_fd_num) = create_unix_liveness_pipe(&mut cmd);
+
         let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -145,15 +168,33 @@ impl SupervisorWatchdogHandle {
             .spawn()
             .ok()?;
 
+        // Parent closes the read end immediately so ONLY the supervisor holds it; keeping the
+        // write end open inside `SupervisorWatchdogHandle` guarantees instant EOF on broker crash.
+        #[cfg(unix)]
+        drop(read_fd_guard);
+
+        #[cfg(unix)]
+        tracing::info!(
+            supervisor = %candidate.display(),
+            watch_pid = broker_pid,
+            parent_fd = ?parent_fd_num,
+            journal = ?journal_path,
+            "spawned symbiosis-supervisor watchdog"
+        );
+        #[cfg(not(unix))]
         tracing::info!(
             supervisor = %candidate.display(),
             watch_pid = broker_pid,
             journal = ?journal_path,
             "spawned symbiosis-supervisor watchdog"
         );
+
         Some(Self {
             child,
-            binary_path: candidate,
+            binary_path: candidate.to_path_buf(),
+            journal_path: journal_path.map(Path::to_path_buf),
+            #[cfg(unix)]
+            parent_pipe_write_fd: write_fd_guard,
         })
     }
 
@@ -161,11 +202,68 @@ impl SupervisorWatchdogHandle {
         &self.binary_path
     }
 
-    /// Gracefully stops and reaps the supervisor child process during normal broker shutdown.
+    pub fn journal_path(&self) -> Option<&std::path::Path> {
+        self.journal_path.as_deref()
+    }
+
+    #[cfg(unix)]
+    pub fn has_parent_liveness_pipe(&self) -> bool {
+        self.parent_pipe_write_fd.is_some()
+    }
+
+    /// Gracefully stops and reaps the supervisor child process during normal broker shutdown
+    /// before closing the parent liveness pipe.
     pub async fn shutdown(mut self) {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
+        #[cfg(unix)]
+        drop(self.parent_pipe_write_fd);
     }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn create_unix_liveness_pipe(
+    cmd: &mut Command,
+) -> (
+    Option<std::os::unix::io::OwnedFd>,
+    Option<std::os::unix::io::OwnedFd>,
+    Option<i32>,
+) {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    let mut fds = [-1_i32; 2];
+    // SAFETY: `fds` is a valid 2-element i32 array for `libc::pipe`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return (None, None, None);
+    }
+    let read_raw = fds[0];
+    let write_raw = fds[1];
+
+    // SAFETY: `read_raw` and `write_raw` are freshly allocated pipe FDs from `libc::pipe`.
+    unsafe {
+        // Set FD_CLOEXEC on both ends immediately so unrelated threads cannot inherit either FD;
+        // `pre_exec` clears FD_CLOEXEC solely on `read_raw` for the supervisor child.
+        let _ = libc::fcntl(read_raw, libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(write_raw, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    // SAFETY: Each raw FD is owned exclusively by its `OwnedFd` guard from this point forward.
+    let read_guard = unsafe { OwnedFd::from_raw_fd(read_raw) };
+    let write_guard = unsafe { OwnedFd::from_raw_fd(write_raw) };
+
+    cmd.args(["--parent-fd", &read_raw.to_string()]);
+    // SAFETY: `pre_exec` invokes only async-signal-safe `libc::fcntl` on `read_raw`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(read_raw, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    (Some(read_guard), Some(write_guard), Some(read_raw))
 }
 
 /// Builds a configured live [`PlannerProvider`] from [`SymbiosisConfig`] using OS
@@ -667,6 +765,7 @@ pub struct BrokerLiveExecutionHook<D: DesktopDriver> {
     secret_store: Option<Arc<dyn SecretStore>>,
     orchestrator: TokioMutex<Orchestrator<D>>,
     voice_bridge: LiveVoiceBridge<D>,
+    approval_manager: Option<Arc<NativeApprovalManager>>,
 }
 
 impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
@@ -687,6 +786,17 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
         planner: Option<Arc<dyn PlannerProvider>>,
         decider: Arc<dyn Decider>,
     ) -> Self {
+        Self::with_optional_services(driver, runtime, secret_store, planner, decider, None)
+    }
+
+    pub fn with_optional_services(
+        driver: Arc<D>,
+        runtime: Arc<BrokerRuntimeState>,
+        secret_store: Option<Arc<dyn SecretStore>>,
+        planner: Option<Arc<dyn PlannerProvider>>,
+        decider: Arc<dyn Decider>,
+        approval_manager: Option<Arc<NativeApprovalManager>>,
+    ) -> Self {
         let cfg = OrchestratorConfig {
             mode: runtime.mode(),
             safety_policy: runtime.safety().safety,
@@ -699,6 +809,10 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
         if let Some(p) = planner {
             orchestrator = orchestrator.with_planner(p);
         }
+        if let Some(ref mgr) = approval_manager {
+            orchestrator =
+                orchestrator.with_approval_provider(Arc::clone(mgr) as Arc<dyn ApprovalProvider>);
+        }
         let voice_bridge = LiveVoiceBridge::with_optional_secret_store(
             Arc::clone(&driver),
             Arc::clone(&runtime),
@@ -710,6 +824,7 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
             secret_store,
             orchestrator: TokioMutex::new(orchestrator),
             voice_bridge,
+            approval_manager,
         }
     }
 
@@ -817,12 +932,22 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
     ) -> Option<ToctouSnapshot> {
         let fresh_frame = self.driver.capture_frame().await.ok()?;
         let fresh_controls = self.driver.focused_controls().await.unwrap_or_default();
-        // Match the control nearest to challenge.target_bounds if visible, else fallback.
+        // Match the control nearest to challenge.target_bounds; if no control remains within
+        // 8 px, look for a drifted control in the same window whose label appears in the
+        // challenge summary so bounds shifts are caught deterministically even without pixel drift.
+        let summary_lower = challenge.summary.to_ascii_lowercase();
         let current_bounds = fresh_controls
             .iter()
             .find(|c| {
                 c.window_id == challenge.target_window_id
                     && c.bounds.max_edge_drift(challenge.target_bounds) <= 8
+            })
+            .or_else(|| {
+                fresh_controls.iter().find(|c| {
+                    c.window_id == challenge.target_window_id
+                        && !c.label.trim().is_empty()
+                        && summary_lower.contains(&c.label.trim().to_ascii_lowercase())
+                })
             })
             .map_or(challenge.target_bounds, |c| c.bounds);
         let pixel_diff_ratio = compute_toctou_pixel_diff_ratio(&fresh_frame, challenge);
@@ -914,6 +1039,13 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
         let _ = self.voice_bridge.stop().await;
         let _ = self.driver.release_all_owned_inputs().await;
     }
+
+    async fn on_shutdown(&self) {
+        let _ = self.voice_bridge.stop().await;
+        if let Some(ref mgr) = self.approval_manager {
+            mgr.shutdown().await;
+        }
+    }
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -986,7 +1118,7 @@ where
         .unwrap_or_else(|_| Arc::new(CompositeDecider::new(LocalDecider::new())));
     let decider_name = live_decider.name();
 
-    let journal_path = config_dir.join("input-journal.json");
+    let journal_path = default_input_ledger_journal_path();
     let supervisor = options
         .spawn_supervisor
         .then(|| {
@@ -1021,13 +1153,28 @@ where
                 if let (Some(brain), Some(name)) = (initial_brain.clone(), planner_name.clone()) {
                     broker.runtime().set_active_brain_display(brain, name);
                 }
+                let approval_manager = match NativeApprovalManager::try_spawn_alongside_broker(
+                    broker.approval_ipc_secret().clone(),
+                )
+                .await
+                {
+                    Ok(mgr) => Some(Arc::new(mgr)),
+                    Err(reason) => {
+                        tracing::info!(
+                            reason = %reason,
+                            "isolated symbiosis-approval process not spawned; consequential actions will queue cleanly in pending approvals"
+                        );
+                        None
+                    }
+                };
                 broker.runtime().set_execution_hook(Arc::new(
-                    BrokerLiveExecutionHook::with_optional_secret_store(
+                    BrokerLiveExecutionHook::with_optional_services(
                         Arc::clone(&driver),
                         Arc::clone(broker.runtime()),
                         secret_store.clone(),
                         initial_planner,
                         live_decider,
+                        approval_manager,
                     ),
                 ));
                 let bound = broker
@@ -1079,15 +1226,30 @@ where
     if let (Some(brain), Some(name)) = (initial_brain, planner_name.clone()) {
         broker.runtime().set_active_brain_display(brain, name);
     }
-    broker.runtime().set_execution_hook(Arc::new(
-        BrokerLiveExecutionHook::with_optional_secret_store(
+    let approval_manager = match NativeApprovalManager::try_spawn_alongside_broker(
+        broker.approval_ipc_secret().clone(),
+    )
+    .await
+    {
+        Ok(mgr) => Some(Arc::new(mgr)),
+        Err(reason) => {
+            tracing::info!(
+                reason = %reason,
+                "isolated symbiosis-approval process not spawned; consequential actions will queue cleanly in pending approvals"
+            );
+            None
+        }
+    };
+    broker
+        .runtime()
+        .set_execution_hook(Arc::new(BrokerLiveExecutionHook::with_optional_services(
             Arc::clone(&driver),
             Arc::clone(broker.runtime()),
             secret_store,
             initial_planner,
             live_decider,
-        ),
-    ));
+            approval_manager,
+        )));
     let bound = broker
         .bind_loopback_server(Some(bridge_path.clone()))
         .await?;

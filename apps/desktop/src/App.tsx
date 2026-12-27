@@ -436,6 +436,9 @@ export function App() {
             if (evt.is_final) {
               void brokerClient.fetchReplay().then(setReplay);
             }
+          } else if (evt.stream_event === "assistant_transcript") {
+            setStatusText(`Symbiosis: ${evt.text}`);
+            pushStreamEvent("assistant", `Symbiosis: "${evt.text}"`, "neutral");
           } else if (evt.stream_event === "island_updated") {
             setMode(evt.island.mode);
             setSurface(evt.island.surface);

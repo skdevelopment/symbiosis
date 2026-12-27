@@ -830,7 +830,19 @@ export class BrokerClient {
       }
     }
 
-    const caps = this.preview.status.capabilities;
+    let caps = this.preview.status.capabilities;
+    if (this.connection) {
+      try {
+        const liveDoctor = await this.fetchJson<{
+          host?: { capabilities?: typeof caps };
+        }>("/v1/doctor");
+        if (liveDoctor.host?.capabilities) {
+          caps = liveDoctor.host.capabilities;
+        }
+      } catch {
+        // keep cached capabilities if /v1/doctor fails transiently
+      }
+    }
     const targetLower = caps.target.toLowerCase();
     const displayServer = targetLower.includes("wayland")
       ? "Wayland"

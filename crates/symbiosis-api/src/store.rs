@@ -102,6 +102,7 @@ pub trait LiveExecutionHook: Send + Sync {
         None
     }
     async fn on_emergency_stop(&self) {}
+    async fn on_shutdown(&self) {}
 }
 
 #[derive(Debug)]
@@ -831,6 +832,14 @@ impl BrokerRuntimeState {
         Ok(self.config())
     }
 
+    /// Tears down any wired live execution hooks (voice subprocesses, isolated native approval
+    /// child processes, etc.) during graceful broker shutdown.
+    pub async fn shutdown_live_hooks(&self) {
+        if let Some(h) = self.current_execution_hook() {
+            h.on_shutdown().await;
+        }
+    }
+
     /// Flushes the current Replay Timeline metadata to `<config_dir>/replay.json` on shutdown.
     pub fn flush_replay_metadata(&self) -> Result<(), String> {
         let Some(dir) = self.config_dir.as_deref() else {
@@ -1389,6 +1398,30 @@ impl BrokerRuntimeState {
         });
     }
 
+    /// Broadcasts an assistant speech/text reply transcript from full-duplex voice transports
+    /// over `/v1/events` without ever dispatching it as a user desktop command.
+    pub fn publish_assistant_transcript(&self, text: &str, is_final: bool) {
+        let clean = text.trim().to_owned();
+        if clean.is_empty() {
+            return;
+        }
+        let ts = now_ms();
+        let island = {
+            let mut guard = self.write_state();
+            guard.island.status_text = format!("Symbiosis: {clean}");
+            guard.island.clone()
+        };
+        self.publish(BrokerStreamEvent::AssistantTranscript {
+            text: clean,
+            is_final,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: ts,
+        });
+    }
+
     /// Returns live voice pipeline status for `GET /v1/voice/status` (sync cached view).
     pub fn voice_status(&self) -> VoiceStatusResponse {
         let guard = self.read_state();
@@ -1932,6 +1965,12 @@ impl BrokerRuntimeState {
                 "attestation decided_at_ms precedes challenge issuance + minimum dwell".to_owned(),
             );
         }
+        if req.attestation.decided_at_ms > verify_now.saturating_add(5_000) {
+            return Err(format!(
+                "attestation decided_at_ms ({}) is forged in the future beyond server clock ({verify_now} ms)",
+                req.attestation.decided_at_ms
+            ));
+        }
 
         // 5. Capture fresh server-side TOCTOU snapshot directly from DesktopDriver hook
         //    (NEVER trust caller-supplied req.toctou!).
@@ -1951,12 +1990,12 @@ impl BrokerRuntimeState {
         } else if let Some(ref h) = hook {
             match h.on_capture_live_toctou(&challenge).await {
                 Some(snap) => snap,
-                None => ToctouSnapshot {
-                    current_window_id: challenge.target_window_id.clone(),
-                    current_bounds: challenge.target_bounds,
-                    pixel_diff_ratio: 0.0,
-                    captured_at_ms: verify_now,
-                },
+                None => {
+                    return Err(
+                        "live TOCTOU recapture failed; refusing approval without fresh desktop frame"
+                            .to_owned(),
+                    );
+                }
             }
         } else {
             ToctouSnapshot {

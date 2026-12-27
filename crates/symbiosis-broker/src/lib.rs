@@ -2,6 +2,7 @@
 //! `ScopeGuard`, `CommitGuard`, `VoiceGuard`, native `tiny-skia` HUD overlay, OS execution,
 //! `0600` `bridge.json` discovery, and loopback HTTP/WebSocket/SSE API serving.
 
+pub mod approval_manager;
 pub mod bridge;
 pub mod config;
 pub mod engine;
@@ -34,6 +35,7 @@ use symbiosis_protocol::{Action, Mode, RiskTier};
 use symbiosis_providers::{ProviderProfile, builtin_provider_catalog};
 use thiserror::Error;
 
+pub use approval_manager::NativeApprovalManager;
 pub use bridge::{
     BridgeDiscoveryGuard, build_discovery, build_discovery_with_approval_key, default_bridge_path,
     default_config_dir, generate_bearer_token, read_bridge_discovery, write_bridge_discovery,
@@ -163,6 +165,7 @@ impl BoundLoopbackServer {
             .await;
 
         let _ = runtime.stop_voice_listening().await;
+        runtime.shutdown_live_hooks().await;
         if let Err(err) = runtime.flush_replay_metadata() {
             tracing::warn!(error = %err, "failed to flush Replay Timeline metadata on shutdown");
         }

@@ -562,8 +562,11 @@ pub async fn dispatch_voice_event_to_runtime(
             let _ = runtime.emergency_stop();
             let _ = driver.release_all_owned_inputs().await;
         }
-        VoiceEvent::AssistantTranscript { .. }
-        | VoiceEvent::BargeInInterrupt { .. }
+        VoiceEvent::AssistantTranscript { text, is_final, .. } => {
+            // Stream assistant replies to the UI without ever dispatching them as user commands.
+            runtime.publish_assistant_transcript(&text, is_final);
+        }
+        VoiceEvent::BargeInInterrupt { .. }
         | VoiceEvent::StateChanged(_)
         | VoiceEvent::AssistantAudioDelta { .. }
         | VoiceEvent::ModeChanged { .. } => {}

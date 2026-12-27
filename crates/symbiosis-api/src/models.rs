@@ -405,6 +405,11 @@ pub enum BrokerStreamEvent {
         is_final: bool,
         timestamp_ms: u64,
     },
+    AssistantTranscript {
+        text: String,
+        is_final: bool,
+        timestamp_ms: u64,
+    },
     SafetyPolicyUpdated {
         safety: SafetyPolicyConfig,
         mode: Mode,

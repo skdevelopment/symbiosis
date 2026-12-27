@@ -23,7 +23,7 @@ pub use pid_watch::wait_for_parent_fd_eof;
 pub use pid_watch::{ProcessExitReason, is_process_alive, wait_for_process_exit};
 pub use recovery::{
     InputReleaser, PlatformInputReleaser, RecordingInputReleaser, RecoveryError, RecoveryReport,
-    ReleaseStep, SupervisorWatchdog, build_release_plan,
+    ReleaseStep, SupervisorWatchdog, build_release_plan, to_owned_held_inputs,
 };
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -510,6 +510,97 @@ mod tests {
         assert_eq!(report.exit_reason, Some(ProcessExitReason::Exited));
         assert_eq!(report.recovered_inputs, vec![ctrl]);
         assert!(report.platform_release_invoked);
+        assert_eq!(
+            InputLedger::replay_from_disk(&path).expect("cleared"),
+            Vec::<HeldInput>::new()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn platform_input_releaser_invokes_release_specific_inputs_with_exact_drained_entries() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use symbiosis_os::{InputDriver, OsError, OwnedHeldInput};
+        use symbiosis_protocol::{Action, Point};
+
+        struct RecordingSpecificDriver {
+            specific_batches: Mutex<Vec<Vec<OwnedHeldInput>>>,
+            fallback_all_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl InputDriver for RecordingSpecificDriver {
+            async fn execute(&self, _action: &Action) -> Result<(), OsError> {
+                Ok(())
+            }
+            async fn move_cursor(&self, _point: Point) -> Result<(), OsError> {
+                Ok(())
+            }
+            async fn release_all_owned_inputs(&self) -> Result<(), OsError> {
+                self.fallback_all_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn release_specific_inputs(
+                &self,
+                inputs: &[OwnedHeldInput],
+            ) -> Result<(), OsError> {
+                self.specific_batches
+                    .lock()
+                    .expect("lock")
+                    .push(inputs.to_vec());
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "symbiosis-specific-release-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.join("input-ledger.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut ledger = InputLedger::open(&path).expect("open ledger");
+        let shift = HeldInput::Key {
+            scancode: 42,
+            label: "Shift_L".to_owned(),
+        };
+        let btn = HeldInput::MouseButton { button: 1 };
+        ledger
+            .record_press(InputOwner::Symbiosis, shift.clone())
+            .expect("press shift");
+        ledger
+            .record_press(InputOwner::Symbiosis, btn.clone())
+            .expect("press btn");
+
+        let driver = Arc::new(RecordingSpecificDriver {
+            specific_batches: Mutex::new(Vec::new()),
+            fallback_all_calls: AtomicUsize::new(0),
+        });
+        let releaser =
+            PlatformInputReleaser::with_driver(Arc::clone(&driver) as Arc<dyn InputDriver>);
+        let watchdog = SupervisorWatchdog::new(Some(path.clone()), releaser);
+        let report = watchdog.recover_now().await.expect("recover now");
+
+        assert!(report.platform_release_invoked);
+        assert_eq!(driver.fallback_all_calls.load(Ordering::SeqCst), 0);
+        let batches = driver.specific_batches.lock().expect("lock").clone();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0],
+            vec![
+                OwnedHeldInput::Key {
+                    scancode: 42,
+                    label: "Shift_L".to_owned(),
+                },
+                OwnedHeldInput::MouseButton { button: 1 },
+            ]
+        );
         assert_eq!(
             InputLedger::replay_from_disk(&path).expect("cleared"),
             Vec::<HeldInput>::new()

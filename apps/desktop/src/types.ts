@@ -377,8 +377,10 @@ export interface CreateWorkflowRequest {
 }
 
 export interface PendingApprovalView {
+  challenge_id?: string;
   action_id: string;
   summary: string;
+  risk_tier?: RiskTier;
   target_window_id: string;
   requires_scroll: boolean;
   require_f8_2fa: boolean;
@@ -493,6 +495,12 @@ export type BrokerStreamEvent =
     }
   | {
       stream_event: "transcript";
+      text: string;
+      is_final: boolean;
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "assistant_transcript";
       text: string;
       is_final: boolean;
       timestamp_ms: number;

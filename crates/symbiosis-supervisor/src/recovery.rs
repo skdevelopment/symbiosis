@@ -6,11 +6,11 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use symbiosis_os::{InputDriver, create_native_driver};
+use symbiosis_os::{InputDriver, OwnedHeldInput, create_native_driver};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -68,23 +68,62 @@ pub trait InputReleaser: Send + Sync {
     fn release_all(&self, orphaned: &[HeldInput]) -> ReleaseFuture<'_>;
 }
 
-/// Production releaser preparing explicit per-entry key-up/button-up dispatch for every orphaned
-/// journal item alongside `symbiosis_os::create_native_driver()?.release_all_owned_inputs()`.
-#[derive(Debug, Default, Clone)]
+/// Converts orphaned supervisor [`HeldInput`] journal entries into Track C's
+/// [`OwnedHeldInput`] descriptors for explicit per-input OS release dispatch.
+pub fn to_owned_held_inputs(orphaned: &[HeldInput]) -> Vec<OwnedHeldInput> {
+    orphaned
+        .iter()
+        .map(|entry| match entry {
+            HeldInput::Key { scancode, label } => OwnedHeldInput::Key {
+                scancode: *scancode,
+                label: label.clone(),
+            },
+            HeldInput::MouseButton { button } => OwnedHeldInput::MouseButton { button: *button },
+        })
+        .collect()
+}
+
+/// Production releaser dispatching explicit per-entry key-up/button-up release events for every
+/// orphaned journal item via [`InputDriver::release_specific_inputs`].
+#[derive(Default, Clone)]
 pub struct PlatformInputReleaser {
     dry_run: bool,
+    driver_override: Option<Arc<dyn InputDriver>>,
+}
+
+impl std::fmt::Debug for PlatformInputReleaser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformInputReleaser")
+            .field("dry_run", &self.dry_run)
+            .field("has_driver_override", &self.driver_override.is_some())
+            .finish()
+    }
 }
 
 impl PlatformInputReleaser {
     pub fn new(dry_run: bool) -> Self {
-        Self { dry_run }
+        Self {
+            dry_run,
+            driver_override: None,
+        }
+    }
+
+    /// Constructs a releaser bound to a specific [`InputDriver`] implementation (useful for
+    /// deterministic cross-crate integration tests without a live display server).
+    pub fn with_driver(driver: Arc<dyn InputDriver>) -> Self {
+        Self {
+            dry_run: false,
+            driver_override: Some(driver),
+        }
     }
 }
 
 impl InputReleaser for PlatformInputReleaser {
     fn release_all(&self, orphaned: &[HeldInput]) -> ReleaseFuture<'_> {
         let dry_run = self.dry_run;
+        let driver_override = self.driver_override.clone();
         let plan = build_release_plan(orphaned);
+        let owned_inputs = to_owned_held_inputs(orphaned);
         Box::pin(async move {
             for step in &plan {
                 match step {
@@ -92,13 +131,13 @@ impl InputReleaser for PlatformInputReleaser {
                         tracing::info!(
                             scancode,
                             label = %label,
-                            "preparing explicit KeyUp release for orphaned Symbiosis key"
+                            "dispatching explicit KeyUp release for orphaned Symbiosis key"
                         );
                     }
                     ReleaseStep::MouseButtonUp { button } => {
                         tracing::info!(
                             button,
-                            "preparing explicit MouseButtonUp release for orphaned Symbiosis button"
+                            "dispatching explicit MouseButtonUp release for orphaned Symbiosis button"
                         );
                     }
                 }
@@ -113,21 +152,42 @@ impl InputReleaser for PlatformInputReleaser {
                     )),
                 ));
             }
-            match create_native_driver() {
-                Ok(driver) => match driver.release_all_owned_inputs().await {
+
+            if let Some(driver) = driver_override {
+                return match driver.release_specific_inputs(&owned_inputs).await {
                     Ok(()) => {
                         let summary = if plan.is_empty() {
                             None
                         } else {
                             Some(format!(
-                                "dispatched release for {} orphaned inputs ({plan:?})",
+                                "dispatched release_specific_inputs for {} orphaned inputs ({plan:?})",
                                 plan.len()
                             ))
                         };
                         Ok((true, summary))
                     }
                     Err(err) => Err(RecoveryError::Platform(format!(
-                        "platform release_all_owned_inputs failed for {} orphaned inputs: {err}",
+                        "platform release_specific_inputs failed for {} orphaned inputs: {err}",
+                        plan.len()
+                    ))),
+                };
+            }
+
+            match create_native_driver() {
+                Ok(driver) => match driver.release_specific_inputs(&owned_inputs).await {
+                    Ok(()) => {
+                        let summary = if plan.is_empty() {
+                            None
+                        } else {
+                            Some(format!(
+                                "dispatched release_specific_inputs for {} orphaned inputs ({plan:?})",
+                                plan.len()
+                            ))
+                        };
+                        Ok((true, summary))
+                    }
+                    Err(err) => Err(RecoveryError::Platform(format!(
+                        "platform release_specific_inputs failed for {} orphaned inputs: {err}",
                         plan.len()
                     ))),
                 },

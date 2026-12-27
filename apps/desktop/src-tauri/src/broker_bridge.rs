@@ -358,13 +358,41 @@ pub fn submit_broker_command(
     send_loopback_http(&info, "POST", "/v1/session/command", Some(&encoded))
 }
 
-/// Detects host OS capabilities and optional `symbiosis-approval --check-self` output.
+/// Detects host OS capabilities (enriched from live broker `GET /v1/doctor` when connected)
+/// and optional `symbiosis-approval --check-self` output.
 pub fn collect_doctor_diagnostics(
     hotkeys: HotkeyRegistrationStatus,
     tray_available: bool,
 ) -> DoctorDiagnostics {
     let bridge = poll_bridge_status();
-    let host = detect_host_capabilities();
+    let mut host = detect_host_capabilities();
+    if bridge.connected
+        && let Some(info) = discover_broker_info()
+        && let Ok(doctor_json) = send_loopback_http(&info, "GET", "/v1/doctor", None)
+        && let Some(caps) = doctor_json.get("host").and_then(|h| h.get("capabilities"))
+    {
+        if let Some(v) = caps
+            .get("capture_backend")
+            .and_then(serde_json::Value::as_str)
+        {
+            v.clone_into(&mut host.capture_backend);
+        }
+        if let Some(v) = caps.get("a11y_backend").and_then(serde_json::Value::as_str) {
+            v.clone_into(&mut host.a11y_backend);
+        }
+        if let Some(v) = caps
+            .get("secret_store_backend")
+            .and_then(serde_json::Value::as_str)
+        {
+            v.clone_into(&mut host.secret_store);
+        }
+        if let Some(v) = caps
+            .get("supports_approval_capture_exclusion")
+            .and_then(serde_json::Value::as_bool)
+        {
+            host.approval_capture_exclusion = v;
+        }
+    }
     let approval_self_check = probe_approval_self_check();
 
     DoctorDiagnostics {
