@@ -527,7 +527,10 @@ pub fn launch_windows_target(target: &SafeLaunchTarget) -> Result<(), OsError> {
         }
         SafeLaunchTarget::App(app_name) => {
             let candidate = app_name.trim().to_ascii_lowercase().replace(' ', "");
-            let exe_name = if candidate.ends_with(".exe") {
+            let exe_name = if Path::new(&candidate)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
                 candidate
             } else {
                 format!("{candidate}.exe")

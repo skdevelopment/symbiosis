@@ -645,6 +645,7 @@ pub async fn speak_text_reply(speaker: &AudioSpeaker, gemini_api_key: Option<&st
     speaker.play_earcon(EarconKind::CommandHeard);
 }
 
+#[allow(clippy::unused_async)]
 async fn try_os_tts_speak(speaker: &AudioSpeaker, text: &str) -> bool {
     // Estimate duration (~75 ms per char, bounded 600..4000 ms) so mic suppresses self-hearing.
     let est_ms = (text.len() as u64).saturating_mul(75).clamp(600, 4_000);
