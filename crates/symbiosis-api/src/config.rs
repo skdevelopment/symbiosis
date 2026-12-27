@@ -11,7 +11,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use symbiosis_protocol::{Mode, SafetyPolicyConfig, ThemeSpec};
-use symbiosis_providers::{ProviderKind, builtin_provider_catalog};
+use symbiosis_providers::{
+    DEFAULT_CLAUDE_GROUNDER_MODEL, DEFAULT_GEMINI_GROUNDER_MODEL, DEFAULT_GROUNDER_TIMEOUT_MS,
+    DEFAULT_LOCAL_LLAMA_MODEL, DEFAULT_LOCAL_LLAMA_URL, DEFAULT_OPENAI_GROUNDER_MODEL,
+    DEFAULT_OPENROUTER_GROUNDER_MODEL, ProviderKind, builtin_provider_catalog,
+};
 use thiserror::Error;
 
 /// Active System-1 zero-output-token decider selection persisted in `config.toml`.
@@ -322,6 +326,127 @@ impl Default for CliBridgeSettings {
     }
 }
 
+/// Pluggable dedicated GUI grounding backend persisted under `[grounder]` in `config.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrounderBackendKind {
+    /// Fastest accurate cascade: Native OS A11y -> Local GPU `llama-server` -> Cloud Computer Use -> fallback.
+    #[default]
+    Auto,
+    /// Local GPU `llama-server` (`Dexter-1-0.8B` / `Holo-3.1-0.8B` / `Open-Skydive-Reflex-4B`).
+    LocalLlama,
+    /// Google Gemini Computer Use / fast vision grounder (`GEMINI_API_KEY`).
+    GeminiComputerUse,
+    /// `OpenAI` vision / Computer Use grounder (`OPENAI_API_KEY`).
+    #[serde(rename = "openai_computer_use", alias = "open_ai_computer_use")]
+    OpenAiComputerUse,
+    /// Anthropic Claude vision / Computer Use grounder (`ANTHROPIC_API_KEY`).
+    ClaudeComputerUse,
+    /// `OpenRouter` hosted GUI grounders (`Holo-3.1-9B`, `UI-TARS-1.5-7B`, `Fara-7B`, `GroundNext-7B`).
+    #[serde(rename = "openrouter_gui", alias = "open_router_gui")]
+    OpenRouterGui,
+}
+
+impl GrounderBackendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LocalLlama => "local_llama",
+            Self::GeminiComputerUse => "gemini_computer_use",
+            Self::OpenAiComputerUse => "openai_computer_use",
+            Self::ClaudeComputerUse => "claude_computer_use",
+            Self::OpenRouterGui => "openrouter_gui",
+        }
+    }
+
+    pub const fn is_cloud(self) -> bool {
+        matches!(
+            self,
+            Self::GeminiComputerUse
+                | Self::OpenAiComputerUse
+                | Self::ClaudeComputerUse
+                | Self::OpenRouterGui
+        )
+    }
+}
+
+fn default_grounder_local_url() -> String {
+    DEFAULT_LOCAL_LLAMA_URL.to_owned()
+}
+
+fn default_grounder_local_model() -> String {
+    DEFAULT_LOCAL_LLAMA_MODEL.to_owned()
+}
+
+fn default_grounder_cloud_fallback() -> GrounderBackendKind {
+    GrounderBackendKind::GeminiComputerUse
+}
+
+fn default_grounder_gemini_model() -> String {
+    DEFAULT_GEMINI_GROUNDER_MODEL.to_owned()
+}
+
+fn default_grounder_openai_model() -> String {
+    DEFAULT_OPENAI_GROUNDER_MODEL.to_owned()
+}
+
+fn default_grounder_claude_model() -> String {
+    DEFAULT_CLAUDE_GROUNDER_MODEL.to_owned()
+}
+
+fn default_grounder_openrouter_model() -> String {
+    DEFAULT_OPENROUTER_GROUNDER_MODEL.to_owned()
+}
+
+fn default_grounder_timeout_ms() -> u64 {
+    DEFAULT_GROUNDER_TIMEOUT_MS
+}
+
+/// Persistent `[grounder]` settings controlling dedicated pixel-accurate GUI grounding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GrounderConfig {
+    pub backend: GrounderBackendKind,
+    #[serde(default = "default_grounder_local_url")]
+    pub local_url: String,
+    #[serde(default = "default_grounder_local_model")]
+    pub local_model: String,
+    /// Cloud grounder tier used by `auto` when local `llama-server` is not running.
+    #[serde(default = "default_grounder_cloud_fallback")]
+    pub cloud_fallback: GrounderBackendKind,
+    #[serde(default = "default_grounder_gemini_model")]
+    pub gemini_model: String,
+    #[serde(default = "default_grounder_openai_model")]
+    pub openai_model: String,
+    #[serde(default = "default_grounder_claude_model")]
+    pub claude_model: String,
+    #[serde(default = "default_grounder_openrouter_model")]
+    pub openrouter_model: String,
+    #[serde(default = "default_grounder_timeout_ms")]
+    pub timeout_ms: u64,
+    /// When `true` (default), `click(x, y, target_label)` with a non-empty `target_label`
+    /// can refine coordinates through the active dedicated grounder.
+    #[serde(default = "default_true")]
+    pub refine_click_with_label: bool,
+}
+
+impl Default for GrounderConfig {
+    fn default() -> Self {
+        Self {
+            backend: GrounderBackendKind::Auto,
+            local_url: default_grounder_local_url(),
+            local_model: default_grounder_local_model(),
+            cloud_fallback: default_grounder_cloud_fallback(),
+            gemini_model: default_grounder_gemini_model(),
+            openai_model: default_grounder_openai_model(),
+            claude_model: default_grounder_claude_model(),
+            openrouter_model: default_grounder_openrouter_model(),
+            timeout_ms: default_grounder_timeout_ms(),
+            refine_click_with_label: true,
+        }
+    }
+}
+
 /// Top-level persistent Symbiosis user configuration (`config.toml`).
 ///
 /// Strictly uses `#[serde(deny_unknown_fields)]` so accidental plaintext fields such as
@@ -339,6 +464,7 @@ pub struct SymbiosisConfig {
     pub provider: ProviderConfig,
     pub decider: DeciderConfig,
     pub voice: VoiceConfig,
+    pub grounder: GrounderConfig,
     pub cli_bridge: CliBridgeSettings,
     pub theme: ThemeSpec,
     pub excluded_apps: Vec<String>,
@@ -353,6 +479,7 @@ impl Default for SymbiosisConfig {
             provider: ProviderConfig::default(),
             decider: DeciderConfig::default(),
             voice: VoiceConfig::default(),
+            grounder: GrounderConfig::default(),
             cli_bridge: CliBridgeSettings::default(),
             theme: ThemeSpec::default(),
             excluded_apps: default_excluded_apps(),
@@ -499,6 +626,34 @@ impl SymbiosisConfig {
         validate_optional_secret_store_key(
             "voice.secret_store_key",
             self.voice.secret_store_key.as_deref(),
+        )?;
+
+        if !(200..=5_000).contains(&self.grounder.timeout_ms) {
+            return Err(ConfigError::Validation {
+                field: "grounder.timeout_ms".to_owned(),
+                reason: "must be between 200 and 5000 ms".to_owned(),
+            });
+        }
+        validate_optional_url("grounder.local_url", Some(self.grounder.local_url.as_str()))?;
+        validate_no_secret_in_text(
+            "grounder.local_model",
+            Some(self.grounder.local_model.as_str()),
+        )?;
+        validate_no_secret_in_text(
+            "grounder.gemini_model",
+            Some(self.grounder.gemini_model.as_str()),
+        )?;
+        validate_no_secret_in_text(
+            "grounder.openai_model",
+            Some(self.grounder.openai_model.as_str()),
+        )?;
+        validate_no_secret_in_text(
+            "grounder.claude_model",
+            Some(self.grounder.claude_model.as_str()),
+        )?;
+        validate_no_secret_in_text(
+            "grounder.openrouter_model",
+            Some(self.grounder.openrouter_model.as_str()),
         )?;
 
         if self.cli_bridge.binary.trim().is_empty() {

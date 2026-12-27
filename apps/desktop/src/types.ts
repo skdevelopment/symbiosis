@@ -738,3 +738,75 @@ export interface ConversationEntry {
   timestampMs: number;
   pending?: boolean;
 }
+
+export type GrounderBackendKind =
+  | "auto"
+  | "local_llama"
+  | "gemini_computer_use"
+  | "openai_computer_use"
+  | "claude_computer_use"
+  | "openrouter_gui";
+
+export interface GrounderConfig {
+  backend: GrounderBackendKind;
+  local_url: string;
+  local_model: string;
+  cloud_fallback: GrounderBackendKind;
+  gemini_model: string;
+  openai_model: string;
+  claude_model: string;
+  openrouter_model: string;
+  timeout_ms: number;
+  refine_click_with_label: boolean;
+}
+
+export interface LocalLlamaHealth {
+  reachable: boolean;
+  url: string;
+  loaded_model?: string | null;
+  status_label: string;
+  setup_command: string;
+}
+
+export interface OpenRouterGrounderPreset {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface GrounderStatusResponse {
+  config: GrounderConfig;
+  local_health: LocalLlamaHealth;
+  gemini_ready: boolean;
+  openai_ready: boolean;
+  claude_ready: boolean;
+  openrouter_ready: boolean;
+  status_badge: string;
+  resolved_backend: string;
+  openrouter_presets: OpenRouterGrounderPreset[];
+}
+
+export interface UpdateGrounderRequest {
+  backend?: GrounderBackendKind;
+  local_url?: string;
+  local_model?: string;
+  cloud_fallback?: GrounderBackendKind;
+  gemini_model?: string;
+  openai_model?: string;
+  claude_model?: string;
+  openrouter_model?: string;
+  timeout_ms?: number;
+  refine_click_with_label?: boolean;
+}
+
+export interface GrounderTestResponse {
+  ok: boolean;
+  backend: string;
+  target: string;
+  x?: number | null;
+  y?: number | null;
+  normalized_x?: number | null;
+  normalized_y?: number | null;
+  latency_ms: number;
+  message: string;
+}

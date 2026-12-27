@@ -1641,6 +1641,35 @@ pub fn submit_voice_transcript(
     }))
 }
 
+/// Fetches live GUI grounder configuration & health from `GET /v1/grounder`.
+pub fn get_grounder_status() -> Result<serde_json::Value, String> {
+    if let Some(info) = discover_broker_info() {
+        return send_loopback_http(&info, "GET", "/v1/grounder", None);
+    }
+    Err("broker is not connected".to_owned())
+}
+
+/// Updates `[grounder]` settings via `PUT /v1/grounder`.
+pub fn update_grounder_config(patch: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let info = discover_broker_info().ok_or_else(|| "broker is not connected".to_owned())?;
+    let encoded = serde_json::to_string(patch).map_err(|err| err.to_string())?;
+    send_loopback_http(&info, "PUT", "/v1/grounder", Some(&encoded))
+}
+
+/// Runs a live GUI grounder self-test via `POST /v1/grounder/test`.
+pub fn test_grounder(target: Option<&str>) -> Result<serde_json::Value, String> {
+    let info = discover_broker_info().ok_or_else(|| "broker is not connected".to_owned())?;
+    let payload = serde_json::json!({ "target": target });
+    let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+    send_loopback_http_with_timeout(
+        &info,
+        "POST",
+        "/v1/grounder/test",
+        Some(&encoded),
+        Duration::from_secs(10),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

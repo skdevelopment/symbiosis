@@ -5,7 +5,12 @@ import { DynamicIslandWindow } from "./components/DynamicIslandWindow";
 import { LargeModeView } from "./components/LargeModeView";
 import type { StreamFeedItem } from "./components/LiveCommandPanel";
 import { SmallModeView } from "./components/SmallModeView";
-import { brokerClient, isTauriRuntime, loadSavedThemeSpec } from "./lib/brokerClient";
+import {
+  brokerClient,
+  createDefaultGrounderStatus,
+  isTauriRuntime,
+  loadSavedThemeSpec,
+} from "./lib/brokerClient";
 import {
   DEFAULT_ISLAND_PREFERENCES,
   applyThemeToDocument,
@@ -20,6 +25,8 @@ import type {
   ConversationEntry,
   CreateWorkflowRequest,
   ExecutionSurface,
+  GrounderStatusResponse,
+  GrounderTestResponse,
   IslandPreferences,
   MicTestResponse,
   OperatingMode,
@@ -39,6 +46,7 @@ import type {
   StudioNavTab,
   StudioWindowMode,
   ThemeSpec,
+  UpdateGrounderRequest,
   UpdateProvidersRequest,
   VoiceBridgeState,
   VoiceDevicesResponse,
@@ -212,6 +220,7 @@ export function App() {
     accounts: [],
   });
   const [savedSecrets, setSavedSecrets] = useState<Record<string, string>>({});
+  const [grounder, setGrounder] = useState<GrounderStatusResponse>(createDefaultGrounderStatus);
   const [safetySettings, setSafetySettings] = useState<SafetySettings>({
     mode: "hands_free_auto",
     confirm_outbound_messages: false,
@@ -378,13 +387,15 @@ export function App() {
     }
 
     const hydrateBrokerSnapshot = async () => {
-      const [snapshot, accs, safety, voiceStatus] = await Promise.all([
+      const [snapshot, accs, safety, voiceStatus, grounderStatus] = await Promise.all([
         brokerClient.connect(),
         brokerClient.listProviderAccounts(),
         brokerClient.getSafetySettings(),
         brokerClient.getVoiceStatus(),
+        brokerClient.getGrounderStatus().catch(() => createDefaultGrounderStatus()),
       ]);
       if (cancelled) return;
+      setGrounder(grounderStatus);
       setLiveBroker(snapshot.live);
       setBrokerConnectError(snapshot.connectError);
       const authoritativeSafetyMode = safety.mode ?? "hands_free_auto";
@@ -983,11 +994,41 @@ export function App() {
     const resp = await brokerClient.saveProviderSecret(provider, secret);
     setSavedSecrets((prev) => ({ ...prev, [provider]: resp.masked }));
     try {
-      setProviders(await brokerClient.fetchProviders());
+      const [nextProviders, nextGrounder] = await Promise.all([
+        brokerClient.fetchProviders(),
+        brokerClient.getGrounderStatus(),
+      ]);
+      setProviders(nextProviders);
+      setGrounder(nextGrounder);
     } catch {
       // keep existing providers if transient refresh fails
     }
     return resp;
+  };
+
+  const handleUpdateGrounder = async (patch: UpdateGrounderRequest) => {
+    const next = await brokerClient.updateGrounderConfig(patch);
+    setGrounder(next);
+    pushStreamEvent(
+      "grounder",
+      `Click Precision set to ${next.config.backend} (${next.status_badge})`,
+      "accent"
+    );
+  };
+
+  const handleRefreshGrounder = async () => {
+    const next = await brokerClient.getGrounderStatus();
+    setGrounder(next);
+  };
+
+  const handleTestGrounder = async (target?: string): Promise<GrounderTestResponse> => {
+    const res = await brokerClient.testGrounder(target);
+    pushStreamEvent(
+      "grounder",
+      res.message,
+      res.ok ? "accent" : "warn"
+    );
+    return res;
   };
 
   const handleUpdateSafetySettings = async (patch: SafetySettingsPatch) => {
@@ -1300,11 +1341,15 @@ export function App() {
           accounts={accounts}
           providers={providers}
           savedSecrets={savedSecrets}
+          grounder={grounder}
           onSelectAccount={handleSelectAccount}
           onRefreshAccounts={handleRefreshAccounts}
           onSaveSecret={handleSaveSecret}
           onSelectLocalModel={handleSelectLocalModel}
           onSaveProviders={handleSaveProviders}
+          onUpdateGrounder={handleUpdateGrounder}
+          onTestGrounder={handleTestGrounder}
+          onRefreshGrounder={handleRefreshGrounder}
           safety={safetySettings}
           onUpdateSafety={handleUpdateSafetySettings}
           onTriggerTestApproval={handleTriggerTestApproval}

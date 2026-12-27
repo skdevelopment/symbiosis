@@ -892,3 +892,283 @@ async fn live_item275_dual_monitor_gemini_non_blocking_latency_and_port_47793() 
     broker_task.abort();
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+#[ignore = "requires live Hyprland dual-monitor session and GEMINI_API_KEY"]
+#[allow(clippy::too_many_lines)]
+async fn live_item276_pluggable_gui_grounder_dp1_orca_sidebar_and_port_47794() {
+    use symbiosis_broker::{
+        LiveBrokerOptions, capture_desktop_observation, extract_jpeg_dimensions, run_live_broker,
+    };
+    use symbiosis_os::{SecretStore, create_native_secret_store};
+    use symbiosis_protocol::ApprovalProfile;
+    use symbiosis_providers::{
+        AutoCascadeGrounder, DEFAULT_GEMINI_GROUNDER_MODEL, DEFAULT_LOCAL_LLAMA_URL,
+        GeminiComputerUseGrounder, GuiGrounder, GuiGroundingRequest, LOCAL_LLAMA_HEALTH_TIMEOUT_MS,
+        LocalLlamaGrounder, ProviderSecret, probe_local_llama_health,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn req47794(
+        port: u16,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect 47794");
+        let payload = body.unwrap_or("");
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        sock.write_all(raw.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = text
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned());
+        (status, body_str)
+    }
+
+    // 1. Resolve GEMINI_API_KEY from env or OS SecretStore (NEVER printing the key!)
+    let mut api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if api_key.is_none()
+        && let Ok(store) = create_native_secret_store()
+    {
+        for key_name in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+            if let Ok(val) = store.get_secret(key_name).await
+                && !val.trim().is_empty()
+            {
+                api_key = Some(val.trim().to_owned());
+                break;
+            }
+        }
+    }
+    let api_key = api_key.expect("GEMINI_API_KEY or SecretStore key required for Item 276 probe");
+
+    // 2. Capture live DP-1 (3440x1440 at (1920, 0)) where orca-ide sits on the left half!
+    let prev_addr = std::process::Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v.get("address")?.as_str().map(str::to_owned));
+
+    // Focus orca-ide briefly if active monitor isn't DP-1 so capture targets DP-1.
+    let driver = Arc::new(create_native_driver().expect("connect native Wayland driver"));
+    let mut obs = capture_desktop_observation(driver.as_ref(), true)
+        .await
+        .expect("capture initial observation");
+    if obs.monitor_bounds.x < 1920 {
+        let _ = std::process::Command::new("hyprctl")
+            .args(["dispatch", "focuswindow", "class:^(orca-ide)$"])
+            .output();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        obs = capture_desktop_observation(driver.as_ref(), true)
+            .await
+            .expect("capture DP-1 observation");
+    }
+
+    // Restore previous window immediately after capture so we leave the desktop undisturbed!
+    if let Some(ref addr) = prev_addr {
+        let _ = std::process::Command::new("hyprctl")
+            .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+            .output();
+    }
+
+    let jpeg = obs
+        .masked_jpeg
+        .as_ref()
+        .expect("DP-1 masked JPEG must be present");
+    let (img_w, img_h) =
+        extract_jpeg_dimensions(jpeg).unwrap_or((obs.screen_width, obs.screen_height));
+    println!(
+        "ITEM276_CAPTURE: monitor=({}, {}, {}x{}) jpeg={}x{} bytes={} active_window={}",
+        obs.monitor_bounds.x,
+        obs.monitor_bounds.y,
+        obs.monitor_bounds.width,
+        obs.monitor_bounds.height,
+        img_w,
+        img_h,
+        jpeg.len(),
+        obs.active_window
+    );
+    assert_eq!(obs.monitor_bounds.x, 1920, "expected DP-1 origin x=1920");
+    assert_eq!(obs.monitor_bounds.width, 3440, "expected DP-1 width=3440");
+
+    // 3. Verify local llama-server health detection (gracefully reports Not running when offline)
+    let local_health =
+        probe_local_llama_health(DEFAULT_LOCAL_LLAMA_URL, LOCAL_LLAMA_HEALTH_TIMEOUT_MS).await;
+    println!(
+        "ITEM276_LOCAL_HEALTH: reachable={} status=\"{}\" cmd=\"{}\"",
+        local_health.reachable, local_health.status_label, local_health.setup_command
+    );
+
+    let target = "coding agent in the left sidebar of Orca";
+    let req = GuiGroundingRequest {
+        target_description: target,
+        jpeg_frame: jpeg,
+        image_width: img_w,
+        image_height: img_h,
+        monitor_origin_x: obs.monitor_bounds.x,
+        monitor_origin_y: obs.monitor_bounds.y,
+        monitor_width: obs.monitor_bounds.width,
+        monitor_height: obs.monitor_bounds.height,
+        a11y_candidates: &[],
+    };
+
+    // 4. Probe candidate Gemini models (default + computer-use preview + flash-latest) without exposing key!
+    for model in [
+        DEFAULT_GEMINI_GROUNDER_MODEL,
+        "gemini-flash-latest",
+        "gemini-2.5-computer-use-preview-10-2025",
+    ] {
+        let g = GeminiComputerUseGrounder::new(
+            "https://generativelanguage.googleapis.com",
+            ProviderSecret::new(api_key.clone()),
+            model,
+            4_500,
+        )
+        .expect("gemini grounder");
+        let _ = g.warm_connection().await;
+        match g.ground(&req).await {
+            Ok(res) => {
+                println!(
+                    "ITEM276_GEMINI_PROBE[{}]: px=({}, {}) norm=({}, {}) conf={:.2} latency_ms={:.1}",
+                    model,
+                    res.x,
+                    res.y,
+                    res.normalized_x,
+                    res.normalized_y,
+                    res.confidence,
+                    res.latency_ms
+                );
+            }
+            Err(err) => {
+                println!("ITEM276_GEMINI_PROBE[{model}]: err={err}");
+            }
+        }
+    }
+
+    // 5. Verify AutoCascadeGrounder (offline local_llama -> graceful fallback to warm Gemini cloud!)
+    let offline_local = Arc::new(
+        LocalLlamaGrounder::new(DEFAULT_LOCAL_LLAMA_URL, "Dexter-1-0.8B", 500).expect("local"),
+    );
+    let warm_gemini = Arc::new(
+        GeminiComputerUseGrounder::new(
+            "https://generativelanguage.googleapis.com",
+            ProviderSecret::new(api_key.clone()),
+            DEFAULT_GEMINI_GROUNDER_MODEL,
+            2_500,
+        )
+        .expect("warm gemini"),
+    );
+    let _ = warm_gemini.warm_connection().await;
+    // Warm up one call so TLS + HTTP/2 connection pool is hot, then measure live grounded call.
+    let _ = warm_gemini.ground(&req).await;
+
+    let cascade = AutoCascadeGrounder::new(Some(offline_local), Some(warm_gemini), 2_500);
+    let grounded = cascade
+        .ground(&req)
+        .await
+        .expect("AutoCascadeGrounder must resolve Orca left sidebar via Gemini cloud fallback");
+    println!(
+        "ITEM276_AUTO_CASCADE: backend={} px=({}, {}) norm=({}, {}) latency_ms={:.1}",
+        grounded.backend,
+        grounded.x,
+        grounded.y,
+        grounded.normalized_x,
+        grounded.normalized_y,
+        grounded.latency_ms
+    );
+    assert_eq!(grounded.backend, "gemini_computer_use");
+    assert!(
+        (1932..=2250).contains(&grounded.x),
+        "grounded Orca left sidebar X must lie strictly inside 1932..=2250, got x={} (norm_x={})",
+        grounded.x,
+        grounded.normalized_x
+    );
+    assert!(
+        grounded.latency_ms < 2_500.0,
+        "grounded call must stay within bounded timeout (got {:.1} ms)",
+        grounded.latency_ms
+    );
+
+    // 6. Ephemeral live broker on port 47794 (leaving port 47777 untouched!): verify /v1/grounder API
+    let temp_root =
+        std::env::temp_dir().join(format!("symbiosis-live-47794-{}", uuid::Uuid::new_v4()));
+    let token = "live-probe-47794-token".to_owned();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<u16>();
+    let opts = LiveBrokerOptions {
+        bind_port: 47794,
+        mode_override: None,
+        safety_profile_override: Some(ApprovalProfile::HandsFreeAuto),
+        bearer_token: Some(symbiosis_policy::SecretString::new(token.clone())),
+        config_dir: Some(temp_root.join("config")),
+        bridge_path: Some(temp_root.join("bridge.json")),
+        fake_desktop: false,
+        spawn_supervisor: false,
+    };
+    let broker_task = tokio::spawn(async move {
+        let mut tx = Some(ready_tx);
+        let _ = run_live_broker(opts, |info| {
+            if let Some(ch) = tx.take() {
+                let _ = ch.send(info.addr.port());
+            }
+        })
+        .await;
+    });
+    let port = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("broker 47794 ready")
+        .expect("port");
+    assert_eq!(port, 47794);
+
+    let (st_get, body_get) = req47794(port, &token, "GET", "/v1/grounder", None).await;
+    assert_eq!(st_get, 200);
+    let get_json: serde_json::Value = serde_json::from_str(&body_get).expect("get grounder json");
+    println!(
+        "ITEM276_47794_GET: backend={} resolved={} badge=\"{}\" local_reachable={}",
+        get_json["config"]["backend"],
+        get_json["resolved_backend"],
+        get_json["status_badge"],
+        get_json["local_health"]["reachable"]
+    );
+    assert_eq!(get_json["gemini_ready"], serde_json::json!(true));
+    assert_eq!(get_json["status_badge"], serde_json::json!("Gemini Ready"));
+
+    let put_body = serde_json::json!({
+        "backend": "auto",
+        "gemini_model": DEFAULT_GEMINI_GROUNDER_MODEL,
+        "timeout_ms": 2500
+    })
+    .to_string();
+    let (st_put, _) = req47794(port, &token, "PUT", "/v1/grounder", Some(&put_body)).await;
+    assert_eq!(st_put, 200);
+
+    let test_body = serde_json::json!({ "target": target }).to_string();
+    let (st_test, body_test) =
+        req47794(port, &token, "POST", "/v1/grounder/test", Some(&test_body)).await;
+    assert_eq!(st_test, 200);
+    let test_json: serde_json::Value =
+        serde_json::from_str(&body_test).expect("test grounder json");
+    println!("ITEM276_47794_TEST: {test_json}");
+    assert_eq!(test_json["ok"], serde_json::json!(true));
+
+    broker_task.abort();
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

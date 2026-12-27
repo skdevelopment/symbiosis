@@ -31,9 +31,10 @@ use tokio::sync::broadcast::error::RecvError;
 
 pub use config::{
     CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
-    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceInputMode,
-    VoiceMode, default_env_var_for_provider, default_excluded_apps,
-    default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
+    DeciderConfig, DeciderKind, GrounderBackendKind, GrounderConfig, ProviderConfig,
+    SymbiosisConfig, VoiceConfig, VoiceInputMode, VoiceMode, default_env_var_for_provider,
+    default_excluded_apps, default_secret_key_for_provider, looks_like_plaintext_secret,
+    parse_provider_preset,
 };
 pub use logs::{
     MAX_IN_MEMORY_LOG_ENTRIES, MAX_SESSION_LOG_BYTES, SessionLogEntry, SessionLogStore,
@@ -46,12 +47,13 @@ pub use mcp_connect::{
 pub use models::{
     AccountsResponse, ApprovalAttestRequest, ApprovalAttestResponse, BridgeDiscovery,
     BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest,
-    DoctorResponse, LatencyBreakdown, MicTestResponse, PendingApprovalView,
-    PendingApprovalsResponse, ProviderPatch, ProviderView, ProvidersResponse, ReplayResponse,
-    ReplayStep, SafetyResponse, SaveSecretRequest, SaveSecretResponse, SelectAccountRequest,
-    SelectAccountResponse, SessionCommandRequest, SessionCommandResponse, SessionSpend,
-    StatusResponse, StopResponse, System1DeciderTier, TestApprovalRequest, TestApprovalResponse,
-    TestMicRequest, UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest,
+    DoctorResponse, GrounderStatusResponse, GrounderTestRequest, GrounderTestResponse,
+    LatencyBreakdown, MicTestResponse, PendingApprovalView, PendingApprovalsResponse,
+    ProviderPatch, ProviderView, ProvidersResponse, ReplayResponse, ReplayStep, SafetyResponse,
+    SaveSecretRequest, SaveSecretResponse, SelectAccountRequest, SelectAccountResponse,
+    SessionCommandRequest, SessionCommandResponse, SessionSpend, StatusResponse, StopResponse,
+    System1DeciderTier, TestApprovalRequest, TestApprovalResponse, TestMicRequest,
+    UpdateGrounderRequest, UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest,
     VoiceDevicesResponse, VoiceInputDeviceView, VoiceReadinessSnapshot, VoiceState,
     VoiceStatusResponse, VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
 };
@@ -237,6 +239,11 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
             "/v1/providers",
             get(get_providers_handler).put(put_providers_handler),
         )
+        .route(
+            "/v1/grounder",
+            get(get_grounder_handler).put(put_grounder_handler),
+        )
+        .route("/v1/grounder/test", post(post_grounder_test_handler))
         .route("/v1/accounts", get(get_accounts_handler))
         .route("/v1/accounts/select", put(put_accounts_select_handler))
         .route("/v1/secrets", post(post_secrets_handler))
@@ -462,6 +469,36 @@ async fn put_providers_handler(
         )
             .into_response(),
     }
+}
+
+async fn get_grounder_handler(State(state): State<Arc<ApiState>>) -> Json<GrounderStatusResponse> {
+    Json(state.runtime.grounder_status_live().await)
+}
+
+async fn put_grounder_handler(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<UpdateGrounderRequest>,
+) -> Response {
+    match state.runtime.update_grounder_live(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_grounder_test_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<GrounderTestRequest>>,
+) -> Json<GrounderTestResponse> {
+    Json(
+        state
+            .runtime
+            .test_grounder_live(body.map(|Json(v)| v).unwrap_or_default())
+            .await,
+    )
 }
 
 async fn get_accounts_handler(State(state): State<Arc<ApiState>>) -> Json<AccountsResponse> {

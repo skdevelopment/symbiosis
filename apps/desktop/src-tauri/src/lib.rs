@@ -461,6 +461,21 @@ fn resolve_approval_physical(
     )
 }
 
+#[tauri::command]
+async fn get_grounder_status() -> Result<serde_json::Value, String> {
+    run_blocking(broker_bridge::get_grounder_status).await?
+}
+
+#[tauri::command]
+async fn update_grounder_config(patch: serde_json::Value) -> Result<serde_json::Value, String> {
+    run_blocking(move || broker_bridge::update_grounder_config(&patch)).await?
+}
+
+#[tauri::command]
+async fn test_grounder(target: Option<String>) -> Result<serde_json::Value, String> {
+    run_blocking(move || broker_bridge::test_grounder(target.as_deref())).await?
+}
+
 /// Collects live host diagnostics off the GUI thread (OS/display/capture/A11y/SecretStore/Audio,
 /// hotkeys, tray, broker, and optional `symbiosis-approval --check-self`).
 #[tauri::command]
@@ -541,6 +556,9 @@ pub fn run() {
             open_approval_popup,
             trigger_test_approval,
             resolve_approval_physical,
+            get_grounder_status,
+            update_grounder_config,
+            test_grounder,
             get_doctor_diagnostics
         ])
         .run(tauri::generate_context!())

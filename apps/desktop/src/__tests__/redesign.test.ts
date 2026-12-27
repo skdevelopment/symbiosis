@@ -21,8 +21,13 @@ import {
   shouldIslandBeRevealed,
   transitionIslandActivity,
 } from "../components/DynamicIslandWindow";
-import { BrokerClient } from "../lib/brokerClient";
+import { BrokerClient, createDefaultGrounderStatus } from "../lib/brokerClient";
 import { SmallModeView, toSimpleControlLevel } from "../components/SmallModeView";
+import {
+  GROUNDER_BACKEND_OPTIONS,
+  SettingsAccountsTab,
+} from "../components/SettingsAccountsTab";
+import { SettingsAdvancedTab } from "../components/SettingsAdvancedTab";
 import { mergeRuntimeModeWithSafety } from "../App";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
@@ -393,5 +398,84 @@ describe("Owner-Approved Redesign: Base UI Stack, Themes, Fonts, Styles & Liquid
         statusText: "Step 2: Opening new tab…",
       })
     ).toBe("Step 2: Opening new tab…");
+  });
+
+  it("renders Click Precision (GUI Grounder) selector, local GPU setup command, and updates via BrokerClient", async () => {
+    expect(GROUNDER_BACKEND_OPTIONS.map((o) => o.id)).toEqual([
+      "auto",
+      "local_llama",
+      "gemini_computer_use",
+      "openai_computer_use",
+      "claude_computer_use",
+      "openrouter_gui",
+    ]);
+
+    const client = new BrokerClient();
+    const initial = await client.getGrounderStatus();
+    expect(initial.config.backend).toBe("auto");
+    expect(initial.local_health.setup_command).toContain("llama-server");
+
+    const updated = await client.updateGrounderConfig({
+      backend: "local_llama",
+      local_url: "http://127.0.0.1:8090",
+      timeout_ms: 2000,
+    });
+    expect(updated.config.backend).toBe("local_llama");
+    expect(updated.config.timeout_ms).toBe(2000);
+
+    const testRes = await client.testGrounder("Symbiosis agent in Orca left sidebar");
+    expect(testRes.ok).toBe(true);
+    expect(testRes.x).toBeGreaterThan(0);
+
+    const accounts = await client.listProviderAccounts();
+    const providers = await client.fetchProviders();
+    const accountsHtml = renderToStaticMarkup(
+      React.createElement(SettingsAccountsTab, {
+        accounts,
+        providers,
+        savedSecrets: {},
+        grounder: {
+          ...createDefaultGrounderStatus(),
+          gemini_ready: true,
+          status_badge: "Gemini Ready",
+          resolved_backend: "gemini_computer_use",
+        },
+        onSelectAccount: async () => undefined,
+        onRefreshAccounts: async () => undefined,
+        onSaveSecret: async () => ({
+          saved: true,
+          provider: "gemini",
+          masked: "••••1234",
+          storage: "os_keychain",
+        }),
+        onSelectLocalModel: async () => undefined,
+        onUpdateGrounder: async () => undefined,
+        onTestGrounder: async () => testRes,
+        onRefreshGrounder: async () => undefined,
+      })
+    );
+    expect(accountsHtml).toContain("Click Precision (GUI Grounder)");
+    expect(accountsHtml).toContain("Auto (Best Available)");
+    expect(accountsHtml).toContain("Local GPU (Dexter-1 / Holo-3.1)");
+    expect(accountsHtml).toContain("Gemini Cloud");
+    expect(accountsHtml).toContain("OpenRouter (Holo / UI-TARS / GroundNext)");
+    expect(accountsHtml).toContain("Gemini Ready");
+    expect(accountsHtml).toContain("Test Grounder");
+    expect(accountsHtml).toContain("llama-server -hf SteelmanLabs/Dexter-1-0.8B-GGUF --port 8090 -ngl 99");
+    expect(accountsHtml).toContain("Anthropic (Claude)");
+
+    const advancedHtml = renderToStaticMarkup(
+      React.createElement(SettingsAdvancedTab, {
+        providers,
+        grounder: createDefaultGrounderStatus(),
+        onSaveProviders: async () => undefined,
+        onUpdateGrounder: async () => undefined,
+        recentEvents: [],
+      })
+    );
+    expect(advancedHtml).toContain("GUI Grounder Endpoints");
+    expect(advancedHtml).toContain("UI-TARS 1.5 7B");
+    expect(advancedHtml).toContain("Holo 3.1 9B");
+    expect(advancedHtml).toContain("Refine Labeled Clicks");
   });
 });

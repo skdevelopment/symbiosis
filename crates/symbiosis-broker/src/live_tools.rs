@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -32,9 +32,14 @@ use symbiosis_protocol::{
     Action, ActionKind, ApprovalChallenge, ChallengeNonce, ControlNode, ControlRole,
     ExecutionSurface, Mode, Origin, Point, Rect, RiskTier, TargetRef,
 };
-use symbiosis_providers::{GeminiFastVisionClient, ProviderError};
+use symbiosis_providers::{
+    A11yHint, GeminiFastVisionClient, GrounderError, GuiGrounder, GuiGroundingRequest,
+    GuiGroundingResult, ProviderError, grounder_has_negation_parity, match_a11y_target,
+};
 use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
+
+use crate::grounding::COORD_SNAP_WIDTH_RATIO;
 
 /// Default maximum closed-loop steps for a single typed multi-step command.
 pub const DEFAULT_FAST_VISION_MAX_STEPS: usize = 15;
@@ -44,14 +49,15 @@ pub const FAST_VISION_SYSTEM_INSTRUCTION: &str = "\
 You are Symbiosis, a fast precision desktop vision-to-action operator running on the user's computer. \
 You see the user's live desktop screenshot and clickable UI elements, and you execute the user's request step-by-step using your desktop tools. \
 Rules: \
-1. Use normalized 0..1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
-2. Chain tool calls step-by-step until the user's ENTIRE request is done. Emit 1 to 3 logical steps per turn when safe, or 1 step when you need to see the updated screen before acting. \
-3. Use launch_or_focus_app(app_name) to open or switch to an app. \
-4. Use open_url(url, browser) to open an http:// or https:// website in a browser new tab in one fast step (e.g. open_url(url='https://example.com', browser='Brave')). \
-5. Use press_keys(['Control', 't']) for keyboard chords, type_text(text, submit) to type, click(x, y, ...) to click UI elements. \
-6. As soon as the user's full request is visibly completed on screen, call finish_task(summary) with a brief 3-to-12-word spoken summary. \
-7. NEVER claim completion if a tool failed or returned awaiting_user_approval or blocked_by_safety. \
-8. If a tool returns awaiting_user_approval, immediately call finish_task with a brief message asking the user to click Allow on screen.";
+1. To click any small button, sidebar item, coding agent, tab, icon, or text field accurately, prefer click_target(target=\"...\") with a clear visual description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Search bar in Discord') — Symbiosis resolves it with a dedicated pixel-accurate GUI grounder! \
+2. When using raw click(x, y) or move_mouse(x, y), use normalized 0..1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
+3. Chain tool calls step-by-step until the user's ENTIRE request is done. Emit 1 to 3 logical steps per turn when safe, or 1 step when you need to see the updated screen before acting. \
+4. Use launch_or_focus_app(app_name) to open or switch to an app. \
+5. Use open_url(url, browser) to open an http:// or https:// website in a browser new tab in one fast step (e.g. open_url(url='https://example.com', browser='Brave')). \
+6. Use press_keys(['Control', 't']) for keyboard chords, type_text(text, submit) to type, click_target(target) or click(x, y, ...) to click UI elements. \
+7. As soon as the user's full request is visibly completed on screen, call finish_task(summary) with a brief 3-to-12-word spoken summary. \
+8. NEVER claim completion if a tool failed or returned awaiting_user_approval or blocked_by_safety. \
+9. If a tool returns awaiting_user_approval, immediately call finish_task with a brief message asking the user to click Allow on screen.";
 
 /// Maximum number of sequential actions allowed inside a single `batch_actions` call.
 pub const MAX_BATCH_ACTIONS_STEPS: usize = 5;
@@ -543,6 +549,7 @@ pub struct DesktopToolExecutor<D: DesktopDriver> {
     recursive_share: RecursiveShareAnalyzer,
     commit_guard: TokioMutex<CommitGuard>,
     last_observation: TokioMutex<Option<(Instant, DesktopObservationSnapshot)>>,
+    grounder: StdRwLock<Option<Arc<dyn GuiGrounder>>>,
     step_counter: AtomicUsize,
 }
 
@@ -556,8 +563,301 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             recursive_share: RecursiveShareAnalyzer::new(),
             commit_guard: TokioMutex::new(CommitGuard::new(60_000)),
             last_observation: TokioMutex::new(None),
+            grounder: StdRwLock::new(None),
             step_counter: AtomicUsize::new(0),
         }
+    }
+
+    /// Attaches a dedicated pluggable [`GuiGrounder`] for `click_target` and optional
+    /// `click(..., target_label)` refinement.
+    #[must_use]
+    pub fn with_grounder(self, grounder: Arc<dyn GuiGrounder>) -> Self {
+        self.set_grounder(Some(grounder));
+        self
+    }
+
+    /// Hot-reloads the active [`GuiGrounder`] at runtime (e.g. after `PUT /v1/grounder`).
+    pub fn set_grounder(&self, grounder: Option<Arc<dyn GuiGrounder>>) {
+        *self
+            .grounder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = grounder;
+    }
+
+    /// Returns the currently active [`GuiGrounder`], if any.
+    pub fn current_grounder(&self) -> Option<Arc<dyn GuiGrounder>> {
+        self.grounder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Resolves a semantic visual UI target description against the current masked active-monitor
+    /// frame through the active [`GuiGrounder`] (or Tier-A A11y fallback), enforcing password
+    /// redaction, excluded-vault blocking, 4% screen-width A11y snap, and negation parity guard.
+    #[allow(clippy::too_many_lines)]
+    pub async fn ground_target_on_observation(
+        &self,
+        target: &str,
+        obs: &DesktopObservationSnapshot,
+    ) -> Result<GuiGroundingResult, ToolTranslationError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(ToolTranslationError::InvalidArgs(
+                "click_target requires non-empty target description".to_owned(),
+            ));
+        }
+        if obs.excluded_vault_active
+            || is_excluded_vault_window(&obs.frame.active_app_name, trimmed)
+        {
+            return Err(ToolTranslationError::SecurityBlocked(format!(
+                "refusing to send frame or ground target while excluded password vault '{}' is active",
+                obs.frame.active_app_name
+            )));
+        }
+
+        // Security invariant: ONLY redacted masked JPEGs (password boxes blacked out +4px) may
+        // EVER be sent to a local or cloud grounder!
+        let masked_jpeg = match obs.masked_jpeg.as_ref() {
+            Some(bytes) if !bytes.is_empty() => bytes.clone(),
+            _ => self
+                .driver
+                .capture_masked_jpeg()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        };
+
+        let (img_w, img_h) = extract_jpeg_dimensions(&masked_jpeg)
+            .unwrap_or((obs.screen_width.max(1), obs.screen_height.max(1)));
+        let a11y_hints: Vec<A11yHint> = obs.controls.iter().map(A11yHint::from).collect();
+        let req = GuiGroundingRequest {
+            target_description: trimmed,
+            jpeg_frame: &masked_jpeg,
+            image_width: img_w,
+            image_height: img_h,
+            monitor_origin_x: obs.monitor_bounds.x,
+            monitor_origin_y: obs.monitor_bounds.y,
+            monitor_width: obs.monitor_bounds.width.max(1),
+            monitor_height: obs.monitor_bounds.height.max(1),
+            a11y_candidates: &a11y_hints,
+        };
+
+        let mut res = if let Some(grounder) = self.current_grounder() {
+            match grounder.ground(&req).await {
+                Ok(r) => r,
+                Err(GrounderError::PasswordTargetForbidden(lbl)) => {
+                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                        "grounder refused password control '{lbl}'"
+                    )));
+                }
+                Err(GrounderError::NegationMismatch { target, matched }) => {
+                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                        "negation guard refused grounding '{target}' onto opposite control '{matched}'"
+                    )));
+                }
+                Err(err) => {
+                    return Err(ToolTranslationError::InvalidArgs(format!(
+                        "GUI grounder could not locate '{trimmed}': {err}"
+                    )));
+                }
+            }
+        } else {
+            match match_a11y_target(&req) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    return Err(ToolTranslationError::InvalidArgs(format!(
+                        "no GUI grounder configured and no exact A11y match for '{trimmed}'"
+                    )));
+                }
+                Err(GrounderError::PasswordTargetForbidden(lbl)) => {
+                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                        "grounder refused password control '{lbl}'"
+                    )));
+                }
+                Err(GrounderError::NegationMismatch { target, matched }) => {
+                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                        "negation guard refused grounding '{target}' onto opposite control '{matched}'"
+                    )));
+                }
+                Err(err) => {
+                    return Err(ToolTranslationError::InvalidArgs(format!(
+                        "A11y grounding failed for '{trimmed}': {err}"
+                    )));
+                }
+            }
+        };
+
+        let grounded_pt = Point { x: res.x, y: res.y };
+
+        // Password blackout & password-control hard guard on the grounded pixel!
+        if obs
+            .frame
+            .blackout_rects
+            .iter()
+            .any(|r| rect_contains_point(*r, grounded_pt))
+        {
+            return Err(ToolTranslationError::SecurityBlocked(
+                "grounded target falls inside a masked password box".to_owned(),
+            ));
+        }
+
+        // Preserve 4% screen-width A11y snap + negation parity guard on grounded coordinates!
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let max_snap_px =
+            ((obs.monitor_bounds.width.max(1) as f32) * COORD_SNAP_WIDTH_RATIO).ceil() as u32;
+
+        if let Some(direct_ctrl) = find_control_at_point(&obs.controls, grounded_pt) {
+            if direct_ctrl.is_password || direct_ctrl.role == ControlRole::PasswordField {
+                return Err(ToolTranslationError::SecurityBlocked(format!(
+                    "grounded target landed on password control '{}'",
+                    direct_ctrl.label
+                )));
+            }
+            if !direct_ctrl.label.trim().is_empty()
+                && !grounder_has_negation_parity(trimmed, &direct_ctrl.label)
+            {
+                return Err(ToolTranslationError::SecurityBlocked(format!(
+                    "negation guard refused clicking '{}' for target '{}'",
+                    direct_ctrl.label, trimmed
+                )));
+            }
+        }
+
+        // Optional 4% snap to a matching same-polarity A11y control center for crisp accuracy.
+        let mut best_snap: Option<(&ControlNode, u32)> = None;
+        let query_lower = trimmed.to_ascii_lowercase();
+        for ctrl in &obs.controls {
+            if !ctrl.enabled
+                || ctrl.is_password
+                || ctrl.role == ControlRole::PasswordField
+                || ctrl.label.trim().is_empty()
+            {
+                continue;
+            }
+            let dist = point_distance_to_rect(grounded_pt, ctrl.bounds);
+            if dist > max_snap_px {
+                continue;
+            }
+            let label_lower = ctrl.label.trim().to_ascii_lowercase();
+            let labels_overlap = label_lower == query_lower
+                || label_lower.contains(&query_lower)
+                || query_lower.contains(&label_lower);
+            if !labels_overlap {
+                continue;
+            }
+            if !grounder_has_negation_parity(trimmed, &ctrl.label) {
+                return Err(ToolTranslationError::SecurityBlocked(format!(
+                    "negation guard refused snapping '{trimmed}' onto opposite control '{}'",
+                    ctrl.label
+                )));
+            }
+            if best_snap.is_none_or(|(_, d)| dist < d) {
+                best_snap = Some((ctrl, dist));
+            }
+        }
+        if let Some((snapped, _)) = best_snap {
+            let center = snapped.bounds.center();
+            let (nx, ny) = desktop_pixel_to_normalized(center, obs.monitor_bounds);
+            res.x = center.x;
+            res.y = center.y;
+            res.normalized_x = u16::try_from(nx.clamp(0, 1000)).unwrap_or(0);
+            res.normalized_y = u16::try_from(ny.clamp(0, 1000)).unwrap_or(0);
+        }
+
+        self.runtime.log_session(
+            "INFO",
+            "grounder",
+            &format!(
+                "[grounder] backend={} target=\"{}\" px=({}, {}) norm=({}, {}) latency_ms={:.0}",
+                res.backend,
+                trimmed,
+                res.x,
+                res.y,
+                res.normalized_x,
+                res.normalized_y,
+                res.latency_ms,
+            ),
+        );
+
+        Ok(res)
+    }
+
+    async fn resolve_grounded_tool_args(
+        &self,
+        name: &str,
+        args: &Value,
+        obs: &DesktopObservationSnapshot,
+    ) -> Result<(String, Value, Option<GuiGroundingResult>), ToolTranslationError> {
+        if name == "click_target" {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolTranslationError::InvalidArgs(
+                        "click_target requires non-empty target string".to_owned(),
+                    )
+                })?;
+            let grounded = self.ground_target_on_observation(target, obs).await?;
+            let mut click_args = json!({
+                "x": grounded.normalized_x,
+                "y": grounded.normalized_y,
+                "target_label": target,
+                "_grounded_px_x": grounded.x,
+                "_grounded_px_y": grounded.y,
+            });
+            if let Some(btn) = args.get("button") {
+                click_args["button"] = btn.clone();
+            }
+            if let Some(dc) = args.get("double_click") {
+                click_args["double_click"] = dc.clone();
+            }
+            return Ok(("click".to_owned(), click_args, Some(grounded)));
+        }
+
+        // Optional refinement when `click(x, y, target_label)` supplies a non-empty `target_label`
+        // and a dedicated grounder is active. Falls back cleanly to supplied `(x, y)` on timeout/unavailable.
+        if name == "click"
+            && self.current_grounder().is_some()
+            && self.runtime.grounder_config().refine_click_with_label
+            && let Some(label) = args
+                .get("target_label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            match self.ground_target_on_observation(label, obs).await {
+                Ok(grounded) => {
+                    let mut refined = args.clone();
+                    if let Some(obj) = refined.as_object_mut() {
+                        obj.insert("x".to_owned(), json!(grounded.normalized_x));
+                        obj.insert("y".to_owned(), json!(grounded.normalized_y));
+                        obj.insert("_grounded_px_x".to_owned(), json!(grounded.x));
+                        obj.insert("_grounded_px_y".to_owned(), json!(grounded.y));
+                    }
+                    return Ok(("click".to_owned(), refined, Some(grounded)));
+                }
+                Err(ToolTranslationError::SecurityBlocked(reason)) => {
+                    return Err(ToolTranslationError::SecurityBlocked(reason));
+                }
+                Err(ToolTranslationError::InvalidArgs(err)) => {
+                    tracing::debug!(
+                        target = label,
+                        error = %err,
+                        "dedicated grounder unavailable for click(target_label); falling back to model (x, y)"
+                    );
+                }
+            }
+        }
+
+        Ok((name.to_owned(), args.clone(), None))
     }
 
     /// Resets the visible step counter (`Step 1: ...`, `Step 2: ...`) and drops any cached
@@ -838,8 +1138,49 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             };
         }
 
-        // 4. Translate tool call into typed Symbiosis Action(s) + human step summary.
-        let plan = match translate_tool_call(name, args, &obs, step_num) {
+        // 4. Resolve semantic targets via pluggable GuiGrounder (click_target or labeled click)
+        //    and translate tool call into typed Symbiosis Action(s) + human step summary.
+        let (effective_tool, effective_args, grounded_info) =
+            match self.resolve_grounded_tool_args(name, args, &obs).await {
+                Ok(v) => v,
+                Err(ToolTranslationError::SecurityBlocked(reason)) => {
+                    self.record_blocked_verdict(call_id, &reason, now_ms);
+                    return DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::BlockedBySafety {
+                            reason: reason.clone(),
+                        },
+                        step_label: format!("Step {step_num}: Blocked by safety"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "blocked_by_safety",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+                Err(ToolTranslationError::InvalidArgs(reason)) => {
+                    return DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Failed {
+                            reason: reason.clone(),
+                        },
+                        step_label: format!("Step {step_num}: Target not found"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "grounding_failed",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+            };
+
+        let plan = match translate_tool_call(&effective_tool, &effective_args, &obs, step_num) {
             Ok(p) => p,
             Err(ToolTranslationError::SecurityBlocked(reason)) => {
                 self.record_blocked_verdict(call_id, &reason, now_ms);
@@ -1248,13 +1589,14 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             },
             |o| o.as_policy_action(&obs),
         );
-        self.record_replay_step(
+        self.record_replay_step_with_grounding(
             &obs,
             &primary_action,
             RiskTier::Standard,
             "Allowed",
             "Executed",
             started,
+            grounded_info.as_ref(),
         );
 
         let (mut resp_json, post_jpeg) = match post_obs {
@@ -1275,6 +1617,17 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 None,
             ),
         };
+        if let Some(ref gr) = grounded_info {
+            resp_json["grounder"] = json!({
+                "backend": gr.backend,
+                "x": gr.x,
+                "y": gr.y,
+                "normalized_x": gr.normalized_x,
+                "normalized_y": gr.normalized_y,
+                "confidence": gr.confidence,
+                "latency_ms": gr.latency_ms,
+            });
+        }
         resp_json["latency_ms"] = json!(elapsed_ms(started));
 
         self.runtime.log_session(
@@ -1443,6 +1796,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             if !matches!(
                 sub_tool,
                 "launch_or_focus_app"
+                    | "click_target"
                     | "click"
                     | "move_mouse"
                     | "type_text"
@@ -1602,43 +1956,85 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 })
             })?;
 
-        let plan = translate_tool_call(sub_tool, sub_args, &obs, step_num).map_err(|err| {
-            Box::new(match err {
-                ToolTranslationError::SecurityBlocked(reason) => {
-                    self.record_blocked_verdict(sub_call_id, &reason, now_ms);
-                    DesktopToolOutcome {
+        let (effective_sub_tool, effective_sub_args, grounded_info) = self
+            .resolve_grounded_tool_args(sub_tool, sub_args, &obs)
+            .await
+            .map_err(|err| {
+                Box::new(match err {
+                    ToolTranslationError::SecurityBlocked(reason) => {
+                        self.record_blocked_verdict(sub_call_id, &reason, now_ms);
+                        DesktopToolOutcome {
+                            tool_name: sub_tool.to_owned(),
+                            call_id: sub_call_id.to_owned(),
+                            status: DesktopToolStatus::BlockedBySafety {
+                                reason: reason.clone(),
+                            },
+                            step_label: format!("Step {step_num}: Blocked by safety"),
+                            response_json: json!({
+                                "ok": false,
+                                "status": "blocked_by_safety",
+                                "reason": reason
+                            }),
+                            post_frame_jpeg: None,
+                            latency_ms: elapsed_ms(started),
+                        }
+                    }
+                    ToolTranslationError::InvalidArgs(reason) => DesktopToolOutcome {
                         tool_name: sub_tool.to_owned(),
                         call_id: sub_call_id.to_owned(),
-                        status: DesktopToolStatus::BlockedBySafety {
+                        status: DesktopToolStatus::Failed {
                             reason: reason.clone(),
                         },
-                        step_label: format!("Step {step_num}: Blocked by safety"),
+                        step_label: format!("Step {step_num}: Target not found"),
                         response_json: json!({
                             "ok": false,
-                            "status": "blocked_by_safety",
+                            "status": "grounding_failed",
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
                         latency_ms: elapsed_ms(started),
-                    }
-                }
-                ToolTranslationError::InvalidArgs(reason) => DesktopToolOutcome {
-                    tool_name: sub_tool.to_owned(),
-                    call_id: sub_call_id.to_owned(),
-                    status: DesktopToolStatus::Failed {
-                        reason: reason.clone(),
                     },
-                    step_label: format!("Step {step_num}: Invalid batch step arguments"),
-                    response_json: json!({
-                        "ok": false,
-                        "status": "invalid_arguments",
-                        "reason": reason
-                    }),
-                    post_frame_jpeg: None,
-                    latency_ms: elapsed_ms(started),
-                },
-            })
-        })?;
+                })
+            })?;
+
+        let plan = translate_tool_call(&effective_sub_tool, &effective_sub_args, &obs, step_num)
+            .map_err(|err| {
+                Box::new(match err {
+                    ToolTranslationError::SecurityBlocked(reason) => {
+                        self.record_blocked_verdict(sub_call_id, &reason, now_ms);
+                        DesktopToolOutcome {
+                            tool_name: sub_tool.to_owned(),
+                            call_id: sub_call_id.to_owned(),
+                            status: DesktopToolStatus::BlockedBySafety {
+                                reason: reason.clone(),
+                            },
+                            step_label: format!("Step {step_num}: Blocked by safety"),
+                            response_json: json!({
+                                "ok": false,
+                                "status": "blocked_by_safety",
+                                "reason": reason
+                            }),
+                            post_frame_jpeg: None,
+                            latency_ms: elapsed_ms(started),
+                        }
+                    }
+                    ToolTranslationError::InvalidArgs(reason) => DesktopToolOutcome {
+                        tool_name: sub_tool.to_owned(),
+                        call_id: sub_call_id.to_owned(),
+                        status: DesktopToolStatus::Failed {
+                            reason: reason.clone(),
+                        },
+                        step_label: format!("Step {step_num}: Invalid batch step arguments"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "invalid_arguments",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    },
+                })
+            })?;
 
         let safety_policy = self.runtime.safety().safety;
         let excluded_apps = self.runtime.config().config.excluded_apps;
@@ -1963,13 +2359,14 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
 
         if let Some(primary) = plan.ops.first() {
             let act = primary.as_policy_action(&obs);
-            self.record_replay_step(
+            self.record_replay_step_with_grounding(
                 &obs,
                 &act,
                 RiskTier::Standard,
                 "Allowed",
                 "Executed",
                 started,
+                grounded_info.as_ref(),
             );
         }
         Ok(plan.step_label)
@@ -2011,6 +2408,22 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         status: &str,
         started: Instant,
     ) {
+        self.record_replay_step_with_grounding(
+            obs, action, risk_tier, verdict, status, started, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_replay_step_with_grounding(
+        &self,
+        obs: &DesktopObservationSnapshot,
+        action: &Action,
+        risk_tier: RiskTier,
+        verdict: &str,
+        status: &str,
+        started: Instant,
+        grounded: Option<&GuiGroundingResult>,
+    ) {
         #[allow(clippy::cast_precision_loss)]
         let exec_ms = started.elapsed().as_micros() as f32 / 1_000.0;
         let summary = format!(
@@ -2023,6 +2436,14 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 .or(action.payload.as_deref())
                 .unwrap_or("")
         );
+        let (grounding_tier, grounding_ms) = match grounded {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(gr) => (
+                format!("GuiGrounder ({})", gr.backend),
+                gr.latency_ms as f32,
+            ),
+            None => ("Skydive Live Tool".to_owned(), 0.0),
+        };
         self.runtime.record_replay_step(ReplayStep {
             epoch: obs.frame.signature.epoch,
             action_id: action.id.clone(),
@@ -2030,7 +2451,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             app: obs.active_window.clone(),
             surface: ExecutionSurface::ForegroundPrimary,
             action_summary: summary,
-            grounding_tier: "Skydive Live Tool".to_owned(),
+            grounding_tier,
             risk_tier,
             safety_verdict: verdict.to_owned(),
             masked_password_boxes: u32::try_from(obs.frame.blackout_rects.len())
@@ -2038,7 +2459,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             status: status.to_owned(),
             latency: LatencyBreakdown {
                 capture_ms: 0.0,
-                grounding_ms: 0.0,
+                grounding_ms,
                 safety_gate_ms: 0.2,
                 decider_ms: 0.0,
                 execution_ms: exec_ms,
@@ -2379,7 +2800,9 @@ struct TranslatedToolPlan {
     post_settle_ms: u64,
 }
 
-enum ToolTranslationError {
+/// Errors produced when grounding or translating a desktop tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolTranslationError {
     InvalidArgs(String),
     SecurityBlocked(String),
 }
@@ -2438,7 +2861,13 @@ fn translate_tool_call(
             let y_norm = parse_int_arg(args, "y").ok_or_else(|| {
                 ToolTranslationError::InvalidArgs("click requires integer y".to_owned())
             })?;
-            let pt = normalized_to_desktop_pixel(x_norm, y_norm, obs.monitor_bounds);
+            let pt = match (
+                parse_int_arg(args, "_grounded_px_x"),
+                parse_int_arg(args, "_grounded_px_y"),
+            ) {
+                (Some(gx), Some(gy)) => Point { x: gx, y: gy },
+                _ => normalized_to_desktop_pixel(x_norm, y_norm, obs.monitor_bounds),
+            };
             let button = args
                 .get("button")
                 .and_then(Value::as_str)
@@ -2963,6 +3392,82 @@ fn rect_contains_point(rect: Rect, pt: Point) -> bool {
         .y
         .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX));
     pt.x >= rect.x && pt.x <= max_x && pt.y >= rect.y && pt.y <= max_y
+}
+
+fn point_distance_to_rect(pt: Point, rect: Rect) -> u32 {
+    let right = rect
+        .x
+        .saturating_add(i32::try_from(rect.width).unwrap_or(i32::MAX));
+    let bottom = rect
+        .y
+        .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX));
+    let dx = if pt.x < rect.x {
+        rect.x.abs_diff(pt.x)
+    } else if pt.x > right {
+        pt.x.abs_diff(right)
+    } else {
+        0
+    };
+    let dy = if pt.y < rect.y {
+        rect.y.abs_diff(pt.y)
+    } else if pt.y > bottom {
+        pt.y.abs_diff(bottom)
+    } else {
+        0
+    };
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    ((f64::from(dx).powi(2) + f64::from(dy).powi(2))
+        .sqrt()
+        .ceil() as u32)
+}
+
+/// Extracts `(width, height)` from raw JPEG bytes by scanning SOF markers (zero `unsafe`).
+pub fn extract_jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2_usize;
+    while i + 3 < jpeg.len() {
+        if jpeg[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < jpeg.len() && jpeg[i] == 0xFF {
+            i += 1;
+        }
+        if i >= jpeg.len() {
+            break;
+        }
+        let marker = jpeg[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if i + 1 >= jpeg.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([jpeg[i], jpeg[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > jpeg.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u32::from(u16::from_be_bytes([jpeg[i + 3], jpeg[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([jpeg[i + 5], jpeg[i + 6]]));
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += seg_len;
+    }
+    None
 }
 
 fn find_control_at_point(controls: &[ControlNode], pt: Point) -> Option<&ControlNode> {

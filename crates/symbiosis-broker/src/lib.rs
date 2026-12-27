@@ -43,10 +43,11 @@ pub use bridge::{
 };
 pub use config::{
     CliBridgePreset, CliBridgeSettings, ConfigError, ConfigResponse, ConfigSecretStatus,
-    DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceInputMode,
-    VoiceMode, default_config_path, default_env_var_for_provider, default_excluded_apps,
-    default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
-    resolve_decider_secret, resolve_provider_secret, resolve_secret_reference,
+    DeciderConfig, DeciderKind, GrounderBackendKind, GrounderConfig, ProviderConfig,
+    SymbiosisConfig, VoiceConfig, VoiceInputMode, VoiceMode, default_config_path,
+    default_env_var_for_provider, default_excluded_apps, default_secret_key_for_provider,
+    looks_like_plaintext_secret, parse_provider_preset, resolve_decider_secret,
+    resolve_provider_secret, resolve_secret_reference,
 };
 pub use engine::{
     ApprovalDelivery, ApprovalProvider, DirectActionResult, IpcApprovalProvider,
@@ -62,16 +63,16 @@ pub use instant::{InstantCommand, InstantMatch, InstantMatcher};
 pub use live_tools::{
     DEFAULT_FAST_VISION_MAX_STEPS, DesktopObservationSnapshot, DesktopToolExecutor,
     DesktopToolOutcome, DesktopToolStatus, FAST_VISION_SYSTEM_INSTRUCTION, FastVisionLoopOutcome,
-    ToolCancellationRegistry, UiElementSummary, VisibleWindowSummary, capture_desktop_observation,
-    desktop_pixel_to_normalized, fast_vision_tool_declarations, normalize_key_chord_array,
-    normalized_to_desktop_pixel, normalized_to_pixel, pixel_to_normalized,
-    run_fast_gemini_vision_loop, validate_http_url,
+    ToolCancellationRegistry, ToolTranslationError, UiElementSummary, VisibleWindowSummary,
+    capture_desktop_observation, desktop_pixel_to_normalized, extract_jpeg_dimensions,
+    fast_vision_tool_declarations, normalize_key_chord_array, normalized_to_desktop_pixel,
+    normalized_to_pixel, pixel_to_normalized, run_fast_gemini_vision_loop, validate_http_url,
 };
 pub use live_wiring::{
     BrokerLiveExecutionHook, LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind,
     SupervisorWatchdogHandle, WiringError, build_configured_orchestrator,
-    build_configured_orchestrator_with_auto_accounts, build_live_decider, build_live_planner,
-    build_live_planner_with_auto_accounts, run_live_broker, shutdown_signal,
+    build_configured_orchestrator_with_auto_accounts, build_live_decider, build_live_grounder,
+    build_live_planner, build_live_planner_with_auto_accounts, run_live_broker, shutdown_signal,
 };
 pub use recipes::{
     AxRecipe, DEFAULT_MAX_RECIPE_DRIFTS, DEFAULT_RECIPE_CAPACITY, RecipeDriftError, RecipeKey,
