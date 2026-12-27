@@ -41,12 +41,13 @@ const MAX_TOCTOU_AGE_MS: u64 = 5_000;
 use crate::models::{
     AccountsResponse, ApprovalAttestRequest, ApprovalAttestResponse, BrokerStreamEvent,
     CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest, DoctorResponse, LatencyBreakdown,
-    PendingApprovalView, ProviderView, ProvidersResponse, ReplayResponse, ReplayStep,
-    SafetyResponse, SaveSecretRequest, SaveSecretResponse, SelectAccountRequest,
+    MicTestResponse, PendingApprovalView, ProviderView, ProvidersResponse, ReplayResponse,
+    ReplayStep, SafetyResponse, SaveSecretRequest, SaveSecretResponse, SelectAccountRequest,
     SelectAccountResponse, SessionCommandRequest, SessionCommandResponse, SessionSpend,
-    StatusResponse, StopResponse, System1DeciderTier, TestApprovalResponse, UpdateProvidersRequest,
-    UpdateSafetyRequest, UpdateVoiceModeRequest, VoiceReadinessSnapshot, VoiceState,
-    VoiceStatusResponse, VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
+    StatusResponse, StopResponse, System1DeciderTier, TestApprovalResponse, TestMicRequest,
+    UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest, VoiceDevicesResponse,
+    VoiceReadinessSnapshot, VoiceState, VoiceStatusResponse, VoiceTranscriptRequest,
+    VoiceTranscriptResponse, WorkflowDefinition,
 };
 
 /// Optional async hook wired by `symbiosis-broker` to connect loopback API mutations
@@ -99,6 +100,12 @@ pub trait LiveExecutionHook: Send + Sync {
         _voice_mode: VoiceMode,
         _input_mode: VoiceInputMode,
     ) -> Option<VoiceReadinessSnapshot> {
+        None
+    }
+    async fn on_voice_devices(&self) -> Option<VoiceDevicesResponse> {
+        None
+    }
+    async fn on_voice_test_mic(&self, _req: &TestMicRequest) -> Option<MicTestResponse> {
         None
     }
     async fn on_emergency_stop(&self) {}
@@ -1585,6 +1592,54 @@ impl BrokerRuntimeState {
             self.update_voice_readiness(readiness);
         }
         self.set_voice_listening(false)
+    }
+
+    /// Lists available native host audio input devices (`GET /v1/voice/devices`).
+    pub async fn voice_devices(&self) -> VoiceDevicesResponse {
+        if let Some(h) = self.current_execution_hook()
+            && let Some(resp) = h.on_voice_devices().await
+        {
+            return resp;
+        }
+        VoiceDevicesResponse {
+            devices: Vec::new(),
+            default_device: None,
+            capture_backend: "unavailable".to_owned(),
+        }
+    }
+
+    /// Runs a bounded native microphone diagnostic capture (`POST /v1/voice/test-mic`)
+    /// without requiring any `WebView` `getUserMedia` permission or cloud API keys.
+    pub async fn test_mic(&self, req: TestMicRequest) -> MicTestResponse {
+        if let Some(h) = self.current_execution_hook()
+            && let Some(resp) = h.on_voice_test_mic(&req).await
+        {
+            if resp.ok && !resp.waveform_bars.is_empty() {
+                self.update_live_waveform(
+                    resp.waveform_bars.clone(),
+                    Some(resp.rms_dbfs),
+                    resp.signal_detected,
+                );
+            }
+            return resp;
+        }
+        MicTestResponse {
+            ok: false,
+            device_name: req.device.unwrap_or_else(|| "None detected".to_owned()),
+            backend: "unavailable".to_owned(),
+            sample_rate: 16_000,
+            channels: 1,
+            duration_ms: 0,
+            frames_captured: 0,
+            rms_dbfs: -96.0,
+            peak_dbfs: -96.0,
+            peak_level_pct: 0,
+            waveform_bars: vec![8; 16],
+            signal_detected: false,
+            message: "Native audio capture hook is not attached to this broker instance."
+                .to_owned(),
+            error: Some("Native audio capture hook unavailable".to_owned()),
+        }
     }
 
     /// Ingests live partial or final speech transcripts (`POST /v1/voice/transcript`),

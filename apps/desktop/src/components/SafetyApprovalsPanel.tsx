@@ -120,7 +120,7 @@ export function SafetyApprovalsPanel({
 }: SafetyApprovalsPanelProps) {
   const [testCategory, setTestCategory] = useState<ApprovalCategory>("PAY");
   const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -141,24 +141,35 @@ export function SafetyApprovalsPanel({
     ? "border-amber-600/25 bg-amber-500/10"
     : "border-amber-500/20 bg-black/15";
 
-  const flash = (msg: string) => {
+  const flash = (kind: "ok" | "err", text: string) => {
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
-    setSavedNotice(msg);
+    setSavedNotice({ kind, text });
     noticeTimerRef.current = window.setTimeout(() => {
       noticeTimerRef.current = null;
       setSavedNotice(null);
-    }, 2400);
+    }, 3600);
   };
 
   const handlePatch = async (patch: SafetySettingsPatch, label: string) => {
     setSaving(true);
     try {
       await onUpdateSettings(patch);
-      flash(label);
+      flash("ok", label);
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestPopup = async () => {
+    try {
+      await onTriggerTestApproval(testCategory);
+      flash("ok", `Opened test Approval Popup (${testCategory})`);
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -178,14 +189,29 @@ export function SafetyApprovalsPanel({
 
         {savedNotice && (
           <span
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
-            style={{
-              backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-              color: "var(--lg-accent-ink)",
-            }}
+            role="status"
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
+              savedNotice.kind === "err"
+                ? isLight
+                  ? "bg-rose-500/15 text-rose-700"
+                  : "bg-rose-500/15 text-rose-300"
+                : ""
+            }`}
+            style={
+              savedNotice.kind === "ok"
+                ? {
+                    backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
+                    color: "var(--lg-accent-ink)",
+                  }
+                : undefined
+            }
           >
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            {savedNotice}
+            {savedNotice.kind === "ok" ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            )}
+            {savedNotice.text}
           </span>
         )}
       </div>
@@ -399,7 +425,7 @@ export function SafetyApprovalsPanel({
 
             <button
               type="button"
-              onClick={() => void onTriggerTestApproval(testCategory)}
+              onClick={() => void handleTestPopup()}
               className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition shadow-sm"
               style={{
                 background: "linear-gradient(135deg, #F59E0B, #EA580C)",

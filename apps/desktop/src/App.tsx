@@ -23,6 +23,7 @@ import type {
   CapabilitiesView,
   CreateWorkflowRequest,
   ExecutionSurface,
+  MicTestResponse,
   OnboardingState,
   OperatingMode,
   PendingApprovalView,
@@ -42,6 +43,7 @@ import type {
   ThemeSpec,
   UpdateProvidersRequest,
   VoiceBridgeState,
+  VoiceDevicesResponse,
   VoiceEngineMode,
   VoiceTriggerMode,
   WireThemeSpec,
@@ -153,6 +155,7 @@ export function App() {
   const [, setSystemThemeTick] = useState(0);
   const [liveBroker, setLiveBroker] = useState(false);
   const [brokerPort, setBrokerPort] = useState<number | null>(null);
+  const [brokerConnectError, setBrokerConnectError] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<CapabilitiesView | null>(null);
   const [spend, setSpend] = useState<SessionSpend | null>(null);
   const [replay, setReplay] = useState<ReplayResponse>({ session_id: "sess-init", steps: [] });
@@ -303,6 +306,7 @@ export function App() {
       if (cancelled) return;
       setLiveBroker(snapshot.live);
       setBrokerPort(snapshot.connection?.port ?? null);
+      setBrokerConnectError(snapshot.connectError);
       setMode(safety.mode ?? snapshot.status.mode);
       setSurface(snapshot.status.surface);
       setVoiceState({
@@ -325,8 +329,10 @@ export function App() {
         "connected",
         snapshot.live
           ? `Connected to loopback broker on 127.0.0.1:${snapshot.connection?.port ?? 47777}`
-          : "Standalone Liquid Glass preview active",
-        "accent"
+          : snapshot.connectError
+            ? `Broker connection failed: ${snapshot.connectError}`
+            : "Standalone Liquid Glass preview active",
+        snapshot.connectError ? "danger" : "accent"
       );
     };
 
@@ -559,18 +565,61 @@ export function App() {
         status: "Listening...",
       }));
       setStatusText("Listening...");
-      const next = await brokerClient.voiceStart(voiceState.voice_mode, voiceState.trigger_mode);
-      setVoiceState({ ...next, last_transcript: null });
-      setStatusText(next.status);
+      try {
+        const next = await brokerClient.voiceStart(
+          voiceState.voice_mode,
+          voiceState.trigger_mode
+        );
+        setVoiceState({ ...next, last_transcript: null });
+        setStatusText(next.status);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setVoiceState((prev) => ({ ...prev, listening: false, status: `Voice error: ${msg}` }));
+        setStatusText(`Voice error: ${msg}`);
+        pushStreamEvent("voice", `Start voice failed: ${msg}`, "danger");
+      }
     })();
   };
 
   const handleStopVoice = () => {
     void (async () => {
-      const next = await brokerClient.voiceStop();
-      setVoiceState(next);
-      setStatusText(next.status);
+      try {
+        const next = await brokerClient.voiceStop();
+        setVoiceState(next);
+        setStatusText(next.status);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setVoiceState((prev) => ({ ...prev, listening: false }));
+        setStatusText(`Stop voice failed: ${msg}`);
+        pushStreamEvent("voice", `Stop voice failed: ${msg}`, "danger");
+      }
     })();
+  };
+
+  const handleTestMicrophone = async (
+    device?: string,
+    durationMs?: number
+  ): Promise<MicTestResponse> => {
+    const res = await brokerClient.testMicrophone(device, durationMs);
+    if (res.ok) {
+      if (res.waveform_bars.length > 0) {
+        setWaveformBars(res.waveform_bars);
+      }
+      setVoiceState((prev) => ({
+        ...prev,
+        mic_detected: true,
+        mic_device: res.device_name,
+        mic_status: res.message,
+      }));
+      pushStreamEvent("mic", res.message, res.signal_detected ? "accent" : "warn");
+    } else {
+      pushStreamEvent("mic", res.error || res.message, "danger");
+    }
+    return res;
+  };
+
+  const handleListVoiceDevices = async (): Promise<VoiceDevicesResponse> => {
+    return brokerClient.listVoiceDevices();
   };
 
   const handleToggleVoice = () => {
@@ -652,8 +701,14 @@ export function App() {
   };
 
   const handleModeChange = (nextMode: OperatingMode) => {
+    const previousMode = mode;
     setMode(nextMode);
-    void handleUpdateSafetySettings({ mode: nextMode });
+    void handleUpdateSafetySettings({ mode: nextMode }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMode(previousMode);
+      setStatusText(`Mode switch failed: ${msg}`);
+      pushStreamEvent("safety", `Mode switch failed: ${msg}`, "danger");
+    });
   };
 
   const handleTriggerTestApproval = async (category: ApprovalCategory) => {
@@ -769,17 +824,23 @@ export function App() {
 
   const handleEmergencyStop = () => {
     void (async () => {
-      const stop = await brokerClient.emergencyStop();
-      setMode(stop.mode);
-      setVoiceState((prev) => ({
-        ...prev,
-        listening: false,
-        status: "Stopped · Emergency Stop",
-      }));
-      setStatusText(`Stopped · Emergency Stop (${stop.latency_us}µs)`);
-      pushStreamEvent("stop", `Emergency stop triggered (${stop.latency_us}µs)`, "danger");
-      const nextReplay = await brokerClient.fetchReplay();
-      setReplay(nextReplay);
+      try {
+        const stop = await brokerClient.emergencyStop();
+        setMode(stop.mode);
+        setVoiceState((prev) => ({
+          ...prev,
+          listening: false,
+          status: "Stopped · Emergency Stop",
+        }));
+        setStatusText(`Stopped · Emergency Stop (${stop.latency_us}µs)`);
+        pushStreamEvent("stop", `Emergency stop triggered (${stop.latency_us}µs)`, "danger");
+        const nextReplay = await brokerClient.fetchReplay();
+        setReplay(nextReplay);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatusText(`Emergency stop error: ${msg}`);
+        pushStreamEvent("stop", `Emergency stop error: ${msg}`, "danger");
+      }
     })();
   };
 
@@ -797,14 +858,32 @@ export function App() {
     setOnboardingOpen(false);
     setMode(result.operatingMode);
     handleThemeChange(chosenTheme);
-    void handleUpdateSafetySettings({ mode: result.operatingMode });
+    void handleUpdateSafetySettings({ mode: result.operatingMode }).catch((err) => {
+      pushStreamEvent(
+        "safety",
+        `Onboarding safety sync failed: ${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    });
     void handleSetVoiceMode(
       result.voicePipeline === "cloud_live_ws" ? "gemini_live" : "local_whisper"
-    );
+    ).catch((err) => {
+      pushStreamEvent(
+        "voice",
+        `Onboarding voice sync failed: ${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    });
     void handleSaveProviders({
       active_planner: result.plannerKind,
       active_decider: result.deciderTier,
       cli_bridge_enabled: result.cliBridgeOptIn,
+    }).catch((err) => {
+      pushStreamEvent(
+        "account",
+        `Onboarding provider sync failed: ${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
     });
     pushStreamEvent(
       "onboarding",
@@ -984,6 +1063,27 @@ export function App() {
       </header>
 
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+        {brokerConnectError && !liveBroker && (
+          <div
+            role="alert"
+            className={`mb-4 flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
+              isLight
+                ? "border-rose-500/35 bg-rose-500/15 text-rose-900"
+                : "border-rose-500/35 bg-rose-500/15 text-rose-200"
+            }`}
+          >
+            <span>
+              <strong>Broker bridge error:</strong> {brokerConnectError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setBrokerConnectError(null)}
+              className="rounded-full border border-current/25 px-2.5 py-0.5 text-[11px] font-medium"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {viewMode === "studio" ? (
           <StudioConsole
             activeTab={activeTab}
@@ -996,6 +1096,8 @@ export function App() {
             onToggleVoice={handleToggleVoice}
             voiceState={voiceState}
             onSetVoiceMode={handleSetVoiceMode}
+            onTestMicrophone={handleTestMicrophone}
+            onListVoiceDevices={handleListVoiceDevices}
             onSubmitVoiceTranscript={handleSubmitVoiceTranscript}
             waveformBars={waveformBars}
             statusText={statusText}

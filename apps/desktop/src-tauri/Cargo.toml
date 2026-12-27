@@ -22,6 +22,10 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
+[features]
+# Enables embedded `apps/desktop/dist` assets so `symbiosis-desktop` runs standalone without `devUrl`.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

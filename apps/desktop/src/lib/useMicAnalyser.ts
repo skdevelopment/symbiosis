@@ -28,10 +28,20 @@ export function normalizeWaveform16(input: number[]): number[] {
   });
 }
 
+function isInsideTauriWebview(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>)
+  );
+}
+
 /**
  * Live WebAudio microphone analyser (`getUserMedia` + `AnalyserNode`) returning 16
  * frequency bars in `0..100` plus peak level and active device name.
- * Gracefully degrades when microphone access is denied or unavailable (e.g. headless tests).
+ *
+ * Inside Tauri desktop webviews (especially Linux WebKitGTK), `navigator.mediaDevices.getUserMedia`
+ * is intentionally bypassed to eliminate `NotAllowedError` platform failures — native audio
+ * capture is served strictly through the Rust broker (`symbiosis-audio` / PipeWire / CoreAudio / WASAPI).
  */
 export function useMicAnalyser(enabled: boolean): MicAnalyserResult {
   const [bars, setBars] = useState<number[]>(DEFAULT_IDLE_16);
@@ -48,13 +58,20 @@ export function useMicAnalyser(enabled: boolean): MicAnalyserResult {
       return;
     }
 
+    if (isInsideTauriWebview()) {
+      setMicActive(false);
+      setPeakLevel(0);
+      setError(null);
+      return;
+    }
+
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== "function"
     ) {
       setMicActive(false);
-      setError("Browser audio capture unavailable — using broker audio stream");
+      setError("Browser audio capture unavailable — start `symbiosis up` for native Rust mic capture");
       return;
     }
 
@@ -117,10 +134,14 @@ export function useMicAnalyser(enabled: boolean): MicAnalyserResult {
       } catch (err) {
         if (!cancelled) {
           setMicActive(false);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const isPlatformBlock =
+            rawMsg.toLowerCase().includes("not allowed") ||
+            rawMsg.toLowerCase().includes("permission");
           setError(
-            err instanceof Error
-              ? err.message
-              : "Microphone permission denied — enable mic access or use broker audio"
+            isPlatformBlock
+              ? "Browser mic blocked — run `symbiosis up` to use native Rust microphone capture"
+              : rawMsg || "Microphone unavailable — use native broker audio"
           );
         }
       }

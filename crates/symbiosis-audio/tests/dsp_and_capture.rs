@@ -636,3 +636,17 @@ fn dsp_nan_inf_safety_and_24khz_aec_framing_stay_finite() {
     );
     assert!(clap.process_subframe(&vec![0.0_f32; 160], 20_000).is_none());
 }
+
+#[tokio::test]
+async fn run_bounded_mic_test_fails_cleanly_for_missing_device_without_hanging() {
+    let report = symbiosis_audio::run_bounded_mic_test(
+        Some("definitely-nonexistent-symbiosis-test-device-xyz"),
+        500,
+    )
+    .await;
+    assert!(!report.ok);
+    assert_eq!(report.frames_captured, 0);
+    assert_eq!(report.waveform_bars.len(), 16);
+    assert!(report.error.is_some());
+    assert!(report.message.contains("not found"));
+}

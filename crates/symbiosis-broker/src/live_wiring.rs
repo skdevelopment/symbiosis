@@ -11,8 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use symbiosis_api::{
-    BrokerRuntimeState, LiveExecutionHook, SessionCommandRequest, SessionCommandResponse,
-    VoiceInputMode, VoiceMode, VoiceReadinessSnapshot,
+    BrokerRuntimeState, LiveExecutionHook, MicTestResponse, SessionCommandRequest,
+    SessionCommandResponse, TestMicRequest, VoiceDevicesResponse, VoiceInputMode, VoiceMode,
+    VoiceReadinessSnapshot,
 };
 use symbiosis_decider::{
     ApiSecret, CompositeDecider, DEFAULT_GEMINI_LOGPROBS_MODEL, DEFAULT_OPENAI_LOGPROBS_MODEL,
@@ -1046,6 +1047,18 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
         Some(
             self.voice_bridge
                 .probe_readiness(voice_mode, input_mode)
+                .await,
+        )
+    }
+
+    async fn on_voice_devices(&self) -> Option<VoiceDevicesResponse> {
+        Some(self.voice_bridge.list_devices().await)
+    }
+
+    async fn on_voice_test_mic(&self, req: &TestMicRequest) -> Option<MicTestResponse> {
+        Some(
+            self.voice_bridge
+                .test_mic(req.device.as_deref(), req.duration_ms)
                 .await,
         )
     }

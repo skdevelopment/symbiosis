@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Play, Plus, Tag, CheckCircle2, X } from "lucide-react";
+import { Play, Plus, Tag, CheckCircle2, X, AlertTriangle } from "lucide-react";
 import type {
   CreateWorkflowRequest,
   ExecutionSurface,
@@ -31,6 +31,7 @@ export function WorkflowsPanel({
   const [scopeSummary, setScopeSummary] = useState("Active app · bounded by user ScopeGuard");
   const [saving, setSaving] = useState(false);
   const [lastTriggeredId, setLastTriggeredId] = useState<string | null>(null);
+  const [workflowError, setWorkflowError] = useState<string | null>(null);
   const triggerTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -71,6 +72,7 @@ export function WorkflowsPanel({
     if (!name.trim() || !voiceTrigger.trim() || steps.length === 0) return;
 
     setSaving(true);
+    setWorkflowError(null);
     try {
       await onCreateWorkflow({
         name: name.trim(),
@@ -87,21 +89,29 @@ export function WorkflowsPanel({
       setName("");
       setVoiceTrigger("");
       setCreating(false);
+    } catch (err) {
+      setWorkflowError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
   };
 
   const handleRun = async (wf: WorkflowDefinition) => {
-    setLastTriggeredId(wf.id);
-    await onTriggerWorkflow(wf);
-    if (triggerTimerRef.current !== null) {
-      window.clearTimeout(triggerTimerRef.current);
+    setWorkflowError(null);
+    try {
+      setLastTriggeredId(wf.id);
+      await onTriggerWorkflow(wf);
+      if (triggerTimerRef.current !== null) {
+        window.clearTimeout(triggerTimerRef.current);
+      }
+      triggerTimerRef.current = window.setTimeout(() => {
+        triggerTimerRef.current = null;
+        setLastTriggeredId((cur) => (cur === wf.id ? null : cur));
+      }, 2400);
+    } catch (err) {
+      setLastTriggeredId(null);
+      setWorkflowError(err instanceof Error ? err.message : String(err));
     }
-    triggerTimerRef.current = window.setTimeout(() => {
-      triggerTimerRef.current = null;
-      setLastTriggeredId((cur) => (cur === wf.id ? null : cur));
-    }, 2400);
   };
 
   return (
@@ -128,6 +138,20 @@ export function WorkflowsPanel({
           {creating ? "Cancel" : "New Workflow"}
         </button>
       </div>
+
+      {workflowError && (
+        <div
+          role="alert"
+          className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+            isLight
+              ? "border-rose-500/35 bg-rose-500/15 text-rose-800"
+              : "border-rose-500/35 bg-rose-500/15 text-rose-300"
+          }`}
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>{workflowError}</span>
+        </div>
+      )}
 
       {/* Create Workflow Form */}
       {creating && (

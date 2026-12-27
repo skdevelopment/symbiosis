@@ -50,10 +50,10 @@ pub use controller::{
 pub use emergency_stop::{EmergencyStopEvent, TripleClapConfig, TripleClapDetector};
 pub use live_mic::{
     AudioRingBuffer, DEFAULT_WAVEFORM_INTERVAL_MS, LiveMicBackendKind, LiveMicDevice,
-    PipeWireSubprocessConfig, PipeWireSubprocessMic, SubprocessCaptureCommand, WAVEFORM_BAR_COUNT,
-    WaveformFrame, WaveformMeter, list_input_devices, list_input_devices_async,
+    MicTestReport, PipeWireSubprocessConfig, PipeWireSubprocessMic, SubprocessCaptureCommand,
+    WAVEFORM_BAR_COUNT, WaveformFrame, WaveformMeter, list_input_devices, list_input_devices_async,
     open_best_live_backend, parse_macos_system_profiler_audio, parse_pactl_short_sources,
-    parse_windows_ffmpeg_dshow_audio,
+    parse_windows_ffmpeg_dshow_audio, run_bounded_mic_test,
 };
 pub use local_stt_manager::{
     DEFAULT_WHISPER_STARTUP_TIMEOUT_MS, LocalWhisperDiscovery, LocalWhisperManager,

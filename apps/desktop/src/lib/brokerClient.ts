@@ -9,6 +9,7 @@ import type {
   CreateWorkflowRequest,
   DoctorDiagnostics,
   ExecutionSurface,
+  MicTestResponse,
   OpenApprovalRequest,
   PendingApprovalsResponse,
   ProviderAccountKind,
@@ -28,6 +29,7 @@ import type {
   ThemeSpec,
   UpdateProvidersRequest,
   VoiceBridgeState,
+  VoiceDevicesResponse,
   VoiceEngineMode,
   VoiceTriggerMode,
   WireThemeSpec,
@@ -643,6 +645,7 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
 
 export class BrokerClient {
   private connection: BrokerConnectionInfo | null = null;
+  private lastConnectError: string | null = null;
   private preview = createPreviewSnapshot();
   private previewSubscribers = new Set<(event: BrokerStreamEvent) => void>();
   private themeSyncTimer: number | null = null;
@@ -653,6 +656,10 @@ export class BrokerClient {
 
   public connectionInfo(): BrokerConnectionInfo | null {
     return this.connection;
+  }
+
+  public connectError(): string | null {
+    return this.lastConnectError;
   }
 
   public async discoverConnection(): Promise<BrokerConnectionInfo | null> {
@@ -695,6 +702,7 @@ export class BrokerClient {
   public async connect(): Promise<{
     live: boolean;
     connection: BrokerConnectionInfo | null;
+    connectError: string | null;
     status: StatusResponse;
     providers: ProvidersResponse;
     replay: ReplayResponse;
@@ -713,23 +721,29 @@ export class BrokerClient {
           this.fetchJson<WorkflowDefinition[]>("/v1/workflows"),
           this.fetchJson<PendingApprovalsResponse>("/v1/approvals/pending"),
         ]);
+        this.lastConnectError = null;
         return {
           live: true,
           connection: discovered,
+          connectError: null,
           status,
           providers,
           replay,
           workflows,
           approvals,
         };
-      } catch {
+      } catch (err) {
         this.connection = null;
+        this.lastConnectError = err instanceof Error ? err.message : String(err);
       }
+    } else {
+      this.lastConnectError = null;
     }
 
     return {
       live: false,
       connection: null,
+      connectError: this.lastConnectError,
       status: this.preview.status,
       providers: this.preview.providers,
       replay: this.preview.replay,
@@ -1260,34 +1274,80 @@ export class BrokerClient {
     return this.preview.voice;
   }
 
+  public async listVoiceDevices(): Promise<VoiceDevicesResponse> {
+    if (isTauriRuntime()) {
+      return invoke<VoiceDevicesResponse>("list_voice_devices");
+    }
+    if (this.connection) {
+      return this.fetchJson<VoiceDevicesResponse>("/v1/voice/devices");
+    }
+    return {
+      devices: [],
+      default_device: null,
+      capture_backend: "standalone_preview",
+    };
+  }
+
+  /**
+   * Runs a bounded native Rust microphone capture test (`POST /v1/voice/test-mic`),
+   * completely eliminating WebKitGTK / WebView `getUserMedia` `NotAllowedError` failures.
+   */
+  public async testMicrophone(device?: string, durationMs = 900): Promise<MicTestResponse> {
+    const cleanDevice = device?.trim() || null;
+    if (isTauriRuntime()) {
+      return invoke<MicTestResponse>("test_microphone", {
+        device: cleanDevice,
+        durationMs,
+      });
+    }
+    if (this.connection) {
+      return this.fetchJson<MicTestResponse>("/v1/voice/test-mic", {
+        method: "POST",
+        body: JSON.stringify({
+          device: cleanDevice,
+          duration_ms: durationMs,
+        }),
+      });
+    }
+    return {
+      ok: false,
+      device_name: cleanDevice ?? "Broker not connected",
+      backend: "standalone_preview",
+      sample_rate: 16_000,
+      channels: 1,
+      duration_ms: 0,
+      frames_captured: 0,
+      rms_dbfs: -96.0,
+      peak_dbfs: -96.0,
+      peak_level_pct: 0,
+      waveform_bars: [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+      signal_detected: false,
+      message:
+        "No live symbiosis-broker connected. Run `symbiosis up` so native Rust audio capture can test your microphone.",
+      error: "Broker unreachable — run `symbiosis up` to enable native microphone testing",
+    };
+  }
+
   public async voiceStart(
     voiceMode?: VoiceEngineMode,
     triggerMode?: VoiceTriggerMode
   ): Promise<VoiceBridgeState> {
     if (isTauriRuntime()) {
-      try {
-        return await invoke<VoiceBridgeState>("voice_start", {
-          voiceMode: voiceMode ?? null,
-          triggerMode: triggerMode ?? null,
-        });
-      } catch {
-        // fall through
-      }
+      return invoke<VoiceBridgeState>("voice_start", {
+        voiceMode: voiceMode ?? null,
+        triggerMode: triggerMode ?? null,
+      });
     }
     if (this.connection) {
-      try {
-        const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/start", {
-          method: "POST",
-          body: JSON.stringify({
-            voice_mode: voiceMode ?? this.preview.voice.voice_mode,
-            input_mode: triggerMode ?? this.preview.voice.trigger_mode,
-          }),
-        });
-        this.preview.voice = adaptBrokerVoiceStatus(raw);
-        return this.preview.voice;
-      } catch {
-        // tolerate older broker
-      }
+      const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/start", {
+        method: "POST",
+        body: JSON.stringify({
+          voice_mode: voiceMode ?? this.preview.voice.voice_mode,
+          input_mode: triggerMode ?? this.preview.voice.trigger_mode,
+        }),
+      });
+      this.preview.voice = adaptBrokerVoiceStatus(raw);
+      return this.preview.voice;
     }
     this.preview.voice = {
       ...this.preview.voice,
@@ -1311,22 +1371,14 @@ export class BrokerClient {
 
   public async voiceStop(): Promise<VoiceBridgeState> {
     if (isTauriRuntime()) {
-      try {
-        return await invoke<VoiceBridgeState>("voice_stop");
-      } catch {
-        // fall through
-      }
+      return invoke<VoiceBridgeState>("voice_stop");
     }
     if (this.connection) {
-      try {
-        const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/stop", {
-          method: "POST",
-        });
-        this.preview.voice = adaptBrokerVoiceStatus(raw);
-        return this.preview.voice;
-      } catch {
-        // tolerate older broker
-      }
+      const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/stop", {
+        method: "POST",
+      });
+      this.preview.voice = adaptBrokerVoiceStatus(raw);
+      return this.preview.voice;
     }
     this.preview.voice = {
       ...this.preview.voice,
@@ -1350,29 +1402,21 @@ export class BrokerClient {
     triggerMode?: VoiceTriggerMode
   ): Promise<VoiceBridgeState> {
     if (isTauriRuntime()) {
-      try {
-        return await invoke<VoiceBridgeState>("set_voice_mode", {
-          voiceMode,
-          triggerMode: triggerMode ?? null,
-        });
-      } catch {
-        // fall through
-      }
+      return invoke<VoiceBridgeState>("set_voice_mode", {
+        voiceMode,
+        triggerMode: triggerMode ?? null,
+      });
     }
     if (this.connection) {
-      try {
-        const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/mode", {
-          method: "PUT",
-          body: JSON.stringify({
-            voice_mode: voiceMode,
-            input_mode: triggerMode ?? this.preview.voice.trigger_mode,
-          }),
-        });
-        this.preview.voice = adaptBrokerVoiceStatus(raw);
-        return this.preview.voice;
-      } catch {
-        // tolerate older broker
-      }
+      const raw = await this.fetchJson<Record<string, unknown>>("/v1/voice/mode", {
+        method: "PUT",
+        body: JSON.stringify({
+          voice_mode: voiceMode,
+          input_mode: triggerMode ?? this.preview.voice.trigger_mode,
+        }),
+      });
+      this.preview.voice = adaptBrokerVoiceStatus(raw);
+      return this.preview.voice;
     }
     this.preview.voice = {
       ...this.preview.voice,
@@ -1393,39 +1437,31 @@ export class BrokerClient {
       status: `Heard: ${clean}`,
     };
     if (isTauriRuntime()) {
-      try {
-        const res = await invoke<Record<string, unknown>>("submit_voice_transcript", {
-          transcript: clean,
-          targetApp: targetApp ?? null,
-        });
-        if (res && typeof res === "object" && "command_result" in res && res.command_result) {
-          return res.command_result as SessionCommandResponse;
-        }
-        if (res && typeof res === "object" && "action_id" in res) {
-          return res as unknown as SessionCommandResponse;
-        }
-      } catch {
-        // fall through to direct HTTP / submitCommand
+      const res = await invoke<Record<string, unknown>>("submit_voice_transcript", {
+        transcript: clean,
+        targetApp: targetApp ?? null,
+      });
+      if (res && typeof res === "object" && "command_result" in res && res.command_result) {
+        return res.command_result as SessionCommandResponse;
+      }
+      if (res && typeof res === "object" && "action_id" in res) {
+        return res as unknown as SessionCommandResponse;
       }
     }
     if (this.connection) {
-      try {
-        const res = await this.fetchJson<{ command_result?: SessionCommandResponse }>(
-          "/v1/voice/transcript",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              text: clean,
-              is_final: true,
-              target_app: targetApp,
-            }),
-          }
-        );
-        if (res.command_result) {
-          return res.command_result;
+      const res = await this.fetchJson<{ command_result?: SessionCommandResponse }>(
+        "/v1/voice/transcript",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            text: clean,
+            is_final: true,
+            target_app: targetApp,
+          }),
         }
-      } catch {
-        // fall through
+      );
+      if (res.command_result) {
+        return res.command_result;
       }
     }
     return this.submitCommand(clean, targetApp);
@@ -1629,6 +1665,13 @@ export class BrokerClient {
       return this.fetchJson<SessionCommandResponse>("/v1/session/command", {
         method: "POST",
         body: JSON.stringify({ text, target_app: targetApp, surface }),
+      });
+    }
+    if (isTauriRuntime()) {
+      return invoke<SessionCommandResponse>("submit_command", {
+        text,
+        targetApp: targetApp ?? null,
+        surface: surface ?? null,
       });
     }
 

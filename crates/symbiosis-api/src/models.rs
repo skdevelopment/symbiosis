@@ -602,6 +602,55 @@ pub struct VoiceTranscriptResponse {
     pub command_result: Option<SessionCommandResponse>,
 }
 
+/// Sanitized native audio input device view returned by `GET /v1/voice/devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInputDeviceView {
+    pub id: String,
+    pub name: String,
+    pub backend: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub is_default: bool,
+}
+
+/// Response returned by `GET /v1/voice/devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceDevicesResponse {
+    pub devices: Vec<VoiceInputDeviceView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_device: Option<String>,
+    pub capture_backend: String,
+}
+
+/// Optional request payload accepted by `POST /v1/voice/test-mic`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestMicRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Structured result returned by `POST /v1/voice/test-mic` using native Rust audio capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicTestResponse {
+    pub ok: bool,
+    pub device_name: String,
+    pub backend: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_ms: u64,
+    pub frames_captured: usize,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+    pub peak_level_pct: u8,
+    pub waveform_bars: Vec<u8>,
+    pub signal_detected: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Cryptographically attested approval submission for `POST /v1/approvals/attest`.
 ///
 /// Any caller-supplied `toctou` or `now_ms` is ignored by the broker; the broker enforces

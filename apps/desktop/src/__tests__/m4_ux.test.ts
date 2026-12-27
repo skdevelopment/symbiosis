@@ -23,6 +23,7 @@ import {
 import {
   VOICE_ENGINE_OPTIONS,
   VOICE_TRIGGER_OPTIONS,
+  formatMicTestSummary,
   resolveVoiceEngineOption,
 } from "../components/VoicePanel";
 import { BrokerClient, parseSseBuffer } from "../lib/brokerClient";
@@ -509,6 +510,173 @@ describe("VoicePanel Engine Switcher, Trigger Modes & Dynamic Island Talk UX", (
     for (const bar of normalized) {
       expect(bar).toBeGreaterThanOrEqual(8);
       expect(bar).toBeLessThanOrEqual(100);
+    }
+  });
+
+  it("formats native Rust microphone test results and surfaces actionable offline/live errors", async () => {
+    const okSummary = formatMicTestSummary({
+      ok: true,
+      device_name: "Logitech C270 HD Webcam",
+      backend: "pipewire_subprocess",
+      sample_rate: 16_000,
+      channels: 1,
+      duration_ms: 900,
+      frames_captured: 45,
+      rms_dbfs: -31.2,
+      peak_dbfs: -18.5,
+      peak_level_pct: 73,
+      waveform_bars: [20, 35, 50, 73, 60, 44, 38, 28, 34, 48, 56, 40, 30, 26, 22, 18],
+      signal_detected: true,
+      message: "Microphone OK",
+    });
+    expect(okSummary.kind).toBe("ok");
+    expect(okSummary.headline).toContain("Logitech C270");
+    expect(okSummary.detail).toContain("-31.2 dBFS");
+
+    const silentSummary = formatMicTestSummary({
+      ok: true,
+      device_name: "USB Mic",
+      backend: "pipewire_subprocess",
+      sample_rate: 16_000,
+      channels: 1,
+      duration_ms: 900,
+      frames_captured: 45,
+      rms_dbfs: -96.0,
+      peak_dbfs: -96.0,
+      peak_level_pct: 0,
+      waveform_bars: Array(16).fill(8),
+      signal_detected: false,
+      message: "Near silent",
+    });
+    expect(silentSummary.kind).toBe("warn");
+    expect(silentSummary.detail).toContain("mute switch");
+
+    const errSummary = formatMicTestSummary({
+      ok: false,
+      device_name: "None",
+      backend: "none",
+      sample_rate: 16_000,
+      channels: 1,
+      duration_ms: 0,
+      frames_captured: 0,
+      rms_dbfs: -96.0,
+      peak_dbfs: -96.0,
+      peak_level_pct: 0,
+      waveform_bars: Array(16).fill(8),
+      signal_detected: false,
+      message: "No physical microphone detected",
+      error: "No physical microphone detected",
+    });
+    expect(errSummary.kind).toBe("err");
+    expect(errSummary.detail).toContain("No physical microphone");
+
+    // Offline BrokerClient.testMicrophone returns a clear actionable error (never WebKit NotAllowedError).
+    const client = new BrokerClient();
+    const offlineTest = await client.testMicrophone();
+    expect(offlineTest.ok).toBe(false);
+    expect(offlineTest.error).toContain("symbiosis up");
+    expect(offlineTest.error).not.toMatch(/not allowed by the user agent/i);
+
+    const offlineDevices = await client.listVoiceDevices();
+    expect(offlineDevices.devices).toEqual([]);
+  });
+
+  it("routes live HTTP Quick Test Mic, commands, providers, and safety mode with error propagation", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: { url: string; method: string; auth: string | null }[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      calls.push({ url, method, auth: headers.get("Authorization") });
+
+      if (url.endsWith("/v1/voice/test-mic")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            device_name: "Logitech C270",
+            backend: "pipewire_subprocess",
+            sample_rate: 16_000,
+            channels: 1,
+            duration_ms: 900,
+            frames_captured: 45,
+            rms_dbfs: -33.0,
+            peak_dbfs: -19.0,
+            peak_level_pct: 72,
+            waveform_bars: Array(16).fill(42),
+            signal_detected: true,
+            message: "Microphone OK: Logitech C270",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/v1/session/command")) {
+        return new Response(
+          JSON.stringify({
+            action_id: "act-live-1",
+            risk_tier: "standard",
+            allowed: true,
+            requires_human_approval: false,
+            executed: true,
+            verdict: "Executed via live broker",
+            reasons: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/v1/safety")) {
+        return new Response(
+          JSON.stringify({
+            safety: {
+              mode: "confirm_risky",
+              confirm_send: true,
+              confirm_new_recipient: true,
+              confirm_system_settings: false,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/v1/voice/start")) {
+        return new Response("broker busy", { status: 503 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const client = new BrokerClient();
+      (client as unknown as { connection: unknown }).connection = {
+        host: "127.0.0.1",
+        port: 47788,
+        token: "tok-live-test",
+        base_url: "http://127.0.0.1:47788",
+        ws_url: "ws://127.0.0.1:47788/v1/events",
+        protocol_version: "0.1.0",
+        pid: 99,
+      };
+
+      const mic = await client.testMicrophone(undefined, 900);
+      expect(mic.ok).toBe(true);
+      expect(mic.device_name).toBe("Logitech C270");
+      expect(mic.frames_captured).toBe(45);
+
+      const cmd = await client.submitCommand("scroll down", "Firefox");
+      expect(cmd.executed).toBe(true);
+      expect(cmd.action_id).toBe("act-live-1");
+
+      const safety = await client.updateSafetySettings({ mode: "confirm_risky" });
+      expect(safety.mode).toBe("confirm_risky");
+      expect(safety.confirm_outbound_messages).toBe(true);
+
+      // Broker errors must propagate cleanly (never silently swallowed into fake success).
+      await expect(client.voiceStart("local_whisper", "push_to_talk")).rejects.toThrow(
+        /Broker 503/
+      );
+
+      expect(calls.every((c) => c.auth === "Bearer tok-live-test")).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

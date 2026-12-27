@@ -8,9 +8,10 @@ use axum::body::{Body, to_bytes};
 use http::{Method, Request as HttpRequest, StatusCode, header};
 use symbiosis_api::{
     ApiState, BrokerRuntimeState, LiveExecutionHook, LocalOriginGuard, McpAgentKind,
-    McpConnectRequest, ProvidersResponse, ReplayResponse, SaveSecretResponse,
-    SessionCommandRequest, SessionCommandResponse, StatusResponse, SymbiosisConfig,
-    apply_mcp_config_merge, build_loopback_router, generate_mcp_connect_response,
+    McpConnectRequest, MicTestResponse, ProvidersResponse, ReplayResponse, SaveSecretResponse,
+    SessionCommandRequest, SessionCommandResponse, StatusResponse, SymbiosisConfig, TestMicRequest,
+    VoiceDevicesResponse, VoiceInputDeviceView, apply_mcp_config_merge, build_loopback_router,
+    generate_mcp_connect_response,
 };
 use symbiosis_os::{FakeDesktop, SecretStore, host_capabilities};
 use symbiosis_policy::SecretString;
@@ -358,4 +359,243 @@ fn mcp_connect_codex_toml_safely_escapes_special_characters() {
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn cors_options_preflight_allows_strict_desktop_origins_and_rejects_untrusted_origins() {
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::ConfirmRisky,
+        &host_capabilities(),
+        None,
+    ));
+    // Default guard (exact same configuration used by live `symbiosis-broker`!)
+    let app = build_loopback_router(Arc::new(ApiState::with_runtime(
+        LocalOriginGuard::new(SecretString::new(BEARER)),
+        runtime,
+    )));
+
+    // 1. Every strict desktop origin succeeds on OPTIONS preflight across GET/POST/PUT routes,
+    //    even when WebView sends `Sec-Fetch-Site: cross-site` (e.g. tauri://localhost -> 127.0.0.1).
+    for allowed_origin in [
+        "http://127.0.0.1:1420",
+        "http://localhost:1420",
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ] {
+        for uri in ["/v1/status", "/v1/voice/test-mic", "/v1/session/command"] {
+            let preflight = HttpRequest::builder()
+                .method(Method::OPTIONS)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:47777")
+                .header(header::ORIGIN, allowed_origin)
+                .header("sec-fetch-site", "cross-site")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "authorization, content-type",
+                )
+                .body(Body::empty())
+                .expect("preflight");
+            let resp = app.clone().oneshot(preflight).await.expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NO_CONTENT,
+                "OPTIONS {uri} from {allowed_origin} must return 204"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some(allowed_origin),
+                "must echo exact verified origin, never '*'"
+            );
+            let allow_headers = resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(allow_headers.contains("authorization"));
+            assert!(allow_headers.contains("content-type"));
+            let allow_methods = resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(allow_methods.contains("GET"));
+            assert!(allow_methods.contains("POST"));
+            assert!(allow_methods.contains("PUT"));
+            assert!(allow_methods.contains("OPTIONS"));
+        }
+
+        // Real protected request from allowlisted origin WITHOUT Bearer token MUST still return 401!
+        let no_auth = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("/v1/status")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::ORIGIN, allowed_origin)
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .expect("req");
+        let resp_unauth = app.clone().oneshot(no_auth).await.expect("resp");
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Real protected request WITH Bearer token succeeds and echoes exact allowlisted origin.
+        let authed = app
+            .clone()
+            .oneshot(req(Method::GET, "/v1/status", Some(allowed_origin), None))
+            .await
+            .expect("resp");
+        assert_eq!(authed.status(), StatusCode::OK);
+        assert_eq!(
+            authed
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(allowed_origin)
+        );
+    }
+
+    // 2. Untrusted origins MUST be rejected on BOTH OPTIONS preflight AND real requests,
+    //    with NO Access-Control-Allow-Origin header ever emitted!
+    for evil_origin in [
+        "https://evil.example",
+        "http://localhost:3000",
+        "http://127.0.0.1:9999",
+        "null",
+    ] {
+        let preflight = HttpRequest::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/status")
+            .header(header::HOST, "127.0.0.1:47777")
+            .header(header::ORIGIN, evil_origin)
+            .body(Body::empty())
+            .expect("preflight");
+        let resp = app.clone().oneshot(preflight).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "OPTIONS from {evil_origin} must be forbidden"
+        );
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "forbidden origin must never receive ACAO header"
+        );
+    }
+}
+
+struct MockVoiceMicHook;
+
+#[async_trait]
+impl LiveExecutionHook for MockVoiceMicHook {
+    async fn on_voice_devices(&self) -> Option<VoiceDevicesResponse> {
+        Some(VoiceDevicesResponse {
+            devices: vec![VoiceInputDeviceView {
+                id: "alsa_input.usb-046d_C270".to_owned(),
+                name: "Logitech C270 HD Webcam".to_owned(),
+                backend: "pipewire".to_owned(),
+                sample_rate: 48_000,
+                channels: 1,
+                is_default: true,
+            }],
+            default_device: Some("Logitech C270 HD Webcam".to_owned()),
+            capture_backend: "pipewire".to_owned(),
+        })
+    }
+
+    async fn on_voice_test_mic(&self, req: &TestMicRequest) -> Option<MicTestResponse> {
+        Some(MicTestResponse {
+            ok: true,
+            device_name: req
+                .device
+                .clone()
+                .unwrap_or_else(|| "Logitech C270 HD Webcam".to_owned()),
+            backend: "pipewire_subprocess".to_owned(),
+            sample_rate: 16_000,
+            channels: 1,
+            duration_ms: req.duration_ms.unwrap_or(900),
+            frames_captured: 45,
+            rms_dbfs: -31.4,
+            peak_dbfs: -18.2,
+            peak_level_pct: 73,
+            waveform_bars: vec![
+                22, 34, 48, 60, 73, 66, 52, 44, 58, 64, 50, 38, 42, 36, 28, 20,
+            ],
+            signal_detected: true,
+            message: "Microphone OK: Logitech C270 HD Webcam".to_owned(),
+            error: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn voice_devices_and_native_test_mic_endpoints_require_auth_and_return_structured_metrics() {
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::ConfirmRisky,
+        &host_capabilities(),
+        None,
+    ));
+    runtime.set_execution_hook(Arc::new(MockVoiceMicHook));
+    let app = build_loopback_router(Arc::new(ApiState::with_runtime(
+        LocalOriginGuard::new(SecretString::new(BEARER)),
+        runtime,
+    )));
+
+    // Unauthenticated POST /v1/voice/test-mic must be 401.
+    let unauth = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/v1/voice/test-mic")
+        .header(header::HOST, "127.0.0.1:47777")
+        .header(header::ORIGIN, "http://127.0.0.1:1420")
+        .body(Body::empty())
+        .expect("req");
+    assert_eq!(
+        app.clone().oneshot(unauth).await.expect("resp").status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Authenticated GET /v1/voice/devices returns native device list.
+    let dev_resp = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/v1/voice/devices",
+            Some("http://127.0.0.1:1420"),
+            None,
+        ))
+        .await
+        .expect("devices");
+    assert_eq!(dev_resp.status(), StatusCode::OK);
+    let devices: VoiceDevicesResponse =
+        serde_json::from_slice(&to_bytes(dev_resp.into_body(), 65_536).await.expect("b"))
+            .expect("json");
+    assert_eq!(devices.devices.len(), 1);
+    assert_eq!(
+        devices.default_device.as_deref(),
+        Some("Logitech C270 HD Webcam")
+    );
+
+    // Authenticated POST /v1/voice/test-mic returns real RMS/peak/waveform metrics.
+    let mic_resp = app
+        .oneshot(req(
+            Method::POST,
+            "/v1/voice/test-mic",
+            Some("http://127.0.0.1:1420"),
+            Some(serde_json::json!({ "duration_ms": 800 })),
+        ))
+        .await
+        .expect("test mic");
+    assert_eq!(mic_resp.status(), StatusCode::OK);
+    let result: MicTestResponse =
+        serde_json::from_slice(&to_bytes(mic_resp.into_body(), 65_536).await.expect("b"))
+            .expect("json");
+    assert!(result.ok);
+    assert!(result.signal_detected);
+    assert_eq!(result.frames_captured, 45);
+    assert_eq!(result.sample_rate, 16_000);
+    assert_eq!(result.waveform_bars.len(), 16);
 }

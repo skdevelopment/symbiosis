@@ -23,7 +23,9 @@ use crate::capture::{
     MonotonicClock, Pcm16Frame, RingOverflowPolicy, RouteRecoveryAction, SAMPLE_RATE_16K,
     SyntheticAudioBackend, frame_samples_for_rate,
 };
-use crate::resample::{DynamicIslandWaveformMeter, MIN_DBFS, pcm16_to_f32};
+use crate::resample::{
+    DynamicIslandWaveformMeter, MIN_DBFS, amplitude_to_dbfs, measure_pcm16, pcm16_to_f32,
+};
 use crate::{AudioCapture, AudioError};
 
 /// Bounded thread-safe ring buffer holding `20 ms` `PCM16LE` frames from live microphones.
@@ -1015,6 +1017,289 @@ async fn run_async_subprocess_capture_loop(
         }
     }
     notify.notify_waiters();
+}
+
+/// Structured result from a bounded native microphone diagnostic capture test.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicTestReport {
+    /// Whether the native audio backend opened and captured real frames cleanly.
+    pub ok: bool,
+    /// Human-readable device label that was tested.
+    pub device_name: String,
+    /// Capture backend name (e.g. `pipewire_subprocess`, `pulseaudio_subprocess`, `cpal`, `ffmpeg_subprocess`).
+    pub backend: String,
+    /// Actual sample rate used for capture in Hz.
+    pub sample_rate: u32,
+    /// Number of input channels captured.
+    pub channels: u16,
+    /// Actual bounded capture duration in milliseconds.
+    pub duration_ms: u64,
+    /// Number of 20 ms PCM16 frames captured during the test window.
+    pub frames_captured: usize,
+    /// Aggregate RMS loudness across captured frames in dBFS (`[-96.0, 0.0]`).
+    pub rms_dbfs: f32,
+    /// Peak sample amplitude across captured frames in dBFS (`[-96.0, 0.0]`).
+    pub peak_dbfs: f32,
+    /// Normalized 0..=100 visual meter peak level derived from `peak_dbfs`.
+    pub peak_level_pct: u8,
+    /// 16-bar smoothed spectrum snapshot in `8..=100` for UI display.
+    pub waveform_bars: Vec<u8>,
+    /// True when real non-silent audio frames were captured (`frames_captured > 0 && peak_dbfs > -85.0`).
+    pub signal_detected: bool,
+    /// Human-readable status summary.
+    pub message: String,
+    /// Optional actionable error detail when `ok == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Runs a bounded cross-OS native microphone capture test (`300..=2500 ms`, default `900 ms`)
+/// directly via `symbiosis-audio` (`cpal` when `native-audio` is enabled, or `PipeWire`/`PulseAudio`/`ffmpeg`
+/// subprocess capture) without touching any `WebView` `getUserMedia` APIs or requiring cloud API keys.
+///
+/// Guarantees a strict wall-clock bound and clean backend teardown even if the device is silent,
+/// disconnected, or absent (e.g. headless CI).
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub async fn run_bounded_mic_test(device_name: Option<&str>, duration_ms: u64) -> MicTestReport {
+    let clamped_ms = duration_ms.clamp(300, 2_500);
+    let devices = list_input_devices_async().await;
+    let real_devices: Vec<LiveMicDevice> = devices
+        .into_iter()
+        .filter(|d| d.backend != LiveMicBackendKind::Synthetic)
+        .collect();
+
+    let requested = device_name.map(str::trim).filter(|s| !s.is_empty());
+    let selected = if let Some(req_dev) = requested {
+        real_devices
+            .iter()
+            .find(|d| d.id == req_dev || d.name.eq_ignore_ascii_case(req_dev))
+            .cloned()
+    } else {
+        real_devices
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| real_devices.first())
+            .cloned()
+    };
+
+    let Some(device) = selected else {
+        let err_msg = match requested {
+            Some(req_dev) => format!(
+                "Requested microphone '{req_dev}' was not found. Connect a microphone or choose the system default input."
+            ),
+            None => "No physical microphone detected on this system. Connect a USB/built-in mic and check PipeWire/OS audio settings.".to_owned(),
+        };
+        return MicTestReport {
+            ok: false,
+            device_name: requested.unwrap_or("None detected").to_owned(),
+            backend: "none".to_owned(),
+            sample_rate: SAMPLE_RATE_16K,
+            channels: 1,
+            duration_ms: 0,
+            frames_captured: 0,
+            rms_dbfs: MIN_DBFS,
+            peak_dbfs: MIN_DBFS,
+            peak_level_pct: 0,
+            waveform_bars: vec![8; WAVEFORM_BAR_COUNT],
+            signal_detected: false,
+            message: err_msg.clone(),
+            error: Some(err_msg),
+        };
+    };
+
+    let capture_cfg = AudioDeviceConfig {
+        target_sample_rate: SAMPLE_RATE_16K,
+        frame_duration_ms: FRAME_DURATION_MS,
+        input_device_name: Some(device.id.clone()),
+        ..AudioDeviceConfig::default()
+    };
+
+    let mut backend = open_best_live_backend(capture_cfg);
+    let backend_label = backend.backend_name().to_owned();
+    let sample_rate = backend.sample_rate();
+
+    if backend_label == "synthetic" {
+        let err_msg = format!(
+            "Microphone '{}' detected, but no native capture backend (pw-record, parec, ffmpeg, or cpal) is available.",
+            device.name
+        );
+        return MicTestReport {
+            ok: false,
+            device_name: device.name,
+            backend: backend_label,
+            sample_rate,
+            channels: device.channels,
+            duration_ms: 0,
+            frames_captured: 0,
+            rms_dbfs: MIN_DBFS,
+            peak_dbfs: MIN_DBFS,
+            peak_level_pct: 0,
+            waveform_bars: vec![8; WAVEFORM_BAR_COUNT],
+            signal_detected: false,
+            message: err_msg.clone(),
+            error: Some(err_msg),
+        };
+    }
+
+    let started = tokio::time::Instant::now();
+    if let Err(err) = backend.start().await {
+        let err_msg = format!(
+            "Failed to open microphone '{}' via {backend_label}: {err}",
+            device.name
+        );
+        return MicTestReport {
+            ok: false,
+            device_name: device.name,
+            backend: backend_label,
+            sample_rate,
+            channels: device.channels,
+            duration_ms: 0,
+            frames_captured: 0,
+            rms_dbfs: MIN_DBFS,
+            peak_dbfs: MIN_DBFS,
+            peak_level_pct: 0,
+            waveform_bars: vec![8; WAVEFORM_BAR_COUNT],
+            signal_detected: false,
+            message: err_msg.clone(),
+            error: Some(err_msg),
+        };
+    }
+
+    let target_frames =
+        usize::try_from((clamped_ms / u64::from(FRAME_DURATION_MS)).max(1)).unwrap_or(45);
+    let overall_deadline = started + Duration::from_millis(clamped_ms.saturating_add(650));
+
+    let mut meter = WaveformMeter::new(sample_rate);
+    let mut frames_captured = 0_usize;
+    let mut sum_sq = 0.0_f64;
+    let mut total_samples = 0_usize;
+    let mut max_peak = 0.0_f32;
+    let mut latest_bars = [0.0_f32; WAVEFORM_BAR_COUNT];
+    let mut read_error: Option<String> = None;
+
+    while frames_captured < target_frames {
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline {
+            break;
+        }
+        let remaining = overall_deadline.saturating_duration_since(now);
+        let step_timeout = remaining.min(Duration::from_millis(600));
+        match tokio::time::timeout(step_timeout, backend.next_frame()).await {
+            Ok(Ok(frame)) => {
+                frames_captured += 1;
+                let reading = measure_pcm16(&frame.samples);
+                if reading.peak.is_finite() && reading.peak > max_peak {
+                    max_peak = reading.peak;
+                }
+                for &s in &frame.samples {
+                    let norm = f64::from(s) / 32_768.0;
+                    sum_sq += norm * norm;
+                }
+                total_samples += frame.samples.len();
+                if let Some(wf) = meter.push_pcm16(&frame.samples) {
+                    latest_bars = wf.bars;
+                }
+            }
+            Ok(Err(err)) => {
+                read_error = Some(err.to_string());
+                break;
+            }
+            Err(_) => {
+                // Bounded timeout waiting for frame; break cleanly if overall deadline reached.
+                if tokio::time::Instant::now() >= overall_deadline {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = backend.stop().await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(clamped_ms);
+
+    if frames_captured == 0 {
+        let err_msg = read_error.map_or_else(
+            || {
+                format!(
+                    "Microphone '{}' opened via {backend_label}, but no audio frames arrived within {} ms (check if mic is muted or in use).",
+                    device.name, elapsed_ms
+                )
+            },
+            |e| format!("Microphone '{}' capture failed: {e}", device.name),
+        );
+        return MicTestReport {
+            ok: false,
+            device_name: device.name,
+            backend: backend_label,
+            sample_rate,
+            channels: 1,
+            duration_ms: elapsed_ms,
+            frames_captured: 0,
+            rms_dbfs: MIN_DBFS,
+            peak_dbfs: MIN_DBFS,
+            peak_level_pct: 0,
+            waveform_bars: vec![8; WAVEFORM_BAR_COUNT],
+            signal_detected: false,
+            message: err_msg.clone(),
+            error: Some(err_msg),
+        };
+    }
+
+    let rms_amp = if total_samples > 0 {
+        (sum_sq / (total_samples as f64)).sqrt() as f32
+    } else {
+        0.0
+    };
+    let rms_dbfs = amplitude_to_dbfs(rms_amp).clamp(MIN_DBFS, 0.0);
+    let peak_dbfs = amplitude_to_dbfs(max_peak).clamp(MIN_DBFS, 0.0);
+    // Map [-60 dBFS, -3 dBFS] onto [0%, 100%] so normal room/voice levels display clearly.
+    let peak_level_pct = (((peak_dbfs + 60.0) / 57.0).clamp(0.0, 1.0) * 100.0).round() as u8;
+    let signal_detected = peak_dbfs > -85.0;
+
+    let waveform_bars: Vec<u8> = latest_bars
+        .iter()
+        .map(|&v| {
+            let clamped = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (8.0 + clamped * 92.0).round() as u8
+        })
+        .collect();
+
+    let message = if signal_detected {
+        format!(
+            "Microphone OK: {} ({sample_rate} Hz, {frames_captured} frames, RMS {rms_dbfs:.1} dBFS, Peak {peak_dbfs:.1} dBFS)",
+            device.name
+        )
+    } else {
+        format!(
+            "Microphone captured {frames_captured} frames from {}, but signal is near digital silence ({peak_dbfs:.1} dBFS) — check hardware mute switch or input gain",
+            device.name
+        )
+    };
+
+    MicTestReport {
+        ok: true,
+        device_name: device.name,
+        backend: backend_label,
+        sample_rate,
+        channels: 1,
+        duration_ms: elapsed_ms,
+        frames_captured,
+        rms_dbfs,
+        peak_dbfs,
+        peak_level_pct,
+        waveform_bars,
+        signal_detected,
+        message,
+        error: None,
+    }
 }
 
 /// Opens the best available live microphone backend for the current machine, gracefully falling

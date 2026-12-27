@@ -205,6 +205,7 @@ export function DynamicIslandWindow({
   const [draft, setDraft] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [isActing, setIsActing] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [pttHeld, setPttHeld] = useState(false);
   const [lastEscAt, setLastEscAt] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -231,11 +232,13 @@ export function DynamicIslandWindow({
     pendingApprovalCount,
   });
   const badge = activityPresentation(activity);
-  const liveStatusLine = deriveIslandTalkStatus({
-    activity,
-    lastTranscript,
-    statusText,
-  });
+  const liveStatusLine = submitError
+    ? `Error: ${submitError}`
+    : deriveIslandTalkStatus({
+        activity,
+        lastTranscript,
+        statusText,
+      });
 
   const brokerBars16 = normalizeWaveform16(waveformBars);
   const bars16 =
@@ -341,6 +344,7 @@ export function DynamicIslandWindow({
     const text = draft.trim();
     if (!text || !onSubmitCommand) return;
     setDraft("");
+    setSubmitError(null);
     setIsThinking(true);
     try {
       const res = await onSubmitCommand(text);
@@ -355,8 +359,9 @@ export function DynamicIslandWindow({
           setIsActing(false);
         }, 1800);
       }
-    } catch {
+    } catch (err) {
       setIsThinking(false);
+      setSubmitError(err instanceof Error ? err.message : String(err));
     }
   };
 
