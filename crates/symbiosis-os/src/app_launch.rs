@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use symbiosis_protocol::Action;
 
 use crate::OsError;
+use crate::imaging::is_excluded_vault_window;
 
 const FORBIDDEN_LAUNCH_NAMES: &[&str] = &[
     "sh",
@@ -300,7 +301,69 @@ fn parse_desktop_exec_tokens(exec: &str) -> (Option<String>, Vec<String>) {
     (Some(program), args)
 }
 
-/// Resolves the best matching XDG `.desktop` application inside `search_dirs` for `app_name`.
+/// Computes exact character-level Levenshtein edit distance between two ASCII/Unicode strings.
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+/// Returns `true` when `app_name` resolves to an installed desktop app or safe `PATH` executable
+/// on this host (used by Tier-0 instant matcher to avoid hijacking conversational phrases).
+pub fn is_installed_app_available(app_name: &str) -> bool {
+    let Ok(SafeLaunchTarget::App(clean)) = validate_safe_launch_target(app_name) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let dirs = linux_desktop_application_dirs();
+        if resolve_linux_desktop_entry_in_dirs(&clean, &dirs).is_some() {
+            return true;
+        }
+        let candidate = clean.trim().to_ascii_lowercase().replace(' ', "-");
+        !is_forbidden_binary_name(&candidate) && find_executable_in_path(&candidate).is_some()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_dir = format!("{clean}.app");
+        let roots = [
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+        ];
+        roots.iter().any(|r| r.join(&app_dir).exists())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let candidate = clean.trim().to_ascii_lowercase().replace(' ', "");
+        let exe_name = format!("{candidate}.exe");
+        !is_forbidden_binary_name(&exe_name) && find_executable_in_path(&exe_name).is_some()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = clean;
+        false
+    }
+}
+
+/// Resolves the best matching XDG `.desktop` application inside `search_dirs` for `app_name`,
+/// including bounded fuzzy matching (`edit_distance <= 2`) for close STT typos like
+/// `"Thunderboard"` -> `"Thunderbird"` while excluding forbidden binaries and vault apps.
 pub fn resolve_linux_desktop_entry_in_dirs(
     app_name: &str,
     search_dirs: &[PathBuf],
@@ -348,6 +411,13 @@ pub fn resolve_linux_desktop_entry_in_dirs(
                 .chars()
                 .filter(char::is_ascii_alphanumeric)
                 .collect();
+            let stem_tail_compact: String = stem_lower
+                .rsplit('.')
+                .next()
+                .unwrap_or(&stem_lower)
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect();
 
             let mut score: i32 = if name_lower == needle
                 || wm_lower == needle
@@ -355,7 +425,9 @@ pub fn resolve_linux_desktop_entry_in_dirs(
                 || stem_lower.ends_with(&format!(".{needle}"))
             {
                 100
-            } else if !needle_compact.is_empty() && name_compact == needle_compact {
+            } else if !needle_compact.is_empty()
+                && (name_compact == needle_compact || stem_tail_compact == needle_compact)
+            {
                 92
             } else if name_lower.starts_with(&needle) || stem_lower.contains(&needle) {
                 75
@@ -364,6 +436,24 @@ pub fn resolve_linux_desktop_entry_in_dirs(
                 || generic_lower.contains(&needle)
             {
                 55
+            } else if needle_compact.len() >= 4
+                && !is_excluded_vault_window(&app.display_name, &stem_lower)
+            {
+                // Safe bounded fuzzy match for close STT typos (e.g. "Thunderboard" -> "Thunderbird").
+                let max_dist = if needle_compact.len() >= 5 { 2 } else { 1 };
+                let best_dist = [&name_compact, &stem_tail_compact]
+                    .iter()
+                    .filter(|cand| {
+                        !cand.is_empty() && cand.len().abs_diff(needle_compact.len()) <= max_dist
+                    })
+                    .map(|cand| levenshtein_distance(&needle_compact, cand))
+                    .min()
+                    .unwrap_or(usize::MAX);
+                if best_dist <= max_dist {
+                    48 - (i32::try_from(best_dist).unwrap_or(2) * 8)
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             };
@@ -647,6 +737,29 @@ mod tests {
             Some("/usr/lib/thunderbird/thunderbird")
         );
         assert!(resolved.exec_args.is_empty(), "%u field code stripped");
+
+        // Close STT typo ("Thunderboard" -> "Thunderbird", Levenshtein distance = 2) fuzzy-resolves safely.
+        assert_eq!(levenshtein_distance("thunderboard", "thunderbird"), 2);
+        let fuzzy = resolve_linux_desktop_entry_in_dirs("Thunderboard", std::slice::from_ref(&tmp))
+            .expect("fuzzy resolve Thunderboard -> Thunderbird");
+        assert_eq!(fuzzy.desktop_id, "org.mozilla.Thunderbird.desktop");
+
+        // Unrelated conversational phrases NEVER fuzzy-match random installed apps.
+        assert!(
+            resolve_linux_desktop_entry_in_dirs("A New Email", std::slice::from_ref(&tmp))
+                .is_none()
+        );
+
+        // Vault apps MUST NEVER be fuzzy-matched via typos.
+        std::fs::write(
+            tmp.join("1password.desktop"),
+            "[Desktop Entry]\nType=Application\nName=1Password\nExec=/usr/bin/1password\n",
+        )
+        .expect("write vault");
+        assert!(
+            resolve_linux_desktop_entry_in_dirs("1Passward", std::slice::from_ref(&tmp)).is_none(),
+            "vault apps must never fuzzy-match"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

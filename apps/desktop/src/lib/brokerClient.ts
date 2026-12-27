@@ -31,6 +31,7 @@ import type {
   SafetySettingsPatch,
   SaveSecretResponse,
   SessionCommandResponse,
+  SessionLogsResponse,
   StatusResponse,
   StopResponse,
   StudioWindowMode,
@@ -1096,6 +1097,18 @@ export class BrokerClient {
         void flush();
       }
     });
+  }
+
+  public async getSessionLogs(limit = 100): Promise<SessionLogsResponse> {
+    const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
+    if (this.connection) {
+      return this.fetchJson<SessionLogsResponse>(`/v1/logs?limit=${safeLimit}`);
+    }
+    return {
+      session_id: this.preview.status.session_id,
+      log_file_path: null,
+      entries: [],
+    };
   }
 
   public async saveProviders(update: UpdateProvidersRequest): Promise<ProvidersResponse> {

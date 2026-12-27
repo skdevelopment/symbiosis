@@ -623,30 +623,116 @@ pub fn encode_bgra_to_jpeg(
     stride_bytes: usize,
     quality: u8,
 ) -> Result<Vec<u8>, OsError> {
-    let w = width as usize;
-    let h = height as usize;
-    let min_stride = w.saturating_mul(4);
-    if w == 0 || h == 0 || stride_bytes < min_stride {
+    encode_bgra_to_jpeg_scaled(pixels, width, height, stride_bytes, width.max(1), quality)
+}
+
+/// Downscales (when `width > max_width`) and encodes a packed RGB8 frame to JPEG bytes
+/// for fast low-latency multimodal planner transmission.
+pub fn encode_rgb_to_jpeg_scaled(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    quality: u8,
+) -> Result<Vec<u8>, OsError> {
+    if width == 0 || height == 0 {
+        return Err(OsError::Driver(
+            "invalid RGB buffer dimensions for scaled JPEG encoding".to_owned(),
+        ));
+    }
+    let cap_w = max_width.max(64);
+    if width <= cap_w {
+        return encode_rgb_to_jpeg(pixels, width, height, quality);
+    }
+    let dst_w = cap_w;
+    let dst_h = u32::try_from(((u64::from(height) * u64::from(dst_w)) / u64::from(width)).max(1))
+        .unwrap_or(height);
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let src_stride = src_w.saturating_mul(3);
+    if pixels.len() < src_stride.saturating_mul(src_h) {
+        return Err(OsError::Driver(
+            "truncated RGB buffer for scaled JPEG encoding".to_owned(),
+        ));
+    }
+
+    let mut scaled = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+    for dy in 0..(dst_h as usize) {
+        let sy = ((dy * src_h) / (dst_h as usize)).min(src_h - 1);
+        let row_off = sy * src_stride;
+        for dx in 0..(dst_w as usize) {
+            let sx = ((dx * src_w) / (dst_w as usize)).min(src_w - 1);
+            let off = row_off + sx * 3;
+            scaled.push(pixels[off]);
+            scaled.push(pixels[off + 1]);
+            scaled.push(pixels[off + 2]);
+        }
+    }
+    encode_rgb_to_jpeg(&scaled, dst_w, dst_h, quality)
+}
+
+/// Downscales (when `width > max_width`) and encodes a strided BGRA8 frame to JPEG bytes
+/// for fast low-latency multimodal planner transmission.
+pub fn encode_bgra_to_jpeg_scaled(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    max_width: u32,
+    quality: u8,
+) -> Result<Vec<u8>, OsError> {
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let min_stride = src_w.saturating_mul(4);
+    if src_w == 0 || src_h == 0 || stride_bytes < min_stride {
         return Err(OsError::Driver(
             "invalid BGRA dimensions or stride for JPEG encoding".to_owned(),
         ));
     }
-    let mut rgb = Vec::with_capacity(w.saturating_mul(h).saturating_mul(3));
-    for y in 0..h {
-        let row_start = y.saturating_mul(stride_bytes);
-        let row_end = row_start.saturating_add(min_stride);
-        if row_end > pixels.len() {
-            return Err(OsError::Driver(
-                "truncated BGRA buffer for JPEG encoding".to_owned(),
-            ));
+    if stride_bytes.saturating_mul(src_h) > pixels.len() {
+        return Err(OsError::Driver(
+            "truncated BGRA buffer for JPEG encoding".to_owned(),
+        ));
+    }
+
+    let cap_w = max_width.max(64);
+    let (dst_w, dst_h) = if width <= cap_w {
+        (width, height)
+    } else {
+        let dh = u32::try_from(((u64::from(height) * u64::from(cap_w)) / u64::from(width)).max(1))
+            .unwrap_or(height);
+        (cap_w, dh)
+    };
+
+    let mut rgb = Vec::with_capacity(
+        (dst_w as usize)
+            .saturating_mul(dst_h as usize)
+            .saturating_mul(3),
+    );
+    if dst_w == width && dst_h == height {
+        for y in 0..src_h {
+            let row_start = y.saturating_mul(stride_bytes);
+            let row_end = row_start.saturating_add(min_stride);
+            for px in pixels[row_start..row_end].chunks_exact(4) {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
         }
-        for px in pixels[row_start..row_end].chunks_exact(4) {
-            rgb.push(px[2]);
-            rgb.push(px[1]);
-            rgb.push(px[0]);
+    } else {
+        for dy in 0..(dst_h as usize) {
+            let sy = ((dy * src_h) / (dst_h as usize)).min(src_h - 1);
+            let row_start = sy.saturating_mul(stride_bytes);
+            for dx in 0..(dst_w as usize) {
+                let sx = ((dx * src_w) / (dst_w as usize)).min(src_w - 1);
+                let off = row_start + sx * 4;
+                rgb.push(pixels[off + 2]);
+                rgb.push(pixels[off + 1]);
+                rgb.push(pixels[off]);
+            }
         }
     }
-    encode_rgb_to_jpeg(&rgb, width, height, quality)
+    encode_rgb_to_jpeg(&rgb, dst_w, dst_h, quality)
 }
 
 #[cfg(test)]

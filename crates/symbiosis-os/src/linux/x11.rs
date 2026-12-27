@@ -1163,6 +1163,10 @@ impl PreemptionMonitor for X11DesktopDriver {
         self.preemption_gate.set_armed(armed);
     }
 
+    fn set_escape_preemption_armed(&self, armed: bool) {
+        self.preemption_gate.set_escape_armed(armed);
+    }
+
     fn reset_preemption_baseline(&self) {
         self.preemption_gate.reset_baseline();
     }

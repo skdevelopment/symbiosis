@@ -2,6 +2,7 @@
 //! constant-time Bearer token authentication.
 
 pub mod config;
+pub mod logs;
 pub mod mcp_connect;
 pub mod models;
 pub mod store;
@@ -15,7 +16,7 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
@@ -33,6 +34,10 @@ pub use config::{
     DeciderConfig, DeciderKind, ProviderConfig, SymbiosisConfig, VoiceConfig, VoiceInputMode,
     VoiceMode, default_env_var_for_provider, default_excluded_apps,
     default_secret_key_for_provider, looks_like_plaintext_secret, parse_provider_preset,
+};
+pub use logs::{
+    MAX_IN_MEMORY_LOG_ENTRIES, MAX_SESSION_LOG_BYTES, SessionLogEntry, SessionLogStore,
+    SessionLogsResponse, format_iso_utc_ms, redact_log_message,
 };
 pub use mcp_connect::{
     McpAgentKind, McpConnectRequest, McpConnectResponse, apply_mcp_config_merge,
@@ -247,6 +252,7 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
         .route("/v1/voice/stop", post(post_voice_stop_handler))
         .route("/v1/voice/transcript", post(post_voice_transcript_handler))
         .route("/v1/replay", get(replay_handler))
+        .route("/v1/logs", get(get_logs_handler))
         .route(
             "/v1/workflows",
             get(get_workflows_handler).post(post_workflows_handler),
@@ -605,6 +611,21 @@ async fn post_approvals_attest_handler(
 
 async fn replay_handler(State(state): State<Arc<ApiState>>) -> Json<ReplayResponse> {
     Json(state.runtime.replay())
+}
+
+async fn get_logs_handler(
+    State(state): State<Arc<ApiState>>,
+    uri: Uri,
+) -> Json<SessionLogsResponse> {
+    let limit = uri
+        .query()
+        .and_then(|q| {
+            q.split('&')
+                .find_map(|pair| pair.strip_prefix("limit="))
+                .and_then(|v| v.parse::<usize>().ok())
+        })
+        .unwrap_or(100);
+    Json(state.runtime.session_logs(limit))
 }
 
 async fn get_workflows_handler(

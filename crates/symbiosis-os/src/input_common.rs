@@ -463,21 +463,30 @@ impl PriorityReleaseChannel {
 /// "Run" button or releasing a submit key cannot immediately self-preempt.
 pub const DEFAULT_PREEMPTION_GRACE_MS: u64 = 250;
 
+/// Duration (ms) after each synthetic Symbiosis cursor step during which physical-takeover
+/// polling ignores echo/compositor lag from our own smooth pointer glide.
+pub const SYNTHETIC_POINTER_SUPPRESS_MS: u64 = 220;
+
 /// Shared cross-OS physical preemption gate protecting against false-positive mouse takeover.
 ///
 /// Safety & UX invariants:
 /// 1. Starts **disarmed** (idle) — moving the mouse while Symbiosis is idle NEVER triggers
 ///    or latches a stale `PhysicalMouseTakeover` preemption.
-/// 2. When armed for an active execution turn, clears any stale signal/samples, snapshots a
-///    fresh cursor baseline (ignoring prior coordinates or `(0, 0)`), and absorbs sub-threshold
-///    sensor jitter (`<= 4 px`) plus a short UI-submit grace window (`DEFAULT_PREEMPTION_GRACE_MS`).
-/// 3. During active execution, any real intentional physical mouse grab (`>= 64 px` within
+/// 2. Supports independent `escape_armed` (active during planning so `Esc x2` always cancels
+///    immediately) and `pointer_armed` (armed strictly during Stage 3 OS input execution so
+///    accidental mouse twitches while waiting for an LLM planner NEVER abort the turn).
+/// 3. Calling [`Self::on_synthetic_pointer`] during smooth visible cursor glides advances the
+///    baseline and suppresses self-motion so Symbiosis never mistakes its own glide for a
+///    physical mouse takeover.
+/// 4. During active execution, any real intentional physical mouse grab (`>= 64 px` within
 ///    `250 ms`) or physical `Esc x2` immediately latches preemption and fires
 ///    `PriorityReleaseChannel::trigger_release()`.
 #[derive(Debug)]
 pub struct PreemptionGate {
     armed: AtomicBool,
+    escape_armed: AtomicBool,
     grace_until_ms: AtomicU64,
+    synthetic_until_ms: AtomicU64,
     needs_fresh_baseline: AtomicBool,
     motion_ring: Mutex<MotionRing>,
     double_escape: Mutex<DoubleEscapeDetector>,
@@ -494,7 +503,9 @@ impl PreemptionGate {
     pub fn new() -> Self {
         Self {
             armed: AtomicBool::new(false),
+            escape_armed: AtomicBool::new(false),
             grace_until_ms: AtomicU64::new(0),
+            synthetic_until_ms: AtomicU64::new(0),
             needs_fresh_baseline: AtomicBool::new(true),
             motion_ring: Mutex::new(MotionRing::with_deadzone(16, 250, 64, 4)),
             double_escape: Mutex::new(DoubleEscapeDetector::default()),
@@ -502,8 +513,32 @@ impl PreemptionGate {
         }
     }
 
+    /// Returns `true` when physical mouse-takeover preemption is currently armed.
     pub fn is_armed(&self) -> bool {
         self.armed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when physical `Esc x2` preemption is currently armed.
+    pub fn is_escape_armed(&self) -> bool {
+        self.escape_armed.load(Ordering::Acquire) || self.armed.load(Ordering::Acquire)
+    }
+
+    /// Arms or disarms physical `Esc x2` preemption independently of mouse-takeover preemption
+    /// (so `Esc x2` cancels immediately during planning without mouse twitches aborting turns).
+    pub fn set_escape_armed(&self, armed: bool) {
+        if armed {
+            self.double_escape
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset();
+            self.escape_armed.store(true, Ordering::Release);
+        } else {
+            self.escape_armed.store(false, Ordering::Release);
+            self.double_escape
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset();
+        }
     }
 
     /// Arms or disarms physical preemption monitoring using the default UI-submit grace window.
@@ -534,10 +569,13 @@ impl PreemptionGate {
             self.needs_fresh_baseline.store(true, Ordering::Release);
             self.grace_until_ms
                 .store(now_ms.saturating_add(grace_ms), Ordering::Release);
+            self.escape_armed.store(true, Ordering::Release);
             self.armed.store(true, Ordering::Release);
         } else {
             self.armed.store(false, Ordering::Release);
+            self.escape_armed.store(false, Ordering::Release);
             self.grace_until_ms.store(0, Ordering::Release);
+            self.synthetic_until_ms.store(0, Ordering::Release);
             self.needs_fresh_baseline.store(true, Ordering::Release);
             self.motion_ring
                 .lock()
@@ -576,10 +614,30 @@ impl PreemptionGate {
         self.needs_fresh_baseline.store(false, Ordering::Release);
     }
 
+    /// Records a synthetic Symbiosis pointer step (e.g. during smooth cursor glide), advancing
+    /// the motion baseline and suppressing self-motion false positives for [`SYNTHETIC_POINTER_SUPPRESS_MS`].
+    pub fn on_synthetic_pointer(&self, point: Point, now_ms: u64) {
+        self.anchor_baseline(point, now_ms);
+        let until = now_ms.saturating_add(SYNTHETIC_POINTER_SUPPRESS_MS);
+        let mut current = self.synthetic_until_ms.load(Ordering::Acquire);
+        while until > current {
+            match self.synthetic_until_ms.compare_exchange_weak(
+                current,
+                until,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Processes a physical (non-synthetic) pointer coordinate sample.
     ///
-    /// Returns `Some(PreemptionSignal)` ONLY when armed, past the submit grace window,
-    /// anchored to a fresh baseline, and cumulative non-jitter displacement exceeds threshold.
+    /// Returns `Some(PreemptionSignal)` ONLY when armed, past the submit & synthetic-glide
+    /// suppression windows, anchored to a fresh baseline, and cumulative non-jitter displacement
+    /// exceeds threshold.
     pub fn on_physical_pointer(
         &self,
         point: Point,
@@ -589,7 +647,9 @@ impl PreemptionGate {
         if !self.armed.load(Ordering::Acquire) {
             return None;
         }
-        if now_ms < self.grace_until_ms.load(Ordering::Acquire) {
+        if now_ms < self.grace_until_ms.load(Ordering::Acquire)
+            || now_ms < self.synthetic_until_ms.load(Ordering::Acquire)
+        {
             self.anchor_baseline(point, now_ms);
             return None;
         }
@@ -617,10 +677,10 @@ impl PreemptionGate {
 
     /// Processes a physical Escape key press.
     ///
-    /// Only fires when armed so normal Escape keystrokes while Symbiosis is idle never
-    /// latch a stale preemption onto the next user command.
+    /// Fires whenever either full preemption OR escape-only preemption is armed so `Esc x2`
+    /// cancels immediately even while planning.
     pub fn on_physical_escape(&self, now: Instant) -> Option<PreemptionSignal> {
-        if !self.armed.load(Ordering::Acquire) {
+        if !self.is_escape_armed() {
             return None;
         }
         let mut det = self
@@ -1447,6 +1507,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn preemption_gate_prevents_false_positives_while_preserving_real_takeover() {
         let gate = PreemptionGate::new();
 
@@ -1522,5 +1583,60 @@ mod tests {
             gate.on_physical_pointer(Point { x: 1200, y: 900 }, 3_000, 1_000),
             None
         );
+
+        // 7. Escape-only mode (during slow planner I/O): mouse movements do NOT false-preempt,
+        //    while physical Esc x2 STILL cancels immediately!
+        gate.set_escape_armed(true);
+        assert!(!gate.is_armed());
+        assert!(gate.is_escape_armed());
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 100, y: 100 }, 4_000, 1_000),
+            None
+        );
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 1400, y: 900 }, 4_050, 1_000),
+            None,
+            "mouse motion during planning (escape-only armed) MUST NOT abort the turn"
+        );
+        let t_esc = Instant::now();
+        assert_eq!(gate.on_physical_escape(t_esc), None);
+        assert!(
+            matches!(
+                gate.on_physical_escape(t_esc + Duration::from_millis(90)),
+                Some(PreemptionSignal::DoubleEscape { .. })
+            ),
+            "Esc x2 MUST still work during planning"
+        );
+        let _ = gate.poll();
+
+        // 8. Synthetic smooth pointer glide (Symbiosis's own mouse movement) MUST NEVER
+        //    trigger PhysicalMouseTakeover even across 600px while armed!
+        gate.set_armed_with_grace(true, 0, 5_000);
+        for step in 0..8_u32 {
+            let step_i32 = i32::try_from(step).unwrap_or(0);
+            let pt = Point {
+                x: 200 + step_i32 * 80,
+                y: 200 + step_i32 * 40,
+            };
+            let ts = 5_000 + u64::from(step) * 10;
+            gate.on_synthetic_pointer(pt, ts);
+            assert_eq!(
+                gate.on_physical_pointer(pt, ts + 2, 1_000),
+                None,
+                "Symbiosis's own smooth pointer glide must not self-preempt"
+            );
+        }
+        // After synthetic suppression settles (+220ms), a real human yank STILL triggers preemption!
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 800, y: 485 }, 5_320, 1_000),
+            None
+        );
+        let yank = gate
+            .on_physical_pointer(Point { x: 960, y: 500 }, 5_350, 1_000)
+            .expect("real human grab after glide must still preempt");
+        assert!(matches!(
+            yank,
+            PreemptionSignal::PhysicalMouseTakeover { .. }
+        ));
     }
 }

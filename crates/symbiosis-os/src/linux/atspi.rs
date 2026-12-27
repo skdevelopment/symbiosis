@@ -44,15 +44,15 @@ pub const ATSPI_ROLE_LINK: u32 = 88;
 const ATSPI_COORD_TYPE_SCREEN: u32 = 0;
 
 /// Maximum tree depth walked per focus query to stay within the Tier-1 budget.
-const MAX_WALK_DEPTH: usize = 10;
+const MAX_WALK_DEPTH: usize = 8;
 /// Maximum control nodes collected per focus query.
-const MAX_WALK_NODES: usize = 256;
+const MAX_WALK_NODES: usize = 160;
 /// Tight per-app / per-call D-Bus timeout so a hung Electron/GTK client cannot freeze capture.
-const PER_APP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+const PER_APP_PROBE_TIMEOUT: Duration = Duration::from_millis(45);
 /// Per-node pipelined property query timeout.
-const PER_NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(75);
-/// Overall active-window walk budget.
-const WALK_TOTAL_TIMEOUT: Duration = Duration::from_millis(450);
+const PER_NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(30);
+/// Overall active-window walk budget (strictly <= 120 ms cap).
+const WALK_TOTAL_TIMEOUT: Duration = Duration::from_millis(120);
 
 // Verified AT-SPI2 `AtspiStateType` bit indices from `atspi-constants.h`.
 pub const ATSPI_STATE_ACTIVE: u32 = 1;
@@ -198,44 +198,55 @@ impl AtSpiDriver {
                 .map_err(|_| OsError::Driver("AT-SPI2 GetChildren(root) timed out".to_owned()))?
                 .map_err(|e| OsError::Driver(format!("AT-SPI2 GetChildren(root) failed: {e}")))?;
 
-        for (app_bus, app_path) in apps {
-            let app_probe = async {
-                let app_proxy = zbus::Proxy::new(
-                    conn,
-                    app_bus.as_str(),
-                    app_path.as_str(),
-                    "org.a11y.atspi.Accessible",
-                )
-                .await
-                .ok()?;
-                let windows: Vec<(String, OwnedObjectPath)> =
-                    app_proxy.call("GetChildren", &()).await.ok()?;
-
-                for (win_bus, win_path) in windows {
-                    let Ok(win_proxy) = zbus::Proxy::new(
+        let probes = apps
+            .into_iter()
+            .take(24)
+            .map(|(app_bus, app_path)| async move {
+                let app_probe = async {
+                    let app_proxy = zbus::Proxy::new(
                         conn,
-                        win_bus.as_str(),
-                        win_path.as_str(),
+                        app_bus.as_str(),
+                        app_path.as_str(),
                         "org.a11y.atspi.Accessible",
                     )
                     .await
-                    else {
-                        continue;
-                    };
-                    let state: Vec<u32> = win_proxy.call("GetState", &()).await.unwrap_or_default();
-                    if atspi_state_has(&state, ATSPI_STATE_ACTIVE) {
-                        let window_id = format!("{win_bus}:{win_path}");
-                        return Some((win_bus, win_path, window_id));
-                    }
-                }
-                None
-            };
+                    .ok()?;
+                    let windows: Vec<(String, OwnedObjectPath)> =
+                        app_proxy.call("GetChildren", &()).await.ok()?;
 
-            if let Ok(Some(found)) = tokio::time::timeout(PER_APP_PROBE_TIMEOUT, app_probe).await {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
+                    for (win_bus, win_path) in windows {
+                        let Ok(win_proxy) = zbus::Proxy::new(
+                            conn,
+                            win_bus.as_str(),
+                            win_path.as_str(),
+                            "org.a11y.atspi.Accessible",
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let state: Vec<u32> =
+                            win_proxy.call("GetState", &()).await.unwrap_or_default();
+                        if atspi_state_has(&state, ATSPI_STATE_ACTIVE) {
+                            let window_id = format!("{win_bus}:{win_path}");
+                            return Some((win_bus, win_path, window_id));
+                        }
+                    }
+                    None
+                };
+                tokio::time::timeout(PER_APP_PROBE_TIMEOUT, app_probe)
+                    .await
+                    .ok()
+                    .flatten()
+            });
+
+        let results = tokio::time::timeout(
+            Duration::from_millis(65),
+            futures_util::future::join_all(probes),
+        )
+        .await
+        .unwrap_or_default();
+        Ok(results.into_iter().flatten().next())
     }
 
     /// Walks the active window's accessibility subtree using pipelined bounded D-Bus calls.

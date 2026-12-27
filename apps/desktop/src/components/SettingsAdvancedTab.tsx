@@ -19,6 +19,7 @@ import type { StreamFeedItem } from "./LiveCommandPanel";
 import type {
   DoctorDiagnostics,
   ProvidersResponse,
+  SessionLogsResponse,
   System1DeciderTier,
   UpdateProvidersRequest,
 } from "../types";
@@ -51,6 +52,8 @@ export function SettingsAdvancedTab({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [doctor, setDoctor] = useState<DoctorDiagnostics | null>(null);
   const [loadingDoctor, setLoadingDoctor] = useState(false);
+  const [sessionLogs, setSessionLogs] = useState<SessionLogsResponse | null>(null);
+  const [loadingLogs, setLoadingLogs] = useState(false);
 
   const snippets = buildMcpClientSnippets();
 
@@ -61,6 +64,16 @@ export function SettingsAdvancedTab({
       setDoctor(diag);
     } finally {
       setLoadingDoctor(false);
+    }
+  };
+
+  const loadSessionLogs = async () => {
+    setLoadingLogs(true);
+    try {
+      const logs = await brokerClient.getSessionLogs(100);
+      setSessionLogs(logs);
+    } finally {
+      setLoadingLogs(false);
     }
   };
 
@@ -275,6 +288,63 @@ export function SettingsAdvancedTab({
                   </p>
                 )}
               </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Session Logs (Redacted) */}
+      <Card size="sm" className="lg-surface border">
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle>Session Logs</CardTitle>
+              <CardDescription>
+                Redacted per-turn runtime traces from GET /v1/logs and ~/.config/symbiosis/session.log.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={loadingLogs}
+              onClick={() => void loadSessionLogs()}
+              className="gap-1.5"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingLogs ? "animate-spin" : ""}`} />
+              {sessionLogs ? "Refresh Logs" : "Load Logs"}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {!sessionLogs ? (
+            <p className="text-xs text-muted-foreground">
+              Click Load Logs to inspect recent per-turn latency, actions, and playback diagnostics.
+            </p>
+          ) : sessionLogs.entries.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No session log entries recorded yet.</p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {sessionLogs.log_file_path && (
+                <div className="font-mono text-[10px] text-muted-foreground truncate">
+                  File: {sessionLogs.log_file_path}
+                </div>
+              )}
+              <ScrollArea className="max-h-56">
+                <div className="flex flex-col gap-1 font-mono text-[11px]">
+                  {sessionLogs.entries.map((entry, idx) => (
+                    <div
+                      key={`${entry.timestamp_ms}-${idx}`}
+                      className="flex items-start gap-2 rounded bg-muted/50 px-2 py-1"
+                    >
+                      <Badge variant="outline" className="text-[9px] shrink-0">
+                        {entry.stage}
+                      </Badge>
+                      <span className="text-muted-foreground break-all">{entry.message}</span>
+                    </div>
+                  ))}
+                </div>
+              </ScrollArea>
             </div>
           )}
         </CardContent>

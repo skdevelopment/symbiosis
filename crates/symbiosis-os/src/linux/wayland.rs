@@ -57,10 +57,11 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use crate::app_launch::levenshtein_distance;
 use crate::drivers::linux::wayland::capabilities as wayland_capabilities;
 use crate::imaging::{
-    LumaGrid, blackout_bgra_rects, blackout_rgb_rects, encode_bgra_to_jpeg, encode_rgb_to_jpeg,
-    should_exclude_window,
+    LumaGrid, blackout_bgra_rects, blackout_rgb_rects, encode_bgra_to_jpeg_scaled,
+    encode_rgb_to_jpeg_scaled, is_excluded_vault_window, should_exclude_window,
 };
 use crate::input_common::{
     DynamicXkbKeymapBuilder, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
@@ -590,6 +591,8 @@ struct CompositorSnapshot {
     active_window_id: Option<String>,
     active_app_name: Option<String>,
     active_window_bounds: Option<Rect>,
+    focused_monitor_name: Option<String>,
+    focused_monitor_bounds: Option<Rect>,
     excluded_rects: Vec<Rect>,
     extents: Option<DesktopExtents>,
 }
@@ -708,6 +711,21 @@ fn query_hyprland_snapshot() -> CompositorSnapshot {
             let log_w = (phys_w / scale).round().max(1.0) as i32;
             #[allow(clippy::cast_possible_truncation)]
             let log_h = (phys_h / scale).round().max(1.0) as i32;
+            if m.get("focused")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                snap.focused_monitor_name = m
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                snap.focused_monitor_bounds = Some(Rect {
+                    x,
+                    y,
+                    width: u32::try_from(log_w).unwrap_or(1920),
+                    height: u32::try_from(log_h).unwrap_or(1080),
+                });
+            }
             min_x = min_x.min(x);
             min_y = min_y.min(y);
             max_x = max_x.max(x.saturating_add(log_w));
@@ -970,17 +988,37 @@ pub fn translate_wayland_atspi_rect(rect: Rect, active_window_bounds: Option<Rec
 }
 
 /// Raw captured RGB/BGRA image from `wlr-screencopy` or `grim`.
+#[derive(Clone)]
 struct RawWaylandFrame {
     width: u32,
     height: u32,
     stride: usize,
     is_rgb3: bool,
+    origin_x: i32,
+    origin_y: i32,
     pixels: Vec<u8>,
 }
+
+/// Short-TTL cache of the latest masked raw frame + AT-SPI2 controls so a single turn's
+/// `capture_frame()` -> `focused_controls()` -> `capture_masked_jpeg()` performs only ONE
+/// screencopy and ONE AT-SPI2 walk instead of 2 captures + 3 AT-SPI2 walks.
+struct CachedWaylandCapture {
+    captured_at: Instant,
+    raw: RawWaylandFrame,
+    controls: Vec<ControlNode>,
+}
+
+/// Maximum width (px) of JPEG screenshots sent to multimodal planners (cuts encode & upload latency ~6x).
+const PLANNER_JPEG_MAX_WIDTH: u32 = 1024;
+/// JPEG quality (10..=100) for planner screenshots.
+const PLANNER_JPEG_QUALITY: u8 = 65;
+/// Reuse window for raw frame + AT-SPI2 controls within a single turn (invalidated on any OS input).
+const CAPTURE_CACHE_TTL: Duration = Duration::from_millis(1_200);
 
 /// Per-output geometry tracked via `wl_output` + `zxdg_output_v1`.
 #[derive(Debug, Default, Clone)]
 struct OutputGeometry {
+    name: Option<String>,
     phys_width: u32,
     phys_height: u32,
     logical_x: Option<i32>,
@@ -1228,6 +1266,9 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for WlrRegistryState {
     ) {
         if let Some(geom) = state.output_geoms.get_mut(idx) {
             match event {
+                zxdg_output_v1::Event::Name { name } => {
+                    geom.name = Some(name);
+                }
                 zxdg_output_v1::Event::LogicalPosition { x, y } => {
                     geom.logical_x = Some(x);
                     geom.logical_y = Some(y);
@@ -1538,7 +1579,9 @@ fn create_memfd_file(name: &str, size: usize) -> Result<File, OsError> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
+fn capture_via_wlr_screencopy(
+    preferred_output_name: Option<&str>,
+) -> Result<RawWaylandFrame, OsError> {
     let conn = WlConnection::connect_to_env()
         .map_err(|e| OsError::Driver(format!("Wayland connection failed: {e}")))?;
     let display = conn.display();
@@ -1549,12 +1592,29 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
     event_queue
         .roundtrip(&mut state)
         .map_err(|e| OsError::Driver(format!("Wayland registry roundtrip failed: {e}")))?;
-    // Second roundtrip to receive wl_output::Mode + zxdg_output events.
+    // Second roundtrip to receive wl_output::Mode + zxdg_output name/geometry events.
     let _ = event_queue.roundtrip(&mut state);
+
+    let chosen_idx = preferred_output_name
+        .and_then(|wanted| {
+            state.output_geoms.iter().position(|g| {
+                g.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+            })
+        })
+        .unwrap_or(0);
+    let chosen_origin = state.output_geoms.get(chosen_idx).map_or((0, 0), |g| {
+        (g.logical_x.unwrap_or(0), g.logical_y.unwrap_or(0))
+    });
 
     let (Some(shm), Some(output), Some(mgr)) = (
         state.shm.clone(),
-        state.outputs.first().cloned(),
+        state
+            .outputs
+            .get(chosen_idx)
+            .cloned()
+            .or_else(|| state.outputs.first().cloned()),
         state.screencopy_mgr.clone(),
     ) else {
         return Err(OsError::Unsupported(
@@ -1656,6 +1716,8 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
         height,
         stride: stride as usize,
         is_rgb3: false,
+        origin_x: chosen_origin.0,
+        origin_y: chosen_origin.1,
         pixels,
     })
 }
@@ -1672,8 +1734,20 @@ fn poll_fd_readable(fd: i32, timeout_ms: i32) -> bool {
     rc > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 
-fn capture_via_grim() -> Result<RawWaylandFrame, OsError> {
-    let out = Command::new("grim")
+fn capture_via_grim(
+    preferred_output_name: Option<&str>,
+    origin: (i32, i32),
+) -> Result<RawWaylandFrame, OsError> {
+    let mut cmd = Command::new("grim");
+    if let Some(output_name) = preferred_output_name
+        && !output_name.is_empty()
+        && output_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        cmd.args(["-o", output_name]);
+    }
+    let out = cmd
         .args(["-t", "ppm", "-"])
         .output()
         .map_err(|e| OsError::Driver(format!("grim fallback failed to launch: {e}")))?;
@@ -1690,6 +1764,8 @@ fn capture_via_grim() -> Result<RawWaylandFrame, OsError> {
         height,
         stride: (width as usize).saturating_mul(3),
         is_rgb3: true,
+        origin_x: origin.0,
+        origin_y: origin.1,
         pixels,
     })
 }
@@ -1806,6 +1882,178 @@ enum WlrInputCommand {
     Shutdown,
 }
 
+/// Computes smooth ease-out cubic cursor glide waypoints between `from` and `to`.
+///
+/// When the distance is small (`<= 16 px`), returns `[to]` directly; otherwise emits
+/// `steps` intermediate points ending strictly at `to` so the user visually sees the
+/// cursor glide smoothly across the desktop.
+pub fn compute_glide_waypoints(from: Point, to: Point, steps: usize) -> Vec<Point> {
+    let dx = i64::from(to.x) - i64::from(from.x);
+    let dy = i64::from(to.y) - i64::from(from.y);
+    let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+    if steps <= 1 || dist_sq <= 16 * 16 {
+        return vec![to];
+    }
+    let count = steps.clamp(2, 16);
+    let mut out = Vec::with_capacity(count);
+    for i in 1..=count {
+        if i == count {
+            out.push(to);
+        } else {
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let t = i as f64 / count as f64;
+            // Ease-out cubic: starts briskly and settles gently onto the target.
+            let ease = 1.0 - (1.0 - t).powi(3);
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let px = (f64::from(from.x) + (dx as f64) * ease).round() as i32;
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let py = (f64::from(from.y) + (dy as f64) * ease).round() as i32;
+            out.push(Point { x: px, y: py });
+        }
+    }
+    out
+}
+
+fn hyprland_dispatch_movecursor(point: Point) -> bool {
+    let legacy_cmd = format!("dispatch movecursor {} {}", point.x, point.y);
+    if hyprland_ipc_request(&legacy_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok")) {
+        return true;
+    }
+    let lua_cmd = format!(
+        "dispatch hl.dsp.movecursor({{x={},y={}}})",
+        point.x, point.y
+    );
+    hyprland_ipc_request(&lua_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok"))
+}
+
+fn hyprland_glide_movecursor(
+    to: Point,
+    release_channel: &PriorityReleaseChannel,
+    preemption_gate: &PreemptionGate,
+    last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
+) -> Result<(), OsError> {
+    let from = query_hyprland_cursor_pos().unwrap_or(to);
+    let waypoints = compute_glide_waypoints(from, to, 8);
+    let mut any_ok = false;
+    for (idx, step_pt) in waypoints.iter().copied().enumerate() {
+        if release_channel.is_cancelled() {
+            return Err(OsError::Driver(
+                "pointer glide preempted by priority release".to_owned(),
+            ));
+        }
+        preemption_gate.on_synthetic_pointer(step_pt, unix_now_ms());
+        *last_synthetic_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((step_pt, Instant::now()));
+        if hyprland_dispatch_movecursor(step_pt) {
+            any_ok = true;
+        }
+        if idx + 1 < waypoints.len() {
+            std::thread::sleep(Duration::from_millis(9));
+        }
+    }
+    if any_ok {
+        Ok(())
+    } else {
+        Err(OsError::Driver("Hyprland IPC movecursor failed".to_owned()))
+    }
+}
+
+fn wtype_modifier_name(m: KeyModifier) -> &'static str {
+    match m {
+        KeyModifier::Control => "ctrl",
+        KeyModifier::Shift => "shift",
+        KeyModifier::Alt => "alt",
+        KeyModifier::Meta => "logo",
+    }
+}
+
+fn wtype_key_name(key: &LogicalKey) -> Option<String> {
+    Some(match key {
+        LogicalKey::Enter => "Return".to_owned(),
+        LogicalKey::Tab => "Tab".to_owned(),
+        LogicalKey::Escape => "Escape".to_owned(),
+        LogicalKey::Backspace => "BackSpace".to_owned(),
+        LogicalKey::Delete => "Delete".to_owned(),
+        LogicalKey::Space => "space".to_owned(),
+        LogicalKey::Up => "Up".to_owned(),
+        LogicalKey::Down => "Down".to_owned(),
+        LogicalKey::Left => "Left".to_owned(),
+        LogicalKey::Right => "Right".to_owned(),
+        LogicalKey::Home => "Home".to_owned(),
+        LogicalKey::End => "End".to_owned(),
+        LogicalKey::PageUp => "Prior".to_owned(),
+        LogicalKey::PageDown => "Next".to_owned(),
+        LogicalKey::Function(n) => format!("F{n}"),
+        LogicalKey::Char(ch) if ch.is_ascii_alphanumeric() => ch.to_ascii_lowercase().to_string(),
+        LogicalKey::Char('+') => "plus".to_owned(),
+        LogicalKey::Char('-') => "minus".to_owned(),
+        LogicalKey::Char('=') => "equal".to_owned(),
+        LogicalKey::Char('[') => "bracketleft".to_owned(),
+        LogicalKey::Char(']') => "bracketright".to_owned(),
+        LogicalKey::Char(ch) if ch.is_ascii_graphic() => ch.to_string(),
+        LogicalKey::Char(_) => return None,
+    })
+}
+
+/// Safe fallback keyboard chord injection via `/usr/bin/wtype` (zero shell invocation)
+/// when `zwp_virtual_keyboard_v1` is unavailable or fails on a Wayland compositor.
+fn execute_wtype_chord(chord_spec: &str) -> Result<(), OsError> {
+    let chord = parse_key_chord(chord_spec)?;
+    let key_name = wtype_key_name(&chord.key).ok_or_else(|| {
+        OsError::Driver(format!(
+            "wtype cannot represent key in chord '{chord_spec}'"
+        ))
+    })?;
+    let mut args: Vec<String> = Vec::new();
+    for &m in &chord.modifiers {
+        args.push("-M".to_owned());
+        args.push(wtype_modifier_name(m).to_owned());
+    }
+    args.push("-k".to_owned());
+    args.push(key_name);
+    for &m in chord.modifiers.iter().rev() {
+        args.push("-m".to_owned());
+        args.push(wtype_modifier_name(m).to_owned());
+    }
+    let status = Command::new("wtype")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| {
+            OsError::Driver(format!("wtype chord '{chord_spec}' failed to launch: {e}"))
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(OsError::Driver(format!(
+            "wtype chord '{chord_spec}' exited with {status}"
+        )))
+    }
+}
+
+/// Safe fallback text typing via `/usr/bin/wtype -- <text>` (zero shell invocation).
+fn execute_wtype_text(text: &str) -> Result<(), OsError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let status = Command::new("wtype")
+        .arg("--")
+        .arg(text)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| OsError::Driver(format!("wtype text failed to launch: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(OsError::Driver(format!("wtype text exited with {status}")))
+    }
+}
+
 /// Persistent background Wayland worker thread owning long-lived `zwlr_virtual_pointer_v1`
 /// and `zwp_virtual_keyboard_v1` protocol objects.
 struct PersistentWlrInputWorker {
@@ -1815,15 +2063,24 @@ struct PersistentWlrInputWorker {
 
 impl PersistentWlrInputWorker {
     fn spawn(
+        compositor: WaylandCompositor,
         ledger: Arc<HeldInputLedger>,
         release_channel: Arc<PriorityReleaseChannel>,
+        preemption_gate: Arc<PreemptionGate>,
         last_synthetic_cursor: Arc<Mutex<Option<(Point, Instant)>>>,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<WlrInputCommand>();
         let handle = std::thread::Builder::new()
             .name("symbiosis-wlr-input".to_owned())
             .spawn(move || {
-                wlr_input_worker_loop(&rx, &ledger, &release_channel, &last_synthetic_cursor);
+                wlr_input_worker_loop(
+                    compositor,
+                    &rx,
+                    &ledger,
+                    &release_channel,
+                    &preemption_gate,
+                    &last_synthetic_cursor,
+                );
             })
             .ok();
         Self {
@@ -1946,44 +2203,109 @@ impl PersistentWlrDevices {
 
     fn move_pointer(
         &mut self,
+        compositor: WaylandCompositor,
         point: Point,
         extents: DesktopExtents,
+        release_channel: &PriorityReleaseChannel,
+        preemption_gate: &PreemptionGate,
         last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
     ) -> Result<(), OsError> {
         let Some(ref vp) = self.vp else {
+            if compositor == WaylandCompositor::Hyprland {
+                return hyprland_glide_movecursor(
+                    point,
+                    release_channel,
+                    preemption_gate,
+                    last_synthetic_cursor,
+                );
+            }
             return Err(OsError::Unsupported(
                 "zwlr_virtual_pointer_manager_v1 unavailable".to_owned(),
             ));
         };
-        *last_synthetic_cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((point, Instant::now()));
+
+        let start_pt = if compositor == WaylandCompositor::Hyprland {
+            query_hyprland_cursor_pos()
+        } else {
+            None
+        }
+        .or_else(|| {
+            last_synthetic_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|(p, _)| p)
+        })
+        .unwrap_or(point);
+
+        let waypoints = compute_glide_waypoints(start_pt, point, 8);
         let w = extents.width.max(1);
         let h = extents.height.max(1);
-        let rel_x = point.x.saturating_sub(extents.origin_x).max(0);
-        let rel_y = point.y.saturating_sub(extents.origin_y).max(0);
-        let x = u32::try_from(rel_x).unwrap_or(0).min(w);
-        let y = u32::try_from(rel_y).unwrap_or(0).min(h);
-        vp.motion_absolute(now_ms_u32(), x, y, w, h);
-        vp.frame();
-        self.eq
-            .roundtrip(&mut self.state)
-            .map_err(|e| OsError::Driver(format!("virtual pointer move failed: {e}")))?;
+
+        for (idx, step_pt) in waypoints.iter().copied().enumerate() {
+            if release_channel.is_cancelled() {
+                return Err(OsError::Driver(
+                    "pointer glide preempted by priority release".to_owned(),
+                ));
+            }
+            preemption_gate.on_synthetic_pointer(step_pt, unix_now_ms());
+            *last_synthetic_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((step_pt, Instant::now()));
+
+            let rel_x = step_pt.x.saturating_sub(extents.origin_x).max(0);
+            let rel_y = step_pt.y.saturating_sub(extents.origin_y).max(0);
+            let x = u32::try_from(rel_x).unwrap_or(0).min(w);
+            let y = u32::try_from(rel_y).unwrap_or(0).min(h);
+            vp.motion_absolute(now_ms_u32(), x, y, w, h);
+            vp.frame();
+            if idx + 1 < waypoints.len() {
+                let _ = self.eq.flush();
+                std::thread::sleep(Duration::from_millis(9));
+            } else {
+                self.eq
+                    .roundtrip(&mut self.state)
+                    .map_err(|e| OsError::Driver(format!("virtual pointer move failed: {e}")))?;
+            }
+        }
+
+        // Verify on Hyprland that the cursor actually landed near `point` (handles dual-monitor
+        // scaling or virtual-pointer rejection cleanly via Hyprland IPC movecursor fallback).
+        if compositor == WaylandCompositor::Hyprland
+            && let Some(actual) = query_hyprland_cursor_pos()
+            && (actual.x.abs_diff(point.x) > 32 || actual.y.abs_diff(point.y) > 32)
+        {
+            preemption_gate.on_synthetic_pointer(point, unix_now_ms());
+            *last_synthetic_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((point, Instant::now()));
+            let _ = hyprland_dispatch_movecursor(point);
+        }
+
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn click(
         &mut self,
+        compositor: WaylandCompositor,
         point: Point,
         extents: DesktopExtents,
         button: u32,
         double: bool,
         ledger: &HeldInputLedger,
         release_channel: &PriorityReleaseChannel,
+        preemption_gate: &PreemptionGate,
         last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
     ) -> Result<(), OsError> {
-        self.move_pointer(point, extents, last_synthetic_cursor)?;
+        self.move_pointer(
+            compositor,
+            point,
+            extents,
+            release_channel,
+            preemption_gate,
+            last_synthetic_cursor,
+        )?;
         let Some(ref vp) = self.vp else {
             return Err(OsError::Unsupported(
                 "zwlr_virtual_pointer_manager_v1 unavailable".to_owned(),
@@ -2182,10 +2504,12 @@ impl PersistentWlrDevices {
         if !release_channel.is_cancelled() {
             kbd.modifiers(depressed_mods, 0, 0, 0);
             let _ = self.eq.roundtrip(&mut self.state);
+            std::thread::sleep(Duration::from_millis(12));
 
             ledger.record_key_down(primary_evdev, primary_label.clone());
             kbd.key(now_ms_u32(), primary_evdev, 1);
             let _ = self.eq.roundtrip(&mut self.state);
+            std::thread::sleep(Duration::from_millis(12));
             kbd.key(now_ms_u32(), primary_evdev, 0);
             ledger.record_key_up(primary_evdev, &primary_label);
         }
@@ -2254,9 +2578,11 @@ impl Drop for PersistentWlrDevices {
 
 #[allow(clippy::too_many_lines)]
 fn wlr_input_worker_loop(
+    compositor: WaylandCompositor,
     rx: &std_mpsc::Receiver<WlrInputCommand>,
     ledger: &Arc<HeldInputLedger>,
     release_channel: &Arc<PriorityReleaseChannel>,
+    preemption_gate: &Arc<PreemptionGate>,
     last_synthetic_cursor: &Arc<Mutex<Option<(Point, Instant)>>>,
 ) {
     let mut devices: Option<PersistentWlrDevices> = None;
@@ -2279,7 +2605,20 @@ fn wlr_input_worker_loop(
                 reply,
             } => {
                 let res = match devices.as_mut() {
-                    Some(dev) => dev.move_pointer(point, extents, last_synthetic_cursor),
+                    Some(dev) => dev.move_pointer(
+                        compositor,
+                        point,
+                        extents,
+                        release_channel,
+                        preemption_gate,
+                        last_synthetic_cursor,
+                    ),
+                    None if compositor == WaylandCompositor::Hyprland => hyprland_glide_movecursor(
+                        point,
+                        release_channel,
+                        preemption_gate,
+                        last_synthetic_cursor,
+                    ),
                     None => Err(OsError::Unsupported(
                         "Wayland virtual pointer unavailable".to_owned(),
                     )),
@@ -2298,12 +2637,14 @@ fn wlr_input_worker_loop(
             } => {
                 let res = match devices.as_mut() {
                     Some(dev) => dev.click(
+                        compositor,
                         point,
                         extents,
                         button,
                         double,
                         ledger,
                         release_channel,
+                        preemption_gate,
                         last_synthetic_cursor,
                     ),
                     None => Err(OsError::Unsupported(
@@ -2340,10 +2681,16 @@ fn wlr_input_worker_loop(
                         "Wayland virtual keyboard unavailable".to_owned(),
                     )),
                 };
-                if matches!(res, Err(OsError::Driver(_))) {
-                    devices = None;
-                }
-                let _ = reply.send(res);
+                let final_res = match res {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        if matches!(err, OsError::Driver(_)) {
+                            devices = None;
+                        }
+                        execute_wtype_text(&text).or(Err(err))
+                    }
+                };
+                let _ = reply.send(final_res);
             }
             WlrInputCommand::KeyChord { spec, reply } => {
                 let res = match devices.as_mut() {
@@ -2352,10 +2699,16 @@ fn wlr_input_worker_loop(
                         "Wayland virtual keyboard unavailable".to_owned(),
                     )),
                 };
-                if matches!(res, Err(OsError::Driver(_))) {
-                    devices = None;
-                }
-                let _ = reply.send(res);
+                let final_res = match res {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        if matches!(err, OsError::Driver(_)) {
+                            devices = None;
+                        }
+                        execute_wtype_chord(&spec).or(Err(err))
+                    }
+                };
+                let _ = reply.send(final_res);
             }
             WlrInputCommand::ReleaseInputs { inputs, reply } => {
                 if let Some(dev) = devices.as_mut() {
@@ -2655,6 +3008,7 @@ pub struct WaylandDesktopDriver {
     atspi: AtSpiDriver,
     epoch: AtomicU64,
     last_grid: Mutex<Option<LumaGrid>>,
+    last_raw_capture: Mutex<Option<CachedWaylandCapture>>,
     desktop_extents: Mutex<DesktopExtents>,
     ledger: Arc<HeldInputLedger>,
     release_channel: Arc<PriorityReleaseChannel>,
@@ -2702,8 +3056,10 @@ impl WaylandDesktopDriver {
         let preempt_stop = Arc::new(AtomicBool::new(false));
 
         let wlr_worker = PersistentWlrInputWorker::spawn(
+            compositor,
             Arc::clone(&ledger),
             Arc::clone(&release_channel),
+            Arc::clone(&preemption_gate),
             Arc::clone(&last_synthetic_cursor),
         );
 
@@ -2725,6 +3081,7 @@ impl WaylandDesktopDriver {
             atspi: AtSpiDriver::new(),
             epoch: AtomicU64::new(0),
             last_grid: Mutex::new(None),
+            last_raw_capture: Mutex::new(None),
             desktop_extents: Mutex::new(extents),
             ledger,
             release_channel,
@@ -2792,9 +3149,13 @@ impl WaylandDesktopDriver {
 
         let (mut raw, snap) = tokio::task::spawn_blocking(move || {
             let snap = query_compositor_snapshot(compositor);
-            let frame = match capture_via_wlr_screencopy() {
+            let preferred_output = snap.focused_monitor_name.as_deref();
+            let fallback_origin = snap.focused_monitor_bounds.map_or((0, 0), |b| (b.x, b.y));
+            let frame = match capture_via_wlr_screencopy(preferred_output) {
                 Ok(f) => f,
-                Err(OsError::Unsupported(_)) => capture_via_grim()?,
+                Err(OsError::Unsupported(_)) => {
+                    capture_via_grim(preferred_output, fallback_origin)?
+                }
                 Err(err) => return Err(err),
             };
             Ok::<_, OsError>((frame, snap))
@@ -2802,8 +3163,8 @@ impl WaylandDesktopDriver {
         .await
         .map_err(|e| OsError::Driver(format!("Wayland capture task panicked: {e}")))??;
 
-        let origin_x = snap.extents.map_or(0, |e| e.origin_x);
-        let origin_y = snap.extents.map_or(0, |e| e.origin_y);
+        let origin_x = raw.origin_x;
+        let origin_y = raw.origin_y;
 
         // Translate window-local AT-SPI2 password rects into desktop global coordinates,
         // then rebase to capture frame origin.
@@ -2854,7 +3215,23 @@ impl WaylandDesktopDriver {
             ex.height = raw.height;
         }
 
+        *self
+            .last_raw_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedWaylandCapture {
+            captured_at: Instant::now(),
+            raw: raw.clone(),
+            controls: controls.clone(),
+        });
+
         Ok((raw, blackout_rects, snap, controls))
+    }
+
+    fn invalidate_capture_cache(&self) {
+        *self
+            .last_raw_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     async fn execute_portal_click(
@@ -3143,12 +3520,40 @@ impl CaptureDriver for WaylandDesktopDriver {
     }
 
     async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
-        let (raw, _, _, _) = self.capture_masked_raw_frame().await?;
+        // Reuse the freshly captured masked raw frame from `capture_frame()` within the same turn
+        // so we never pay for a second screencopy + AT-SPI2 walk right before calling the planner.
+        let cached_raw = {
+            let guard = self
+                .last_raw_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|c| c.captured_at.elapsed() <= CAPTURE_CACHE_TTL)
+                .map(|c| c.raw.clone())
+        };
+        let raw = match cached_raw {
+            Some(r) => r,
+            None => self.capture_masked_raw_frame().await?.0,
+        };
         let jpeg = tokio::task::spawn_blocking(move || {
             if raw.is_rgb3 {
-                encode_rgb_to_jpeg(&raw.pixels, raw.width, raw.height, 75)
+                encode_rgb_to_jpeg_scaled(
+                    &raw.pixels,
+                    raw.width,
+                    raw.height,
+                    PLANNER_JPEG_MAX_WIDTH,
+                    PLANNER_JPEG_QUALITY,
+                )
             } else {
-                encode_bgra_to_jpeg(&raw.pixels, raw.width, raw.height, raw.stride, 75)
+                encode_bgra_to_jpeg_scaled(
+                    &raw.pixels,
+                    raw.width,
+                    raw.height,
+                    raw.stride,
+                    PLANNER_JPEG_MAX_WIDTH,
+                    PLANNER_JPEG_QUALITY,
+                )
             }
         })
         .await
@@ -3160,6 +3565,19 @@ impl CaptureDriver for WaylandDesktopDriver {
 #[async_trait]
 impl A11yDriver for WaylandDesktopDriver {
     async fn focused_controls(&self) -> Result<Vec<ControlNode>, OsError> {
+        let cached = {
+            let guard = self
+                .last_raw_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|c| c.captured_at.elapsed() <= CAPTURE_CACHE_TTL)
+                .map(|c| c.controls.clone())
+        };
+        if let Some(controls) = cached {
+            return Ok(controls);
+        }
         self.atspi.focused_controls().await
     }
 }
@@ -3168,6 +3586,7 @@ impl A11yDriver for WaylandDesktopDriver {
 impl InputDriver for WaylandDesktopDriver {
     #[allow(clippy::too_many_lines)]
     async fn execute(&self, action: &Action) -> Result<(), OsError> {
+        self.invalidate_capture_cache();
         self.release_channel.arm_for_action();
 
         // Opportunistic best-effort AT-SPI2 Action bonus for targeted clicks without blocking foreground.
@@ -3382,6 +3801,8 @@ impl InputDriver for WaylandDesktopDriver {
     }
 
     async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
+        self.invalidate_capture_cache();
+        self.release_channel.arm_for_action();
         let extents = self.current_extents();
         if select_wayland_input_strategy(self.compositor)
             == WaylandInputStrategy::WlrVirtualInputFirst
@@ -3452,6 +3873,10 @@ impl PreemptionMonitor for WaylandDesktopDriver {
         {
             self.preemption_gate.anchor_baseline(pt, unix_now_ms());
         }
+    }
+
+    fn set_escape_preemption_armed(&self, armed: bool) {
+        self.preemption_gate.set_escape_armed(armed);
     }
 
     fn reset_preemption_baseline(&self) {
@@ -3545,6 +3970,15 @@ fn match_hyprland_client_address_from_json(clients_json: &str, app: &str) -> Opt
             Some(1)
         } else if title_norm.contains(&needle) {
             Some(2)
+        } else if needle.len() >= 4 && !is_excluded_vault_window(class, title) {
+            let max_dist = if needle.len() >= 5 { 2 } else { 1 };
+            let min_dist = [&class_tail_norm, &class_norm, &initial_norm]
+                .iter()
+                .filter(|c| !c.is_empty() && c.len().abs_diff(needle.len()) <= max_dist)
+                .map(|c| levenshtein_distance(&needle, c))
+                .min()
+                .unwrap_or(usize::MAX);
+            (min_dist <= max_dist).then_some(3)
         } else {
             None
         };
@@ -3721,6 +4155,10 @@ mod tests {
             Some("0x55a1cc716fd0")
         );
         assert_eq!(
+            match_hyprland_client_address_from_json(json, "Thunderboard").as_deref(),
+            Some("0x55a1cc716fd0")
+        );
+        assert_eq!(
             match_hyprland_client_address_from_json(json, "brave").as_deref(),
             Some("0x55a1cc3af910")
         );
@@ -3728,5 +4166,11 @@ mod tests {
             match_hyprland_client_address_from_json(json, "NonExistentApp"),
             None
         );
+
+        // Smooth glide waypoints interpolate smoothly and end strictly at destination.
+        let pts = compute_glide_waypoints(Point { x: 100, y: 100 }, Point { x: 500, y: 300 }, 8);
+        assert_eq!(pts.len(), 8);
+        assert_eq!(pts.last().copied(), Some(Point { x: 500, y: 300 }));
+        assert!(pts[0].x > 100 && pts[0].x < 500);
     }
 }

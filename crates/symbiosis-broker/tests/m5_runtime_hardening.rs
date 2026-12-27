@@ -578,3 +578,116 @@ async fn explicit_command_resumes_from_preempted_and_executes_launch_app_open_th
         Some("Thunderbird")
     );
 }
+
+struct FailingPlanner;
+
+#[async_trait]
+impl PlannerProvider for FailingPlanner {
+    fn profile(&self) -> &ProviderProfile {
+        static PROFILE: std::sync::OnceLock<ProviderProfile> = std::sync::OnceLock::new();
+        PROFILE.get_or_init(|| ProviderProfile {
+            kind: ProviderKind::Ollama,
+            display_name: "Failing Test Planner".to_owned(),
+            base_url: "http://127.0.0.1:11434".to_owned(),
+            protocol: WireProtocol::OpenAiCompatible,
+            is_local: true,
+            zero_data_retention: true,
+            default_model: "failing-test".to_owned(),
+        })
+    }
+
+    async fn plan(&self, _request: &PlannerRequest) -> Result<PlannerResponse, ProviderError> {
+        Err(ProviderError::Transport(
+            "simulated timeout Authorization: Bearer sk-secret-token-xyz".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn tier0_does_not_hijack_new_email_executes_brave_new_tab_zero_capture_and_logs_failed_turns()
+{
+    // 1. "open a new tab in Brave" executes 2-step sequence with ZERO screenshot capture!
+    let driver = Arc::new(FakeDesktop::new("win-desktop", "Desktop"));
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::ConfirmRisky,
+        &driver.capabilities(),
+        None,
+    ));
+    let mut orch = Orchestrator::with_runtime(
+        OrchestratorConfig::default(),
+        Arc::clone(&driver),
+        Arc::clone(&runtime),
+    );
+
+    let brave_report = orch
+        .run_turn(TurnInput::voice("Open a new tab in Brave."))
+        .await;
+    assert!(matches!(
+        brave_report.outcome,
+        TurnOutcome::InstantCompleted { ref rule } if rule == "tab.new_in_app"
+    ));
+    assert_eq!(
+        brave_report.latency.capture_us, 0,
+        "Tier-0 compound Brave new tab must skip unnecessary screenshot capture"
+    );
+    assert_eq!(brave_report.steps_executed, 2);
+    let executed = driver.executed_actions();
+    assert_eq!(executed.len(), 2);
+    assert_eq!(executed[0].kind, ActionKind::LaunchApp);
+    assert_eq!(executed[0].payload.as_deref(), Some("Brave"));
+    assert_eq!(executed[1].kind, ActionKind::KeyChord);
+    assert!(
+        executed[1]
+            .payload
+            .as_deref()
+            .is_some_and(|p| p.ends_with("+T"))
+    );
+
+    // 2. "Open Thunderbird" ALSO skips unnecessary screenshot capture!
+    let tb_report = orch.run_turn(TurnInput::voice("Open Thunderbird")).await;
+    assert!(matches!(
+        tb_report.outcome,
+        TurnOutcome::InstantCompleted { ref rule } if rule == "open.app"
+    ));
+    assert_eq!(
+        tb_report.latency.capture_us, 0,
+        "Tier-0 LaunchApp must skip unnecessary screenshot capture"
+    );
+
+    // 3. "Open a new email" MUST NOT be hijacked as fake app "A New Email"; it routes cleanly
+    //    to the AI planner, AND if the planner fails, the failed turn is STILL recorded in
+    //    `/v1/replay` AND redacted in `GET /v1/logs`!
+    orch.set_planner(Some(Arc::new(FailingPlanner)));
+    let replay_before = runtime.replay().steps.len();
+    let email_report = orch.run_turn(TurnInput::voice("Open a new email")).await;
+    assert_eq!(
+        email_report.planner_calls, 1,
+        "'Open a new email' MUST reach the AI planner instead of being hijacked by Tier-0"
+    );
+    assert!(matches!(email_report.outcome, TurnOutcome::Failed { .. }));
+
+    let replay_after = runtime.replay();
+    assert_eq!(
+        replay_after.steps.len(),
+        replay_before + 1,
+        "failed planner turn MUST still record an entry in /v1/replay"
+    );
+    let failed_step = replay_after.steps.last().expect("failed step");
+    assert_eq!(failed_step.status, "Failed");
+    assert!(!failed_step.safety_verdict.contains("sk-secret-token"));
+
+    // Verify structured session logs captured every stage and redacted secrets!
+    let logs = runtime.session_logs(100);
+    assert!(logs.entries.iter().any(|e| e.stage == "turn.start"));
+    assert!(logs.entries.iter().any(|e| e.stage == "tier0.match"));
+    assert!(logs.entries.iter().any(|e| e.stage == "tier0.fallthrough"));
+    assert!(logs.entries.iter().any(|e| e.stage == "planner"));
+    assert!(logs.entries.iter().any(|e| e.stage == "exec"));
+    assert!(logs.entries.iter().any(|e| e.stage == "turn.done"));
+    assert!(
+        logs.entries
+            .iter()
+            .all(|e| !e.message.contains("sk-secret-token")),
+        "session logs MUST NEVER contain raw secrets or bearer tokens"
+    );
+}
