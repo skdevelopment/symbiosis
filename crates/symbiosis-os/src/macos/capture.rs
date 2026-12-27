@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use symbiosis_protocol::{ControlNode, FrameSignature, Rect};
 
-use crate::imaging::{LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg, should_exclude_window};
+use crate::imaging::{
+    LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg_scaled, should_exclude_window,
+};
 use crate::macos::ffi::{
     self, CFArrayCreate, CFArrayGetCount, CFArrayGetValueAtIndex, CFDataGetBytePtr,
     CFDataGetLength, CFDictionaryGetValue, CG_NULL_WINDOW_ID,
@@ -430,10 +432,18 @@ impl MacOsCapture {
         })
     }
 
-    /// Captures a password- and vault-blacked-out JPEG screenshot for multimodal planners.
+    /// Captures a password- and vault-blacked-out JPEG screenshot (`<= 1920px` Q75) for
+    /// multimodal planners and `GuiGrounder`.
     pub fn capture_masked_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
         let cap = Self::capture_masked_pixels(controls)?;
-        encode_bgra_to_jpeg(&cap.pixels, cap.width, cap.height, cap.stride, 75)
+        encode_bgra_to_jpeg_scaled(&cap.pixels, cap.width, cap.height, cap.stride, 1920, 75)
+    }
+
+    /// Captures a compact password- and vault-blacked-out JPEG (`<= 1024px` Q65) for live
+    /// full-duplex WebSocket streaming.
+    pub fn capture_live_stream_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
+        let cap = Self::capture_masked_pixels(controls)?;
+        encode_bgra_to_jpeg_scaled(&cap.pixels, cap.width, cap.height, cap.stride, 1024, 65)
     }
 }
 

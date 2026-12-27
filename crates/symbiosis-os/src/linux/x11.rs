@@ -31,7 +31,9 @@ use x11rb::protocol::xtest;
 use x11rb::rust_connection::RustConnection;
 
 use crate::drivers::linux::x11::capabilities as x11_capabilities;
-use crate::imaging::{LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg, should_exclude_window};
+use crate::imaging::{
+    LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg_scaled, should_exclude_window,
+};
 use crate::input_common::{
     HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput, PreemptionGate,
     PriorityReleaseChannel, logical_key_to_x11_keysym, parse_key_chord, parse_scroll_payload,
@@ -944,10 +946,21 @@ impl CaptureDriver for X11DesktopDriver {
         let (_, width, height, pixels, _) = self.capture_masked_bgra().await?;
         let stride = (width as usize).saturating_mul(4);
         let jpeg = tokio::task::spawn_blocking(move || {
-            encode_bgra_to_jpeg(&pixels, width, height, stride, 75)
+            encode_bgra_to_jpeg_scaled(&pixels, width, height, stride, 1920, 75)
         })
         .await
         .map_err(|e| OsError::Driver(format!("X11 JPEG encode task panicked: {e}")))??;
+        Ok(Some(jpeg))
+    }
+
+    async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        let (_, width, height, pixels, _) = self.capture_masked_bgra().await?;
+        let stride = (width as usize).saturating_mul(4);
+        let jpeg = tokio::task::spawn_blocking(move || {
+            encode_bgra_to_jpeg_scaled(&pixels, width, height, stride, 1024, 65)
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("X11 live JPEG encode task panicked: {e}")))??;
         Ok(Some(jpeg))
     }
 }

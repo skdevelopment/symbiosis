@@ -1172,3 +1172,404 @@ async fn live_item276_pluggable_gui_grounder_dp1_orca_sidebar_and_port_47794() {
     broker_task.abort();
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+#[ignore = "requires live Hyprland session and GEMINI_API_KEY (Item 277 verification on port 47795)"]
+#[allow(clippy::too_many_lines)]
+async fn live_item277_gemini_live_click_target_resumption_and_port_47795() {
+    use symbiosis_api::BrokerRuntimeState;
+    use symbiosis_audio::{
+        DEFAULT_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport, RealtimeEvent,
+        SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION, VoiceEvent,
+    };
+    use symbiosis_broker::{
+        DesktopToolExecutor, DesktopToolStatus, LiveBrokerOptions, capture_desktop_observation,
+        capture_desktop_observation_for_live_stream, dispatch_voice_event_to_runtime,
+        extract_jpeg_dimensions, run_live_broker,
+    };
+    use symbiosis_os::{DesktopDriver, FakeDesktop, SecretStore, create_native_secret_store};
+    use symbiosis_protocol::{ActionKind, ApprovalProfile, Mode};
+    use symbiosis_providers::{
+        DEFAULT_GEMINI_GROUNDER_MODEL, DEFAULT_GROUNDER_TIMEOUT_MS, GeminiComputerUseGrounder,
+        ProviderSecret,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn req47795(port: u16, token: &str, method: &str, path: &str) -> (u16, String) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect 47795");
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(raw.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = text
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned());
+        (status, body_str)
+    }
+
+    // 1. Resolve GEMINI_API_KEY from env or OS SecretStore (never logging the secret!).
+    let mut api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if api_key.is_none()
+        && let Ok(store) = create_native_secret_store()
+    {
+        for key_name in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+            if let Ok(val) = store.get_secret(key_name).await
+                && !val.trim().is_empty()
+            {
+                api_key = Some(val.trim().to_owned());
+                break;
+            }
+        }
+    }
+    let api_key = api_key.expect("GEMINI_API_KEY or SecretStore key required for Item 277 probe");
+
+    // 2. Capture REAL Hyprland active monitor in BOTH resolutions:
+    //    - Full crisp 1920px Q75 for GuiGrounder
+    //    - Compact <= 1024px Q65 for Gemini Live realtimeInput.video
+    let native_driver = Arc::new(create_native_driver().expect("connect native Wayland driver"));
+    let full_obs = capture_desktop_observation(native_driver.as_ref(), true)
+        .await
+        .expect("capture full obs");
+    let live_obs = capture_desktop_observation_for_live_stream(native_driver.as_ref())
+        .await
+        .expect("capture live stream obs");
+
+    let grounder_jpeg = full_obs.masked_jpeg.clone().expect("1920px grounder jpeg");
+    let live_jpeg = live_obs
+        .live_stream_jpeg
+        .clone()
+        .expect("compact live stream jpeg");
+    let (g_w, g_h) = extract_jpeg_dimensions(&grounder_jpeg).expect("grounder dims");
+    let (l_w, l_h) = extract_jpeg_dimensions(&live_jpeg).expect("live dims");
+    #[allow(clippy::cast_precision_loss)]
+    let reduction_pct =
+        (1.0 - (live_jpeg.len() as f64 / grounder_jpeg.len().max(1) as f64)) * 100.0;
+    println!(
+        "ITEM277_JPEG_SPLIT: grounder={}x{} ({} bytes) live_stream={}x{} ({} bytes) reduction={reduction_pct:.1}%",
+        g_w,
+        g_h,
+        grounder_jpeg.len(),
+        l_w,
+        l_h,
+        live_jpeg.len(),
+    );
+    assert!(
+        l_w <= 1024,
+        "live stream JPEG must stay <= 1024px, got {l_w}"
+    );
+    assert!(
+        live_jpeg.len() < grounder_jpeg.len(),
+        "compact live stream JPEG must be smaller than 1920px grounder JPEG"
+    );
+
+    // 3. Build a real DesktopToolExecutor backed by the REAL live GeminiComputerUseGrounder and
+    //    real live captured JPEGs + monitor bounds (executing Click safely on FakeDesktop so we
+    //    don't disrupt the user's open windows while verifying the full click_target pipeline!).
+    let safe_driver = Arc::new(FakeDesktop::new(
+        full_obs.frame.active_window_id.clone(),
+        full_obs.frame.active_app_name.clone(),
+    ));
+    safe_driver.set_monitor_bounds(full_obs.monitor_bounds);
+    safe_driver.set_masked_jpeg(Some(grounder_jpeg.clone()));
+    safe_driver.set_live_stream_jpeg(Some(live_jpeg.clone()));
+
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::Assist,
+        &safe_driver.capabilities(),
+        None,
+    ));
+    let grounder = Arc::new(
+        GeminiComputerUseGrounder::new(
+            "https://generativelanguage.googleapis.com",
+            ProviderSecret::new(api_key.clone()),
+            DEFAULT_GEMINI_GROUNDER_MODEL,
+            DEFAULT_GROUNDER_TIMEOUT_MS,
+        )
+        .expect("gemini grounder"),
+    );
+    let _ = grounder.warm_connection().await;
+    let executor = DesktopToolExecutor::new(Arc::clone(&safe_driver), Arc::clone(&runtime))
+        .with_grounder(grounder);
+    executor.seed_observation(live_obs).await;
+
+    // 4. Connect LIVE to models/gemini-2.5-flash-native-audio-preview-12-2025 with
+    //    sessionResumption: {}, NON_BLOCKING desktop tools, thinkingBudget: 128, and stream
+    //    compact <= 1024px video + 16kHz PCM audio + real click_target + post-turn audio/video!
+    let url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+    let cfg = GeminiLiveConfig::new(url, DEFAULT_GEMINI_LIVE_MODEL)
+        .with_api_key(api_key.clone())
+        .with_system_instruction(SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION)
+        .with_desktop_tools(true)
+        .with_non_blocking_tools(true)
+        .with_thinking_budget(Some(128))
+        .with_session_resumption(true)
+        .with_automatic_activity_detection(true);
+
+    let mut transport = GeminiLiveTransport::connect(cfg)
+        .await
+        .expect("connect live Gemini Live WS");
+    transport
+        .verify_setup(Duration::from_secs(10))
+        .await
+        .expect("live Gemini Live setupComplete with sessionResumption must succeed");
+    println!(
+        "ITEM277_LIVE_WS: setupComplete OK (sessionResumption={{}}, responseModalities=[AUDIO])"
+    );
+
+    // Stream compact <= 1024px frame + 16kHz PCM audio frames before turn 1
+    let sent_vid = transport
+        .send_video_frame("image/jpeg", &live_jpeg)
+        .await
+        .expect("send compact video");
+    assert!(sent_vid);
+    let silence = vec![0i16; 320];
+    for _ in 0..5 {
+        transport
+            .send_pcm16_chunk(&silence)
+            .await
+            .expect("send pcm16");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Trigger real click_target tool call end-to-end!
+    transport
+        .send_client_text("Use click_target right now to click the most prominent button or tab visible on screen, then briefly confirm.")
+        .await
+        .expect("send turn 1");
+
+    let mut saw_click_target = false;
+    let mut saw_spoken_followup = false;
+    let mut ws_error: Option<String> = None;
+    let mut resumption_updates = 0_usize;
+    let mut audio_bytes = 0_usize;
+    let mut spoken_text = String::new();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem.min(Duration::from_secs(4)), transport.next_event()).await {
+            Ok(Ok(RealtimeEvent::SessionResumptionUpdate { handle, resumable })) => {
+                resumption_updates += 1;
+                println!(
+                    "ITEM277_LIVE_WS: sessionResumptionUpdate resumable={resumable} handle_len={}",
+                    handle.len()
+                );
+            }
+            Ok(Ok(RealtimeEvent::ToolCall {
+                call_id,
+                name,
+                arguments_json,
+            })) => {
+                println!(
+                    "ITEM277_LIVE_WS: ToolCall id={call_id} name={name} args={arguments_json} paused={}",
+                    transport.is_realtime_input_paused()
+                );
+                assert!(
+                    transport.is_realtime_input_paused(),
+                    "realtimeInput MUST be paused while toolCall is in flight"
+                );
+                let args: serde_json::Value =
+                    serde_json::from_str(&arguments_json).unwrap_or_else(|_| serde_json::json!({}));
+                let outcome = executor.execute_tool_call(&call_id, &name, &args).await;
+                if name == "click_target" {
+                    assert_eq!(
+                        outcome.status,
+                        DesktopToolStatus::Executed,
+                        "click_target must succeed via live GuiGrounder: {:?}",
+                        outcome.response_json
+                    );
+                    saw_click_target = true;
+                }
+                let (resp, post_ws_jpeg) = outcome.into_gemini_tool_response_with_scheduling(true);
+                transport
+                    .send_tool_response(vec![resp])
+                    .await
+                    .expect("send toolResponse");
+                assert!(
+                    !transport.is_realtime_input_paused(),
+                    "realtimeInput must unpause after toolResponse flush"
+                );
+                if let Some(post_bytes) = post_ws_jpeg {
+                    let (pw, _) = extract_jpeg_dimensions(&post_bytes).expect("post ws dims");
+                    assert!(pw <= 1024, "post-tool WS frame must stay <= 1024px");
+                    let _ = transport
+                        .send_video_frame_immediate("image/jpeg", &post_bytes)
+                        .await;
+                }
+            }
+            Ok(Ok(RealtimeEvent::AudioDelta { pcm16_le, .. })) => {
+                audio_bytes += pcm16_le.len();
+                if saw_click_target {
+                    saw_spoken_followup = true;
+                }
+            }
+            Ok(Ok(RealtimeEvent::TranscriptDelta { text, role, .. })) if role != "user" => {
+                spoken_text.push_str(&text);
+                if saw_click_target && !text.trim().is_empty() {
+                    saw_spoken_followup = true;
+                }
+            }
+            Ok(Ok(RealtimeEvent::TurnComplete)) | Err(_) => {
+                if saw_click_target && saw_spoken_followup {
+                    break;
+                }
+            }
+            Ok(Ok(RealtimeEvent::Error { message })) => {
+                ws_error = Some(message);
+                break;
+            }
+            Ok(Ok(RealtimeEvent::Closed)) => {
+                ws_error = Some("unexpected close".to_owned());
+                break;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                ws_error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
+    // 5. Post-turn multi-turn audio + compact video stress (verifying 0 mid-session 1007 CONTENT_TYPE_AUDIO!)
+    if ws_error.is_none() {
+        for _ in 0..8 {
+            transport
+                .send_pcm16_chunk(&silence)
+                .await
+                .expect("post-turn pcm16");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = transport
+            .send_video_frame_immediate("image/jpeg", &live_jpeg)
+            .await;
+        for _ in 0..8 {
+            transport
+                .send_pcm16_chunk(&silence)
+                .await
+                .expect("post-video pcm16");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let drain_end = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < drain_end {
+            match tokio::time::timeout(Duration::from_millis(300), transport.next_event()).await {
+                Ok(Ok(RealtimeEvent::Error { message })) => {
+                    ws_error = Some(message);
+                    break;
+                }
+                Ok(Ok(RealtimeEvent::Closed)) => {
+                    ws_error = Some("closed after post-turn audio".to_owned());
+                    break;
+                }
+                Ok(Err(e)) => {
+                    ws_error = Some(e.to_string());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = transport.close().await;
+
+    // Verify [gemini_live.ws_close] session logging path cleanly.
+    dispatch_voice_event_to_runtime(
+        VoiceEvent::WebSocketClosed {
+            code: Some(1000),
+            reason: "clean probe shutdown".to_owned(),
+            last_outbound: "audio".to_owned(),
+        },
+        &runtime,
+        safe_driver.as_ref(),
+    )
+    .await;
+
+    println!(
+        "ITEM277_LIVE_WS: RESULT click_target={saw_click_target} followup={saw_spoken_followup} audio_bytes={audio_bytes} resumption_updates={resumption_updates} ws_error={ws_error:?} spoken=\"{}\"",
+        spoken_text.trim()
+    );
+    assert!(
+        ws_error.is_none(),
+        "MUST have 0 WS 1011/1008/1007 errors, got {ws_error:?}"
+    );
+    assert!(saw_click_target, "expected live click_target tool call");
+    assert!(
+        saw_spoken_followup,
+        "expected spoken follow-up after click_target toolResponse"
+    );
+    assert!(
+        safe_driver
+            .executed_actions()
+            .iter()
+            .any(|a| a.kind == ActionKind::Click),
+        "expected executed Click action from click_target"
+    );
+
+    let logs = runtime.session_logs(50).entries;
+    assert!(
+        logs.iter().any(|l| l.stage == "grounder"),
+        "expected [grounder] session log"
+    );
+    assert!(
+        logs.iter().any(|l| l.stage == "live_tool.done"),
+        "expected [live_tool.done] session log"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.stage == "gemini_live.ws_close" && l.message.contains("last_outbound=audio")),
+        "expected [gemini_live.ws_close] session log with last_outbound"
+    );
+
+    // 6. Ephemeral live broker on port 47795 (leaving port 47777 untouched!)
+    let temp_root =
+        std::env::temp_dir().join(format!("symbiosis-live-47795-{}", uuid::Uuid::new_v4()));
+    let token = "live-probe-47795-token".to_owned();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<u16>();
+    let opts = LiveBrokerOptions {
+        bind_port: 47795,
+        mode_override: None,
+        safety_profile_override: Some(ApprovalProfile::HandsFreeAuto),
+        bearer_token: Some(symbiosis_policy::SecretString::new(token.clone())),
+        config_dir: Some(temp_root.join("config")),
+        bridge_path: Some(temp_root.join("bridge.json")),
+        fake_desktop: false,
+        spawn_supervisor: false,
+    };
+    let broker_task = tokio::spawn(async move {
+        let mut tx = Some(ready_tx);
+        let _ = run_live_broker(opts, |info| {
+            if let Some(ch) = tx.take() {
+                let _ = ch.send(info.addr.port());
+            }
+        })
+        .await;
+    });
+    let port = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("broker 47795 ready")
+        .expect("port");
+    assert_eq!(port, 47795);
+
+    let (st_voice, body_voice) = req47795(port, &token, "GET", "/v1/voice/status").await;
+    assert_eq!(st_voice, 200);
+    let (st_grounder, body_grounder) = req47795(port, &token, "GET", "/v1/grounder").await;
+    assert_eq!(st_grounder, 200);
+    println!("ITEM277_47795_VOICE: {body_voice}");
+    println!("ITEM277_47795_GROUNDER: {body_grounder}");
+
+    broker_task.abort();
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

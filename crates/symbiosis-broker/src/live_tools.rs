@@ -84,8 +84,8 @@ impl ToolCancellationRegistry {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Marks specific `toolCallCancellation` IDs as cancelled so they are skipped before
-    /// execution and between `batch_actions` sub-steps.
+    /// Marks specific `toolCallCancellation` IDs as cancelled by the server so they are skipped
+    /// before execution and omit `toolResponse`.
     pub fn cancel_ids<S: AsRef<str>>(&self, ids: &[S]) {
         let mut guard = self
             .cancelled_ids
@@ -100,6 +100,15 @@ impl ToolCancellationRegistry {
                 guard.insert(trimmed.to_owned());
             }
         }
+    }
+
+    /// Returns `true` iff `call_id` was explicitly cancelled by the server via
+    /// `toolCallCancellation` (only server-cancelled IDs may omit `toolResponse`).
+    pub fn is_server_cancelled(&self, call_id: &str) -> bool {
+        self.cancelled_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(call_id)
     }
 
     /// Advances the cancellation epoch (called on barge-in or emergency stop), invalidating
@@ -157,7 +166,10 @@ pub struct DesktopObservationSnapshot {
     pub screen_height: u32,
     pub visible_windows: Vec<VisibleWindowSummary>,
     pub ui_elements: Vec<UiElementSummary>,
+    /// High-clarity (`<= 1920px` Q75) masked JPEG used by `GuiGrounder` and Fast Vision REST.
     pub masked_jpeg: Option<Vec<u8>>,
+    /// Compact (`<= 1024px` Q65) masked JPEG optimized for Gemini Live `realtimeInput.video`.
+    pub live_stream_jpeg: Option<Vec<u8>>,
     pub excluded_vault_active: bool,
 }
 
@@ -332,10 +344,31 @@ fn rect_to_normalized_on_monitor(rect: Rect, monitor_bounds: Rect) -> (i32, i32,
     (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
 }
 
-/// Captures a fresh, privacy-redacted desktop observation snapshot (and optional masked JPEG).
+/// Captures a fresh, privacy-redacted desktop observation snapshot (and optional crisp `1920px`
+/// `masked_jpeg` for `GuiGrounder` / Fast Vision + compact `<= 1024px` `live_stream_jpeg` for
+/// Gemini Live WebSocket streaming).
 pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
     driver: &D,
     include_jpeg: bool,
+) -> Result<DesktopObservationSnapshot, String> {
+    capture_desktop_observation_inner(driver, include_jpeg, include_jpeg).await
+}
+
+/// Captures a lightweight desktop observation snapshot for Gemini Live's 1 FPS screen streamer
+/// and speech-onset frame push: encodes ONLY the compact `<= 1024px` Q65 `live_stream_jpeg`
+/// (never streaming `1920px` frames over the Live WebSocket), leaving `masked_jpeg: None` so
+/// `GuiGrounder` always receives a razor-sharp `1920px` Q75 frame when `click_target` runs!
+pub async fn capture_desktop_observation_for_live_stream<D: DesktopDriver + ?Sized>(
+    driver: &D,
+) -> Result<DesktopObservationSnapshot, String> {
+    capture_desktop_observation_inner(driver, false, true).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn capture_desktop_observation_inner<D: DesktopDriver + ?Sized>(
+    driver: &D,
+    include_grounder_jpeg: bool,
+    include_live_stream_jpeg: bool,
 ) -> Result<DesktopObservationSnapshot, String> {
     let redactor = PrivacyRedactor::new();
     let frame = driver
@@ -347,12 +380,19 @@ pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
         is_excluded_vault_window(&frame.active_app_name, &frame.active_window_id);
 
     // Overlap controls lookup, open-window enumeration, and JPEG encoding concurrently!
-    let (controls_res, raw_open_windows, masked_jpeg) = tokio::join!(
+    let (controls_res, raw_open_windows, masked_jpeg, live_stream_jpeg) = tokio::join!(
         driver.focused_controls(),
         driver.list_open_windows(),
         async {
-            if include_jpeg && !excluded_vault_active {
+            if include_grounder_jpeg && !excluded_vault_active {
                 driver.capture_masked_jpeg().await.ok().flatten()
+            } else {
+                None
+            }
+        },
+        async {
+            if include_live_stream_jpeg && !excluded_vault_active {
+                driver.capture_live_stream_jpeg().await.ok().flatten()
             } else {
                 None
             }
@@ -435,6 +475,7 @@ pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
         visible_windows,
         ui_elements,
         masked_jpeg,
+        live_stream_jpeg,
         excluded_vault_active,
     })
 }
@@ -447,7 +488,10 @@ pub struct DesktopToolOutcome {
     pub status: DesktopToolStatus,
     pub step_label: String,
     pub response_json: Value,
+    /// Full-clarity (`<= 1920px` Q75) post-action JPEG for Fast Vision REST loops.
     pub post_frame_jpeg: Option<Vec<u8>>,
+    /// Compact (`<= 1024px` Q65) post-action JPEG for Gemini Live WebSocket streaming.
+    pub post_live_stream_jpeg: Option<Vec<u8>>,
     pub latency_ms: u64,
 }
 
@@ -464,9 +508,10 @@ impl DesktopToolOutcome {
             match self.status {
                 DesktopToolStatus::AwaitingApproval { .. }
                 | DesktopToolStatus::BlockedBySafety { .. }
-                | DesktopToolStatus::Preempted { .. }
-                | DesktopToolStatus::Failed { .. } => Some("INTERRUPT".to_owned()),
-                DesktopToolStatus::Executed => Some("WHEN_IDLE".to_owned()),
+                | DesktopToolStatus::Preempted { .. } => Some("INTERRUPT".to_owned()),
+                DesktopToolStatus::Executed | DesktopToolStatus::Failed { .. } => {
+                    Some("WHEN_IDLE".to_owned())
+                }
                 DesktopToolStatus::Cancelled => None,
             }
         } else {
@@ -478,7 +523,8 @@ impl DesktopToolOutcome {
             response: self.response_json,
             scheduling,
         };
-        (resp, self.post_frame_jpeg)
+        let ws_frame = self.post_live_stream_jpeg.or(self.post_frame_jpeg);
+        (resp, ws_frame)
     }
 }
 
@@ -648,43 +694,77 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             match grounder.ground(&req).await {
                 Ok(r) => r,
                 Err(GrounderError::PasswordTargetForbidden(lbl)) => {
-                    return Err(ToolTranslationError::SecurityBlocked(format!(
-                        "grounder refused password control '{lbl}'"
-                    )));
+                    let msg = format!("grounder refused password control '{lbl}'");
+                    self.runtime.log_session(
+                        "WARN",
+                        "grounder.error",
+                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                    );
+                    return Err(ToolTranslationError::SecurityBlocked(msg));
                 }
                 Err(GrounderError::NegationMismatch { target, matched }) => {
-                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                    let msg = format!(
                         "negation guard refused grounding '{target}' onto opposite control '{matched}'"
-                    )));
+                    );
+                    self.runtime.log_session(
+                        "WARN",
+                        "grounder.error",
+                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                    );
+                    return Err(ToolTranslationError::SecurityBlocked(msg));
                 }
                 Err(err) => {
-                    return Err(ToolTranslationError::InvalidArgs(format!(
-                        "GUI grounder could not locate '{trimmed}': {err}"
-                    )));
+                    let msg = format!("GUI grounder could not locate '{trimmed}': {err}");
+                    self.runtime.log_session(
+                        "WARN",
+                        "grounder.error",
+                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                    );
+                    return Err(ToolTranslationError::InvalidArgs(msg));
                 }
             }
         } else {
             match match_a11y_target(&req) {
                 Ok(Some(r)) => r,
                 Ok(None) => {
-                    return Err(ToolTranslationError::InvalidArgs(format!(
+                    let msg = format!(
                         "no GUI grounder configured and no exact A11y match for '{trimmed}'"
-                    )));
+                    );
+                    self.runtime.log_session(
+                        "WARN",
+                        "grounder.error",
+                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                    );
+                    return Err(ToolTranslationError::InvalidArgs(msg));
                 }
                 Err(GrounderError::PasswordTargetForbidden(lbl)) => {
-                    return Err(ToolTranslationError::SecurityBlocked(format!(
-                        "grounder refused password control '{lbl}'"
-                    )));
+                    let msg = format!("grounder refused password control '{lbl}'");
+                    self.runtime.log_session(
+                        "WARN",
+                        "grounder.error",
+                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                    );
+                    return Err(ToolTranslationError::SecurityBlocked(msg));
                 }
                 Err(GrounderError::NegationMismatch { target, matched }) => {
-                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                    let msg = format!(
                         "negation guard refused grounding '{target}' onto opposite control '{matched}'"
-                    )));
+                    );
+                    self.runtime.log_session(
+                        "WARN",
+                        "grounder.error",
+                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                    );
+                    return Err(ToolTranslationError::SecurityBlocked(msg));
                 }
                 Err(err) => {
-                    return Err(ToolTranslationError::InvalidArgs(format!(
-                        "A11y grounding failed for '{trimmed}': {err}"
-                    )));
+                    let msg = format!("A11y grounding failed for '{trimmed}': {err}");
+                    self.runtime.log_session(
+                        "WARN",
+                        "grounder.error",
+                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                    );
+                    return Err(ToolTranslationError::InvalidArgs(msg));
                 }
             }
         };
@@ -795,16 +875,16 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         obs: &DesktopObservationSnapshot,
     ) -> Result<(String, Value, Option<GuiGroundingResult>), ToolTranslationError> {
         if name == "click_target" {
-            let target = args
-                .get("target")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ToolTranslationError::InvalidArgs(
-                        "click_target requires non-empty target string".to_owned(),
-                    )
-                })?;
+            let target = extract_click_target_arg(args).ok_or_else(|| {
+                let msg = format!(
+                    "click_target requires non-empty target string (keys={:?})",
+                    args.as_object()
+                        .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                );
+                self.runtime.log_session("WARN", "grounder.error", &msg);
+                ToolTranslationError::InvalidArgs(msg)
+            })?;
             let grounded = self.ground_target_on_observation(target, obs).await?;
             let mut click_args = json!({
                 "x": grounded.normalized_x,
@@ -915,8 +995,60 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
 
     /// Executes one tool call with live [`ToolCancellationRegistry`] enforcement before execution
     /// and between `batch_actions` / compound sub-steps.
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// Guarantees every non-executed failure/block/preemption emits a structured `[live_tool.error]`
+    /// session log entry so no tool failure ever vanishes silently!
     pub async fn execute_tool_call_checked(
+        &self,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+        cancel_registry: Option<&ToolCancellationRegistry>,
+        enqueued_epoch: u64,
+    ) -> DesktopToolOutcome {
+        let outcome = self
+            .execute_tool_call_inner(call_id, name, args, cancel_registry, enqueued_epoch)
+            .await;
+        match &outcome.status {
+            DesktopToolStatus::Failed { reason } => {
+                self.runtime.log_session(
+                    "WARN",
+                    "live_tool.error",
+                    &format!(
+                        "id={call_id} tool={name} status=failed latency_ms={} reason=\"{reason}\"",
+                        outcome.latency_ms
+                    ),
+                );
+            }
+            DesktopToolStatus::BlockedBySafety { reason } => {
+                self.runtime.log_session(
+                    "WARN",
+                    "live_tool.error",
+                    &format!(
+                        "id={call_id} tool={name} status=blocked_by_safety latency_ms={} reason=\"{reason}\"",
+                        outcome.latency_ms
+                    ),
+                );
+            }
+            DesktopToolStatus::Preempted { reason } => {
+                self.runtime.log_session(
+                    "INFO",
+                    "live_tool.error",
+                    &format!(
+                        "id={call_id} tool={name} status=preempted latency_ms={} reason=\"{reason}\"",
+                        outcome.latency_ms
+                    ),
+                );
+            }
+            DesktopToolStatus::Executed
+            | DesktopToolStatus::Cancelled
+            | DesktopToolStatus::AwaitingApproval { .. } => {}
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_tool_call_inner(
         &self,
         call_id: &str,
         name: &str,
@@ -946,6 +1078,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     "reason": "Tool call was cancelled before execution"
                 }),
                 post_frame_jpeg: None,
+                post_live_stream_jpeg: None,
                 latency_ms: elapsed_ms(started),
             };
         }
@@ -967,6 +1100,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     "reason": reason
                 }),
                 post_frame_jpeg: None,
+                post_live_stream_jpeg: None,
                 latency_ms: elapsed_ms(started),
             };
         }
@@ -1002,6 +1136,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         step_label: label,
                         response_json: resp,
                         post_frame_jpeg: obs.masked_jpeg,
+                        post_live_stream_jpeg: obs.live_stream_jpeg,
                         latency_ms: elapsed_ms(started),
                     }
                 }
@@ -1014,6 +1149,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     step_label: label,
                     response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 },
             };
@@ -1045,6 +1181,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": "Cancelled while waiting"
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1064,6 +1201,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": "Preempted while waiting"
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1081,6 +1219,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         step_label: label,
                         response_json: resp,
                         post_frame_jpeg: obs.masked_jpeg,
+                        post_live_stream_jpeg: obs.live_stream_jpeg,
                         latency_ms: elapsed_ms(started),
                     }
                 }
@@ -1093,6 +1232,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     step_label: label,
                     response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 },
             };
@@ -1111,6 +1251,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     step_label: format!("Step {step_num}: Capture unavailable"),
                     response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1134,6 +1275,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     "reason": "Tool call was cancelled before execution"
                 }),
                 post_frame_jpeg: None,
+                post_live_stream_jpeg: None,
                 latency_ms: elapsed_ms(started),
             };
         }
@@ -1158,6 +1300,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     };
                 }
@@ -1175,6 +1318,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     };
                 }
@@ -1197,6 +1341,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1214,6 +1359,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1250,6 +1396,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     };
                 }
@@ -1295,6 +1442,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": full_reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1350,6 +1498,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1378,6 +1527,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1420,6 +1570,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "instruction": "Tell the user briefly that you are ready and ask them to click Allow on screen."
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1453,6 +1604,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1494,6 +1646,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": "Cancelled mid-execution"
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     };
                 }
@@ -1514,6 +1667,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": "Preempted by physical user input"
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     };
                 }
@@ -1546,6 +1700,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     };
                 }
@@ -1599,13 +1754,13 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             grounded_info.as_ref(),
         );
 
-        let (mut resp_json, post_jpeg) = match post_obs {
+        let (mut resp_json, post_jpeg, post_live_jpeg) = match post_obs {
             Ok(fresh) => {
                 let mut val = fresh.to_observation_json();
                 val["ok"] = json!(true);
                 val["step"] = json!(step_num);
                 val["summary"] = json!(plan.step_label);
-                (val, fresh.masked_jpeg)
+                (val, fresh.masked_jpeg, fresh.live_stream_jpeg)
             }
             Err(_) => (
                 json!({
@@ -1614,6 +1769,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     "summary": plan.step_label,
                     "active_window": obs.active_window,
                 }),
+                None,
                 None,
             ),
         };
@@ -1650,6 +1806,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             step_label: plan.step_label,
             response_json: resp_json,
             post_frame_jpeg: post_jpeg,
+            post_live_stream_jpeg: post_live_jpeg,
             latency_ms: elapsed_ms(started),
         }
     }
@@ -1678,6 +1835,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     "reason": "batch_actions requires steps array"
                 }),
                 post_frame_jpeg: None,
+                post_live_stream_jpeg: None,
                 latency_ms: elapsed_ms(started),
             };
         };
@@ -1699,6 +1857,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     "reason": reason
                 }),
                 post_frame_jpeg: None,
+                post_live_stream_jpeg: None,
                 latency_ms: elapsed_ms(started),
             };
         }
@@ -1729,6 +1888,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": "Batch cancelled between steps"
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1752,6 +1912,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1778,6 +1939,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             };
@@ -1819,6 +1981,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 };
             }
@@ -1879,14 +2042,14 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
         }
         let batch_label = format!("Step {step_num}: Completed {} actions", completed.len());
-        let (mut resp_json, post_jpeg) = match post_obs {
+        let (mut resp_json, post_jpeg, post_live_jpeg) = match post_obs {
             Ok(fresh) => {
                 let mut val = fresh.to_observation_json();
                 val["ok"] = json!(true);
                 val["step"] = json!(step_num);
                 val["summary"] = json!(batch_label);
                 val["completed_steps"] = json!(completed);
-                (val, fresh.masked_jpeg)
+                (val, fresh.masked_jpeg, fresh.live_stream_jpeg)
             }
             Err(_) => (
                 json!({
@@ -1895,6 +2058,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     "summary": batch_label,
                     "completed_steps": completed,
                 }),
+                None,
                 None,
             ),
         };
@@ -1920,6 +2084,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             step_label: batch_label,
             response_json: resp_json,
             post_frame_jpeg: post_jpeg,
+            post_live_stream_jpeg: post_live_jpeg,
             latency_ms: elapsed_ms(started),
         }
     }
@@ -1952,6 +2117,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     step_label: format!("Step {step_num}: Capture unavailable"),
                     response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 })
             })?;
@@ -1976,6 +2142,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                                 "reason": reason
                             }),
                             post_frame_jpeg: None,
+                            post_live_stream_jpeg: None,
                             latency_ms: elapsed_ms(started),
                         }
                     }
@@ -1992,6 +2159,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     },
                 })
@@ -2015,6 +2183,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                                 "reason": reason
                             }),
                             post_frame_jpeg: None,
+                            post_live_stream_jpeg: None,
                             latency_ms: elapsed_ms(started),
                         }
                     }
@@ -2031,6 +2200,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     },
                 })
@@ -2066,6 +2236,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     }));
                 }
@@ -2105,6 +2276,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": full_reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 }));
             }
@@ -2160,6 +2332,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 }));
             }
@@ -2187,6 +2360,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 }));
             }
@@ -2229,6 +2403,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "instruction": "Tell the user briefly that you are ready and ask them to click Allow on screen."
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 }));
             }
@@ -2261,6 +2436,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "reason": reason
                     }),
                     post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
                     latency_ms: elapsed_ms(started),
                 }));
             }
@@ -2297,6 +2473,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": "Batch cancelled mid-step"
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     }));
                 }
@@ -2317,6 +2494,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": "Preempted by physical user input"
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     }));
                 }
@@ -2348,6 +2526,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                             "reason": reason
                         }),
                         post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
                         latency_ms: elapsed_ms(started),
                     }));
                 }
@@ -2798,6 +2977,28 @@ struct TranslatedToolPlan {
     step_label: String,
     ops: Vec<ToolOp>,
     post_settle_ms: u64,
+}
+
+/// Extracts the semantic UI target description from `click_target` arguments, accepting
+/// canonical `"target"` as well as common model aliases (`"target_label"`, `"description"`,
+/// `"element"`, `"label"`, `"query"`).
+pub fn extract_click_target_arg(args: &Value) -> Option<&str> {
+    for key in [
+        "target",
+        "target_label",
+        "description",
+        "element",
+        "label",
+        "query",
+    ] {
+        if let Some(s) = args.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
 }
 
 /// Errors produced when grounding or translating a desktop tool call.

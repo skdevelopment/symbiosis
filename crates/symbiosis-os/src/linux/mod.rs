@@ -197,6 +197,13 @@ impl CaptureDriver for LinuxDesktopDriver {
             Self::X11(d) => d.capture_masked_jpeg().await,
         }
     }
+
+    async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        match self {
+            Self::Wayland(d) => d.capture_live_stream_jpeg().await,
+            Self::X11(d) => d.capture_live_stream_jpeg().await,
+        }
+    }
 }
 
 #[async_trait]

@@ -149,11 +149,20 @@ pub enum OsError {
 pub trait CaptureDriver: Send + Sync {
     async fn capture_frame(&self) -> Result<CapturedFrame, OsError>;
 
-    /// Captures a password- and vault-blacked-out JPEG screenshot for multimodal planners.
+    /// Captures a crisp password- and vault-blacked-out JPEG screenshot (`<= 1920px` Q75)
+    /// for pixel-accurate GUI grounding (`GuiGrounder`) and REST vision planners.
     ///
     /// Drivers that do not support screenshot encoding default to `Ok(None)`.
     async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
         Ok(None)
+    }
+
+    /// Captures a compact password- and vault-blacked-out JPEG screenshot (`<= 1024px` Q65)
+    /// optimized for full-duplex WebSocket streaming (`Gemini Live` `realtimeInput.video`),
+    /// avoiding oversized WS frames while [`Self::capture_masked_jpeg`] keeps full `1920px`
+    /// clarity for `GuiGrounder`.
+    async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        self.capture_masked_jpeg().await
     }
 }
 
@@ -234,6 +243,10 @@ impl CaptureDriver for NativeDesktopDriver {
 
     async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
         self.inner.capture_masked_jpeg().await
+    }
+
+    async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        self.inner.capture_live_stream_jpeg().await
     }
 }
 

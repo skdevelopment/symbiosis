@@ -64,9 +64,10 @@ pub use live_tools::{
     DEFAULT_FAST_VISION_MAX_STEPS, DesktopObservationSnapshot, DesktopToolExecutor,
     DesktopToolOutcome, DesktopToolStatus, FAST_VISION_SYSTEM_INSTRUCTION, FastVisionLoopOutcome,
     ToolCancellationRegistry, ToolTranslationError, UiElementSummary, VisibleWindowSummary,
-    capture_desktop_observation, desktop_pixel_to_normalized, extract_jpeg_dimensions,
-    fast_vision_tool_declarations, normalize_key_chord_array, normalized_to_desktop_pixel,
-    normalized_to_pixel, pixel_to_normalized, run_fast_gemini_vision_loop, validate_http_url,
+    capture_desktop_observation, capture_desktop_observation_for_live_stream,
+    desktop_pixel_to_normalized, extract_jpeg_dimensions, fast_vision_tool_declarations,
+    normalize_key_chord_array, normalized_to_desktop_pixel, normalized_to_pixel,
+    pixel_to_normalized, run_fast_gemini_vision_loop, validate_http_url,
 };
 pub use live_wiring::{
     BrokerLiveExecutionHook, LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind,

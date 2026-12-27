@@ -198,15 +198,17 @@ export function LargeModeView({
     ? { label: "Stopped", dot: "#F43F5E", variant: "destructive" as const }
     : isErrorState
       ? { label: "Voice Error", dot: "#F43F5E", variant: "destructive" as const }
-      : effectiveSpeaking
-        ? { label: "Speaking", dot: "var(--lg-accent)", variant: "default" as const }
-        : pipelineState === "acting"
-          ? { label: "Acting", dot: "#34D399", variant: "default" as const }
-          : pipelineState === "hearing"
-            ? { label: "Hearing", dot: "var(--lg-accent)", variant: "default" as const }
-            : effectiveListening
-              ? { label: "Listening", dot: "var(--lg-accent)", variant: "default" as const }
-              : { label: "Ready", dot: "#34D399", variant: "secondary" as const };
+      : pipelineState === "reconnecting"
+        ? { label: "Reconnecting", dot: "#F59E0B", variant: "secondary" as const }
+        : effectiveSpeaking
+          ? { label: "Speaking", dot: "var(--lg-accent)", variant: "default" as const }
+          : pipelineState === "acting"
+            ? { label: "Acting", dot: "#34D399", variant: "default" as const }
+            : pipelineState === "hearing"
+              ? { label: "Hearing", dot: "var(--lg-accent)", variant: "default" as const }
+              : effectiveListening
+                ? { label: "Listening", dot: "var(--lg-accent)", variant: "default" as const }
+                : { label: "Ready", dot: "#34D399", variant: "secondary" as const };
 
   const activeErrorMessage = commandError || voiceState.voice_error || statusBannerError;
 

@@ -696,9 +696,10 @@ describe("VoicePanel Engine Switcher, Trigger Modes & Dynamic Island Talk UX", (
     const sse = parseSseBuffer(
       'data: {"stream_event":"voice_state","state":"hearing","detail":"Hearing: open Thunderbird","timestamp_ms":100}\n\n' +
         'data: {"stream_event":"assistant_transcript","text":"Opening Thunderbird.","is_final":true,"timestamp_ms":120}\n\n' +
+        'data: {"stream_event":"voice_state","state":"reconnecting","detail":"Reconnecting voice (1/3)…","timestamp_ms":130}\n\n' +
         'data: {"stream_event":"voice_state","state":"error","detail":"WS 1008","error":"Gemini Live WebSocket closed (1008)","timestamp_ms":140}\n\n'
     );
-    expect(sse.events).toHaveLength(3);
+    expect(sse.events).toHaveLength(4);
     expect(sse.events[0]).toMatchObject({
       stream_event: "voice_state",
       state: "hearing",
@@ -710,6 +711,11 @@ describe("VoicePanel Engine Switcher, Trigger Modes & Dynamic Island Talk UX", (
       is_final: true,
     });
     expect(sse.events[2]).toMatchObject({
+      stream_event: "voice_state",
+      state: "reconnecting",
+      detail: "Reconnecting voice (1/3)…",
+    });
+    expect(sse.events[3]).toMatchObject({
       stream_event: "voice_state",
       state: "error",
       error: "Gemini Live WebSocket closed (1008)",

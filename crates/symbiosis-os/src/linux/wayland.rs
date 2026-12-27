@@ -1136,13 +1136,23 @@ struct CachedWaylandCapture {
     open_windows: Vec<String>,
 }
 
-/// Maximum width (px) of JPEG screenshots sent to multimodal planners (`1920px` keeps
-/// ultrawide `3440x1440` sidebars like Orca's left panel crisp and readable while encoding fast).
+/// Maximum width (px) of JPEG screenshots sent to multimodal planners and `GuiGrounder`
+/// (`1920px` keeps ultrawide `3440x1440` sidebars like Orca's left panel crisp and readable).
 const PLANNER_JPEG_MAX_WIDTH: u32 = 1920;
-/// JPEG quality (10..=100) for planner screenshots.
+/// JPEG quality (10..=100) for planner and `GuiGrounder` screenshots.
 const PLANNER_JPEG_QUALITY: u8 = 75;
+/// Compact maximum width (px) for Gemini Live `realtimeInput.video` streaming (`<= 1024px`
+/// cuts WebSocket frame bytes by ~65% and prevents oversized-frame WS `1011` errors while
+/// `GuiGrounder` still receives the razor-sharp `1920px` Q75 frame).
+const LIVE_STREAM_JPEG_MAX_WIDTH: u32 = 1024;
+/// Compact JPEG quality for Gemini Live `realtimeInput.video` frames.
+const LIVE_STREAM_JPEG_QUALITY: u8 = 65;
 /// Reuse window for raw frame + AT-SPI2 controls within a single turn (invalidated on any OS input).
 const CAPTURE_CACHE_TTL: Duration = Duration::from_millis(1_500);
+/// Maximum bounded wait for a cold-launched application window to map & focus on Hyprland.
+const HYPRLAND_COLD_LAUNCH_TIMEOUT: Duration = Duration::from_millis(1_200);
+/// Poll interval while waiting for a cold-launched window to appear on Hyprland.
+const HYPRLAND_COLD_LAUNCH_POLL_MS: u64 = 40;
 
 /// Per-output geometry tracked via `wl_output` + `zxdg_output_v1`.
 #[derive(Debug, Default, Clone)]
@@ -3700,8 +3710,24 @@ impl CaptureDriver for WaylandDesktopDriver {
     }
 
     async fn capture_masked_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        self.encode_cached_or_fresh_jpeg(PLANNER_JPEG_MAX_WIDTH, PLANNER_JPEG_QUALITY)
+            .await
+    }
+
+    async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
+        self.encode_cached_or_fresh_jpeg(LIVE_STREAM_JPEG_MAX_WIDTH, LIVE_STREAM_JPEG_QUALITY)
+            .await
+    }
+}
+
+impl WaylandDesktopDriver {
+    async fn encode_cached_or_fresh_jpeg(
+        &self,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
         // Reuse the freshly captured masked raw frame from `capture_frame()` within the same turn
-        // so we never pay for a second screencopy + AT-SPI2 walk right before calling the planner.
+        // so we never pay for a second screencopy + AT-SPI2 walk.
         let cached_raw = {
             let guard = self
                 .last_raw_capture
@@ -3718,21 +3744,15 @@ impl CaptureDriver for WaylandDesktopDriver {
         };
         let jpeg = tokio::task::spawn_blocking(move || {
             if raw.is_rgb3 {
-                encode_rgb_to_jpeg_scaled(
-                    &raw.pixels,
-                    raw.width,
-                    raw.height,
-                    PLANNER_JPEG_MAX_WIDTH,
-                    PLANNER_JPEG_QUALITY,
-                )
+                encode_rgb_to_jpeg_scaled(&raw.pixels, raw.width, raw.height, max_width, quality)
             } else {
                 encode_bgra_to_jpeg_scaled(
                     &raw.pixels,
                     raw.width,
                     raw.height,
                     raw.stride,
-                    PLANNER_JPEG_MAX_WIDTH,
-                    PLANNER_JPEG_QUALITY,
+                    max_width,
+                    quality,
                 )
             }
         })
@@ -4042,16 +4062,39 @@ impl InputDriver for WaylandDesktopDriver {
             ActionKind::FocusWindow => self.focus_window(action).await,
             ActionKind::LaunchApp => {
                 let target = crate::app_launch::extract_safe_launch_target(action)?;
-                // If an app window is already open on Hyprland/Sway, focus it first;
-                // otherwise safely launch it via XDG .desktop / gtk-launch / verified PATH binary.
+                // If an app window is already open on Hyprland/Sway, focus it first (< 60 ms);
+                // otherwise safely cold-launch via XDG .desktop / gtk-launch / verified PATH binary
+                // and wait up to ~1200 ms (40 ms steps) for the new window to appear & focus!
                 if matches!(target, crate::app_launch::SafeLaunchTarget::App(_))
                     && self.focus_window(action).await.is_ok()
                 {
                     return Ok(());
                 }
-                tokio::task::spawn_blocking(move || crate::app_launch::launch_linux_target(&target))
-                    .await
-                    .map_err(|e| OsError::Driver(format!("LaunchApp task panicked: {e}")))?
+                let is_hyprland = self.compositor == WaylandCompositor::Hyprland;
+                let launched_app = match &target {
+                    crate::app_launch::SafeLaunchTarget::App(name) => Some(name.clone()),
+                    crate::app_launch::SafeLaunchTarget::HttpUrl(_) => None,
+                };
+                let launch_res = tokio::task::spawn_blocking(move || {
+                    let prev_addr = if is_hyprland {
+                        hyprland_active_window_address()
+                    } else {
+                        None
+                    };
+                    crate::app_launch::launch_linux_target(&target)?;
+                    if is_hyprland && let Some(ref app_name) = launched_app {
+                        wait_for_hyprland_cold_launch_ready(
+                            app_name,
+                            prev_addr.as_deref(),
+                            HYPRLAND_COLD_LAUNCH_TIMEOUT,
+                        );
+                    }
+                    Ok::<(), OsError>(())
+                })
+                .await
+                .map_err(|e| OsError::Driver(format!("LaunchApp task panicked: {e}")))?;
+                self.invalidate_capture_cache();
+                launch_res
             }
             ActionKind::Observe => Ok(()),
             other => Err(OsError::Unsupported(format!(
@@ -4286,6 +4329,103 @@ fn wait_for_hyprland_focus_address(target_addr: &str, timeout: Duration) {
             return;
         };
         std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+fn hyprland_active_window_address() -> Option<String> {
+    let raw = hyprland_ipc_request("j/activewindow")?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get("address")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn hyprland_active_window_matches_app(active_json: &str, app_name: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(active_json) else {
+        return false;
+    };
+    let needle = normalize_hypr_match_token(app_name);
+    if needle.is_empty() {
+        return false;
+    }
+    let class = val
+        .get("class")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let initial_class = val
+        .get("initialClass")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let title = val
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let class_norm = normalize_hypr_match_token(class);
+    let class_tail = class
+        .rsplit('.')
+        .next()
+        .map(normalize_hypr_match_token)
+        .unwrap_or_default();
+    let initial_norm = normalize_hypr_match_token(initial_class);
+    let title_norm = normalize_hypr_match_token(title);
+
+    class_norm == needle
+        || class_tail == needle
+        || initial_norm == needle
+        || class_norm.contains(&needle)
+        || initial_norm.contains(&needle)
+        || title_norm.contains(&needle)
+}
+
+/// Polls Hyprland `j/activewindow` (and `j/clients` if the window mapped without auto-focusing)
+/// in `40 ms` increments up to `timeout` after a cold launch, returning immediately the moment
+/// the newly launched app appears and focuses.
+fn wait_for_hyprland_cold_launch_ready(
+    app_name: &str,
+    prev_active_addr: Option<&str>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(active_raw) = hyprland_ipc_request("j/activewindow") {
+            if hyprland_active_window_matches_app(&active_raw, app_name) {
+                return;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&active_raw)
+                && let Some(addr) = val
+                    .get("address")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && prev_active_addr.is_some_and(|prev| !prev.eq_ignore_ascii_case(addr))
+            {
+                let class_lower = val
+                    .get("class")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !class_lower.contains("symbiosis") && !class_lower.is_empty() {
+                    return;
+                }
+            }
+        }
+
+        if let Some(clients_raw) = hyprland_ipc_request("j/clients")
+            && let Some(addr) = match_hyprland_client_address_from_json(&clients_raw, app_name)
+        {
+            if hyprland_dispatch_focus_address(&addr) {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                wait_for_hyprland_focus_address(&addr, rem.min(Duration::from_millis(200)));
+            }
+            return;
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        std::thread::sleep(remaining.min(Duration::from_millis(HYPRLAND_COLD_LAUNCH_POLL_MS)));
     }
 }
 
@@ -4561,5 +4701,42 @@ mod tests {
                 height: 1440
             })
         );
+    }
+
+    #[test]
+    fn cold_launch_active_window_matcher_and_compact_live_stream_jpeg_bounds() {
+        let tb_active = r#"{"address":"0x123","class":"org.mozilla.Thunderbird","initialClass":"thunderbird","title":"Inbox - Mozilla Thunderbird"}"#;
+        let symb_active = r#"{"address":"0x456","class":"symbiosis-desktop","initialClass":"symbiosis-desktop","title":"Symbiosis"}"#;
+
+        assert!(hyprland_active_window_matches_app(tb_active, "Thunderbird"));
+        assert!(hyprland_active_window_matches_app(
+            tb_active,
+            "org.mozilla.Thunderbird"
+        ));
+        assert!(!hyprland_active_window_matches_app(
+            symb_active,
+            "Thunderbird"
+        ));
+
+        let rgb = vec![96u8; 1920 * 1080 * 3];
+        let full = encode_rgb_to_jpeg_scaled(
+            &rgb,
+            1920,
+            1080,
+            PLANNER_JPEG_MAX_WIDTH,
+            PLANNER_JPEG_QUALITY,
+        )
+        .expect("full jpeg");
+        let compact = encode_rgb_to_jpeg_scaled(
+            &rgb,
+            1920,
+            1080,
+            LIVE_STREAM_JPEG_MAX_WIDTH,
+            LIVE_STREAM_JPEG_QUALITY,
+        )
+        .expect("compact jpeg");
+        assert!(compact.len() < full.len());
+        assert_eq!(LIVE_STREAM_JPEG_MAX_WIDTH, 1024);
+        assert_eq!(PLANNER_JPEG_MAX_WIDTH, 1920);
     }
 }

@@ -412,7 +412,120 @@ pub struct ResumptionCheckpoint {
     pub time_left_ms: Option<u64>,
 }
 
+/// Classification of a Gemini Live WebSocket error or close event for automatic reconnection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiWsCloseDisposition {
+    /// Permanent auth / policy / setup configuration failure (`401`, `403`, `1008`, etc.) —
+    /// surface immediately to the user and NEVER loop retries.
+    FatalAuthOrPolicy,
+    /// Transient server/network fault (`1011`, `1006`, `1012`, `1013`, `1001`, EOF, or a
+    /// mid-session `1007 CONTENT_TYPE_AUDIO` server bug after `setupComplete`) — eligible for
+    /// bounded automatic reconnection with `sessionResumption`.
+    TransientReconnect {
+        /// True when the fault was `1011` or mid-session `1007 CONTENT_TYPE_AUDIO` (triggers
+        /// conservative setup fallback on retry #2 if repeated).
+        triggers_conservative_fallback: bool,
+    },
+}
+
+/// Extracts a WebSocket close code formatted as `(<code:u16>)` from an error message.
+pub fn extract_ws_close_code(message: &str) -> Option<u16> {
+    let bytes = message.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'('
+            && i + 5 < bytes.len()
+            && bytes[i + 5] == b')'
+            && bytes[i + 1..i + 5].iter().all(u8::is_ascii_digit)
+            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 5])
+            && let Ok(code) = s.parse::<u16>()
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Classifies a Gemini Live WebSocket error / close into [`GeminiWsCloseDisposition`].
+pub fn classify_gemini_ws_error(
+    code: Option<u16>,
+    message: &str,
+    after_setup_complete: bool,
+) -> GeminiWsCloseDisposition {
+    let effective_code = code.or_else(|| extract_ws_close_code(message));
+    let lower = message.to_ascii_lowercase();
+
+    // Hard auth / quota / permission failures are NEVER retried.
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthenticated")
+        || lower.contains("permission_denied")
+        || lower.contains("permission denied")
+        || lower.contains("api key not valid")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("quota exceeded")
+        || lower.contains("billing")
+    {
+        return GeminiWsCloseDisposition::FatalAuthOrPolicy;
+    }
+
+    match effective_code {
+        Some(1008) => GeminiWsCloseDisposition::FatalAuthOrPolicy,
+        Some(1011) => GeminiWsCloseDisposition::TransientReconnect {
+            triggers_conservative_fallback: true,
+        },
+        Some(1006 | 1012 | 1013 | 1001) => GeminiWsCloseDisposition::TransientReconnect {
+            triggers_conservative_fallback: false,
+        },
+        Some(1007) => {
+            // A 1007 *mid-session* (after setupComplete + audio already accepted, e.g. Google's
+            // known `CONTENT_TYPE_AUDIO is not supported for this model configuration` native-audio
+            // transition bug) is recoverable via fresh/conservative reconnect. Startup 1007 is fatal.
+            if after_setup_complete
+                && (lower.contains("content_type_audio")
+                    || lower.contains("not supported for this model"))
+            {
+                GeminiWsCloseDisposition::TransientReconnect {
+                    triggers_conservative_fallback: true,
+                }
+            } else {
+                GeminiWsCloseDisposition::FatalAuthOrPolicy
+            }
+        }
+        _ => {
+            if lower.contains("internal error") {
+                GeminiWsCloseDisposition::TransientReconnect {
+                    triggers_conservative_fallback: true,
+                }
+            } else if after_setup_complete
+                || lower.contains("reset by peer")
+                || lower.contains("connection reset")
+                || lower.contains("broken pipe")
+                || lower.contains("eof")
+                || lower.contains("closed")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+            {
+                GeminiWsCloseDisposition::TransientReconnect {
+                    triggers_conservative_fallback: false,
+                }
+            } else {
+                GeminiWsCloseDisposition::FatalAuthOrPolicy
+            }
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_reconnect_backoff_ms() -> Vec<u64> {
+    vec![300, 900, 2_000]
+}
+
 /// Configuration for [`GeminiLiveTransport`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct GeminiLiveConfig {
     /// Gemini Live `BidiGenerateContent` WebSocket URL (`wss://...` or loopback `ws://127.0.0.1:...`).
@@ -428,10 +541,20 @@ pub struct GeminiLiveConfig {
     /// Optional system instruction text.
     #[zeroize(skip)]
     pub system_instruction: Option<String>,
-    /// Optional previous session resumption handle for seamless reconnect after `goAway`.
+    /// Whether to include `"sessionResumption": {}` (or `{"handle": ...}`) in `setup`
+    /// (default `true`; gracefully disabled if a server rejects `sessionResumption`).
+    #[serde(default = "default_true")]
+    #[zeroize(skip)]
+    pub enable_session_resumption: bool,
+    /// Optional previous session resumption handle for seamless reconnect after `goAway` / `1011`.
     #[zeroize(skip)]
     pub resumption_handle: Option<String>,
-    /// Response modalities requested in `generationConfig` (default `["AUDIO"]`).
+    /// Bounded exponential backoff schedule in milliseconds for automatic reconnect on transient
+    /// closes (`1011`, `1006`, `1012`, `1013`, EOF; default `[300, 900, 2000]`).
+    #[serde(default = "default_reconnect_backoff_ms")]
+    #[zeroize(skip)]
+    pub reconnect_backoff_ms: Vec<u64>,
+    /// Response modalities requested in `generationConfig` (strictly `["AUDIO"]` for native-audio models).
     #[zeroize(skip)]
     pub response_modalities: Vec<String>,
     /// Minimum interval between uploaded video/screen frames (`1000 ms` = `1 FPS` default).
@@ -469,15 +592,18 @@ pub struct GeminiLiveConfig {
 
 impl GeminiLiveConfig {
     /// Creates a Gemini Live configuration targeting `url` and `model` with `16 kHz` audio,
-    /// `1 FPS` video upload, `START_OF_ACTIVITY_INTERRUPTS` barge-in, and server automatic VAD
-    /// disabled so local VAD / PTT can send manual activity signals without `1007` collisions.
+    /// `1 FPS` video upload, `START_OF_ACTIVITY_INTERRUPTS` barge-in, `sessionResumption: {}`,
+    /// and server automatic VAD disabled so local VAD / PTT can send manual activity signals
+    /// without `1007` collisions.
     pub fn new(url: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             url: url.into(),
             api_key: None,
             model: model.into(),
             system_instruction: None,
+            enable_session_resumption: true,
             resumption_handle: None,
+            reconnect_backoff_ms: default_reconnect_backoff_ms(),
             response_modalities: vec!["AUDIO".to_owned()],
             video_frame_interval_ms: 1_000,
             input_sample_rate: SAMPLE_RATE_16K,
@@ -487,6 +613,20 @@ impl GeminiLiveConfig {
             thinking_budget: None,
             tools: Vec::new(),
         }
+    }
+
+    /// Enables or disables `"sessionResumption"` in `BidiGenerateContentSetup`.
+    #[must_use]
+    pub const fn with_session_resumption(mut self, enabled: bool) -> Self {
+        self.enable_session_resumption = enabled;
+        self
+    }
+
+    /// Overrides the automatic reconnect backoff schedule in milliseconds.
+    #[must_use]
+    pub fn with_reconnect_backoff_ms(mut self, schedule_ms: Vec<u64>) -> Self {
+        self.reconnect_backoff_ms = schedule_ms;
+        self
     }
 
     /// Sets the Gemini API key delivered via the `x-goog-api-key` HTTP upgrade header.
@@ -544,14 +684,20 @@ impl GeminiLiveConfig {
     }
 
     /// Builds the exact `BidiGenerateContent` `setup` JSON envelope sent upon connection.
+    ///
+    /// Enforces `responseModalities: ["AUDIO"]` strictly for native-audio models (never `["AUDIO", "TEXT"]`
+    /// and never omitted, preventing `1007 CONTENT_TYPE_AUDIO` rejections).
     pub fn build_setup_payload(&self) -> Value {
-        let mut resumption = json!({});
-        if let Some(ref handle) = self.resumption_handle {
-            resumption["handle"] = json!(handle);
-        }
+        let effective_modalities: Vec<String> = if self.response_modalities.is_empty()
+            || self.model.to_ascii_lowercase().contains("native-audio")
+        {
+            vec!["AUDIO".to_owned()]
+        } else {
+            self.response_modalities.clone()
+        };
 
         let mut gen_config = json!({
-            "responseModalities": self.response_modalities,
+            "responseModalities": effective_modalities,
         });
         if let Some(budget) = self.thinking_budget {
             gen_config["thinkingConfig"] = json!({
@@ -582,8 +728,17 @@ impl GeminiLiveConfig {
                 "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
                 "automaticActivityDetection": aad
             },
-            "sessionResumption": resumption,
         });
+
+        if self.enable_session_resumption {
+            let mut resumption = json!({});
+            if let Some(ref handle) = self.resumption_handle
+                && !handle.trim().is_empty()
+            {
+                resumption["handle"] = json!(handle);
+            }
+            setup["sessionResumption"] = resumption;
+        }
 
         if let Some(ref sys) = self.system_instruction {
             setup["systemInstruction"] = json!({
@@ -627,10 +782,19 @@ impl GeminiLiveConfig {
 pub(crate) struct GeminiLiveWriter {
     config: GeminiLiveConfig,
     ws_sink: WsSink,
+    last_outbound: &'static str,
 }
 
 impl GeminiLiveWriter {
+    pub(crate) const fn last_outbound(&self) -> &'static str {
+        self.last_outbound
+    }
+
     pub(crate) async fn send_audio(&mut self, pcm_frame: &[f32]) -> Result<(), AudioError> {
+        if pcm_frame.is_empty() {
+            return Ok(());
+        }
+        self.last_outbound = "audio";
         let pcm16 = f32_to_pcm16(pcm_frame);
         let b64 = BASE64_STANDARD.encode(pcm16_to_le_bytes(&pcm16));
         let payload = json!({
@@ -649,6 +813,10 @@ impl GeminiLiveWriter {
         mime_type: &str,
         image_bytes: &[u8],
     ) -> Result<(), AudioError> {
+        if image_bytes.is_empty() {
+            return Ok(());
+        }
+        self.last_outbound = "video";
         let b64 = BASE64_STANDARD.encode(image_bytes);
         let payload = json!({
             "realtimeInput": {
@@ -665,21 +833,25 @@ impl GeminiLiveWriter {
         &mut self,
         responses: &[ToolCallResponse],
     ) -> Result<(), AudioError> {
+        self.last_outbound = "tool_response";
         let payload = build_tool_response_payload(responses);
         self.send_json(&payload).await
     }
 
     pub(crate) async fn send_activity_start(&mut self) -> Result<(), AudioError> {
+        self.last_outbound = "activity_start";
         self.send_json(&json!({ "realtimeInput": { "activityStart": {} } }))
             .await
     }
 
     pub(crate) async fn send_activity_end(&mut self) -> Result<(), AudioError> {
+        self.last_outbound = "activity_end";
         self.send_json(&json!({ "realtimeInput": { "activityEnd": {} } }))
             .await
     }
 
     pub(crate) async fn send_client_text(&mut self, text: &str) -> Result<(), AudioError> {
+        self.last_outbound = "client_content";
         self.send_json(&json!({
             "clientContent": {
                 "turns": [{
@@ -731,6 +903,18 @@ pub(crate) struct GeminiLiveReader {
 }
 
 impl GeminiLiveReader {
+    /// Returns any additional `ToolCall` IDs already decoded in `pending_events` from the
+    /// same WebSocket frame so the pump can pause `realtimeInput` for ALL calls atomically.
+    pub(crate) fn pending_tool_call_ids(&self) -> Vec<String> {
+        self.pending_events
+            .iter()
+            .filter_map(|ev| match ev {
+                RealtimeEvent::ToolCall { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) async fn next_inbound(&mut self) -> Result<RealtimeInbound, AudioError> {
         if let Some(queued) = self.pending_events.pop_front() {
             return Ok(RealtimeInbound::Event(queued));
@@ -756,7 +940,9 @@ impl GeminiLiveReader {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeInbound::Event(RealtimeEvent::Error {
-                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                                message: format!(
+                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
+                                ),
                             }));
                         }
                     }
@@ -894,6 +1080,7 @@ impl GeminiLiveTransport {
         let writer = GeminiLiveWriter {
             config: self.config,
             ws_sink: self.ws_sink,
+            last_outbound: "setup",
         };
         let reader = GeminiLiveReader {
             ws_stream: self.ws_stream,
@@ -1083,7 +1270,9 @@ impl GeminiLiveTransport {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeEvent::Error {
-                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                                message: format!(
+                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
+                                ),
                             });
                         }
                     }
@@ -1578,7 +1767,9 @@ impl OpenAiRealtimeReader {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeInbound::Event(RealtimeEvent::Error {
-                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                                message: format!(
+                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
+                                ),
                             }));
                         }
                     }
@@ -1859,7 +2050,9 @@ impl OpenAiRealtimeTransport {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeEvent::Error {
-                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                                message: format!(
+                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
+                                ),
                             });
                         }
                     }

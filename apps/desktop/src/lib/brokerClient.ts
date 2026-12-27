@@ -289,6 +289,7 @@ function adaptBrokerVoiceStatus(raw: Record<string, unknown>): VoiceBridgeState 
     voiceStateRaw === "thinking" ||
     voiceStateRaw === "acting" ||
     voiceStateRaw === "speaking" ||
+    voiceStateRaw === "reconnecting" ||
     voiceStateRaw === "error"
       ? voiceStateRaw
       : "idle";

@@ -22,8 +22,9 @@ use crate::capture::{
 use crate::emergency_stop::{TripleClapConfig, TripleClapDetector};
 use crate::live_mic::{DEFAULT_WAVEFORM_INTERVAL_MS, WAVEFORM_BAR_COUNT, WaveformMeter};
 use crate::realtime::{
-    GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig, OpenAiRealtimeTransport,
-    RealtimeEvent, RealtimeInbound, ToolCallResponse,
+    GeminiLiveConfig, GeminiLiveTransport, GeminiWsCloseDisposition, OpenAiRealtimeConfig,
+    OpenAiRealtimeTransport, RealtimeEvent, RealtimeInbound, ToolCallResponse,
+    classify_gemini_ws_error, extract_ws_close_code,
 };
 use crate::resample::{ResampleQuality, Resampler};
 use crate::speculative::{BargeInDecision, BargeInFilter, SpeculativeStt, WhisperArtefactFilter};
@@ -48,6 +49,9 @@ pub enum ListeningTrigger {
     HandsFreeVad,
 }
 
+/// Healthy uptime threshold (`15 s`) after which consecutive WebSocket reconnect counters reset.
+const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(15);
+
 /// High-level lifecycle state of [`LiveVoiceController`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +61,7 @@ pub enum VoiceControllerState {
     Listening,
     Transcribing,
     Speaking,
+    Reconnecting,
     Error,
 }
 
@@ -103,6 +108,23 @@ pub enum VoiceEvent {
     },
     /// Cloud Live transport cancelled one or more pending tool calls (e.g. user barged in).
     ToolCallCancelled { ids: Vec<String> },
+    /// Underlying cloud Live WebSocket closed or errored (always logged with code, reason,
+    /// and last outbound frame kind so no failure vanishes silently).
+    WebSocketClosed {
+        code: Option<u16>,
+        reason: String,
+        last_outbound: String,
+    },
+    /// Automatic background reconnection attempt for a transient Gemini Live disconnect
+    /// (`goAway`, `1011`, `1006`, `1012`, `1013`, EOF, or mid-session `1007 CONTENT_TYPE_AUDIO`).
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        backoff_ms: u64,
+        reason: String,
+        resumed_with_handle: bool,
+        conservative_fallback: bool,
+    },
     /// Actionable voice / cloud WebSocket error surfaced immediately to UI & `/v1/voice/status`.
     Error { message: String },
     /// Active voice mode hot-swapped cleanly at runtime.
@@ -233,6 +255,7 @@ pub struct LiveVoiceController {
     ptt_pressed: bool,
     speaking: Arc<AtomicBool>,
     tool_call_paused: Arc<AtomicBool>,
+    gemini_non_blocking_active: Arc<AtomicBool>,
     generation_counter: Arc<AtomicU64>,
 
     // Active cloud full-duplex transport (torn down cleanly on set_mode / shutdown / Drop)
@@ -285,6 +308,7 @@ impl LiveVoiceController {
             ptt_pressed: false,
             speaking: Arc::new(AtomicBool::new(false)),
             tool_call_paused: Arc::new(AtomicBool::new(false)),
+            gemini_non_blocking_active: Arc::new(AtomicBool::new(false)),
             generation_counter: Arc::new(AtomicU64::new(0)),
             active_cloud: None,
             config,
@@ -368,11 +392,13 @@ impl LiveVoiceController {
     /// Returns `true` when the active Gemini Live transport negotiated `NON_BLOCKING` desktop tools.
     pub fn gemini_non_blocking_tools_active(&self) -> bool {
         self.gemini_desktop_tools_active()
-            && self
-                .config
-                .gemini_live
-                .as_ref()
-                .is_some_and(|cfg| cfg.non_blocking_tools)
+            && self.gemini_non_blocking_active.load(Ordering::Acquire)
+    }
+
+    /// Returns a shared atomic handle updated live whenever Gemini Live negotiates or falls
+    /// back between `NON_BLOCKING` and conservative `BLOCKING` desktop tool declarations.
+    pub fn gemini_non_blocking_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.gemini_non_blocking_active)
     }
 
     /// Updates the trigger mode (`PushToTalk` vs `HandsFreeVad`).
@@ -547,24 +573,10 @@ impl LiveVoiceController {
                 let mut cfg = self.config.gemini_live.clone().ok_or_else(|| {
                     AudioError::InvalidConfig("GeminiLive config missing".to_owned())
                 })?;
-                let mut transport = GeminiLiveTransport::connect(cfg.clone()).await?;
-                if let Err(setup_err) = transport.verify_setup(Duration::from_secs(5)).await {
-                    // Graceful compatibility fallback: if the preview endpoint rejects
-                    // `NON_BLOCKING` or `thinkingConfig`, retry once with standard setup.
-                    if cfg.non_blocking_tools || cfg.thinking_budget.is_some() {
-                        tracing::warn!(
-                            error = %setup_err,
-                            "Gemini Live setup rejected NON_BLOCKING/thinkingConfig; retrying with standard blocking setup"
-                        );
-                        cfg.non_blocking_tools = false;
-                        cfg.thinking_budget = None;
-                        self.config.gemini_live = Some(cfg.clone());
-                        transport = GeminiLiveTransport::connect(cfg.clone()).await?;
-                        transport.verify_setup(Duration::from_secs(5)).await?;
-                    } else {
-                        return Err(setup_err);
-                    }
-                }
+                let transport = connect_gemini_live_verified(&mut cfg).await?;
+                self.config.gemini_live = Some(cfg.clone());
+                self.gemini_non_blocking_active
+                    .store(cfg.non_blocking_tools, Ordering::Release);
                 self.active_cloud = Some(self.spawn_gemini_pump(transport, cfg));
                 self.mode = VoiceMode::GeminiLive;
                 if emit_mode_event {
@@ -1053,6 +1065,7 @@ impl LiveVoiceController {
         let events_tx = self.events_tx.clone();
         let speaking = Arc::clone(&self.speaking);
         let tool_call_paused = Arc::clone(&self.tool_call_paused);
+        let gemini_non_blocking_active = Arc::clone(&self.gemini_non_blocking_active);
         let gen_counter = Arc::clone(&self.generation_counter);
 
         let task = tokio::spawn(async move {
@@ -1060,14 +1073,40 @@ impl LiveVoiceController {
             let mut in_flight_tool_ids: HashSet<String> = HashSet::new();
             tool_call_paused.store(false, Ordering::Release);
             let (mut writer, mut reader) = transport.into_split();
+            let mut current_cfg = base_config;
+            let mut connected_at = Instant::now();
+            let mut consecutive_retries: u32 = 0;
+            let mut consecutive_1011_count: u32 = 0;
+            let backoff_schedule: Vec<u64> = if current_cfg.reconnect_backoff_ms.is_empty() {
+                vec![300, 900, 2_000]
+            } else {
+                current_cfg.reconnect_backoff_ms.clone()
+            };
+            let max_retries = u32::try_from(backoff_schedule.len()).unwrap_or(3).max(1);
+
             loop {
-                tokio::select! {
+                enum DisconnectTrigger {
+                    GoAway {
+                        handle: Option<String>,
+                        reason: String,
+                    },
+                    Fault {
+                        code: Option<u16>,
+                        reason: String,
+                        last_outbound: String,
+                    },
+                    CleanStop,
+                }
+
+                let trigger: DisconnectTrigger = tokio::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             tool_call_paused.store(false, Ordering::Release);
                             let _ = writer.close().await;
-                            break;
+                            DisconnectTrigger::CleanStop
+                        } else {
+                            continue;
                         }
                     }
                     outbound = outbound_rx.recv() => {
@@ -1084,7 +1123,7 @@ impl LiveVoiceController {
                             | CloudOutbound::ActivityEnd
                                 if paused =>
                             {
-                                // CRITICAL WS 1008 GUARD: never send realtimeInput while a
+                                // CRITICAL WS 1008/1011 GUARD: never send realtimeInput while a
                                 // toolCall is awaiting toolResponse.
                                 Ok(())
                             }
@@ -1121,13 +1160,18 @@ impl LiveVoiceController {
                             CloudOutbound::CommitAudio { .. } | CloudOutbound::ClearAudio => Ok(()),
                         };
                         if let Err(err) = send_res {
-                            tracing::warn!(error = %err, "gemini live send error");
-                            tool_call_paused.store(false, Ordering::Release);
-                            let _ = events_tx.send(VoiceEvent::Error {
-                                message: format!("Gemini Live send error: {err}"),
-                            });
-                            let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Error));
-                            break;
+                            tracing::warn!(
+                                error = %err,
+                                last_outbound = writer.last_outbound(),
+                                "gemini live send error"
+                            );
+                            DisconnectTrigger::Fault {
+                                code: extract_ws_close_code(&err.to_string()),
+                                reason: format!("Gemini Live send error: {err}"),
+                                last_outbound: writer.last_outbound().to_owned(),
+                            }
+                        } else {
+                            continue;
                         }
                     }
                     inbound = reader.next_inbound() => {
@@ -1135,15 +1179,25 @@ impl LiveVoiceController {
                             Ok(RealtimeInbound::Ping(payload)) => {
                                 if let Err(err) = writer.send_pong(payload).await {
                                     tracing::warn!(error = %err, "gemini live pong send error");
-                                    break;
+                                    DisconnectTrigger::Fault {
+                                        code: extract_ws_close_code(&err.to_string()),
+                                        reason: format!("Gemini Live pong error: {err}"),
+                                        last_outbound: "pong".to_owned(),
+                                    }
+                                } else {
+                                    continue;
                                 }
                             }
                             Ok(RealtimeInbound::Event(ev)) => {
-                                // Update WS 1008 tool-call pause lock BEFORE broadcasting events
-                                // so concurrent audio/video senders freeze instantaneously!
+                                // Update WS 1008/1011 tool-call pause lock BEFORE broadcasting events
+                                // (including any additional ToolCalls already decoded from the same
+                                // multi-call WebSocket frame!).
                                 match &ev {
                                     RealtimeEvent::ToolCall { call_id, .. } => {
                                         in_flight_tool_ids.insert(call_id.clone());
+                                        for extra_id in reader.pending_tool_call_ids() {
+                                            in_flight_tool_ids.insert(extra_id);
+                                        }
                                         tool_call_paused.store(true, Ordering::Release);
                                     }
                                     RealtimeEvent::ToolCallCancellation { ids } => {
@@ -1154,56 +1208,235 @@ impl LiveVoiceController {
                                             tool_call_paused.store(false, Ordering::Release);
                                         }
                                     }
+                                    RealtimeEvent::TurnComplete => {
+                                        // Any completed turn confirms a healthy session -> reset retries!
+                                        consecutive_retries = 0;
+                                        consecutive_1011_count = 0;
+                                    }
                                     _ => {}
                                 }
                                 match state.handle_event(Ok(ev), &events_tx, &speaking, true) {
-                                    PumpAction::Continue => {}
+                                    PumpAction::Continue => continue,
                                     PumpAction::ReconnectGemini { handle } => {
-                                        tracing::info!(
-                                            has_handle = handle.is_some(),
-                                            "gemini live reconnecting on GoAway with resumption handle"
-                                        );
-                                        in_flight_tool_ids.clear();
-                                        tool_call_paused.store(false, Ordering::Release);
-                                        let _ = writer.close().await;
-                                        let next_cfg = match handle {
-                                            Some(h) => base_config.clone().with_resumption_handle(h),
-                                            None => base_config.clone(),
-                                        };
-                                        match GeminiLiveTransport::connect(next_cfg).await {
-                                            Ok(new_transport) => {
-                                                let (w, r) = new_transport.into_split();
-                                                writer = w;
-                                                reader = r;
-                                            }
-                                            Err(err) => {
-                                                tracing::warn!(error = %err, "gemini live resumption reconnect failed");
-                                                let _ = events_tx.send(VoiceEvent::StateChanged(
-                                                    VoiceControllerState::Error,
-                                                ));
-                                                break;
-                                            }
+                                        DisconnectTrigger::GoAway {
+                                            handle,
+                                            reason: "server goAway".to_owned(),
                                         }
                                     }
-                                    PumpAction::Stop => {
-                                        tool_call_paused.store(false, Ordering::Release);
-                                        break;
+                                    PumpAction::Fault { code, reason } => {
+                                        DisconnectTrigger::Fault {
+                                            code,
+                                            reason,
+                                            last_outbound: writer.last_outbound().to_owned(),
+                                        }
                                     }
+                                    PumpAction::ClosedUnexpectedly => {
+                                        DisconnectTrigger::Fault {
+                                            code: Some(1006),
+                                            reason: "Gemini Live WebSocket closed unexpectedly (EOF)"
+                                                .to_owned(),
+                                            last_outbound: writer.last_outbound().to_owned(),
+                                        }
+                                    }
+                                    PumpAction::Stop => DisconnectTrigger::CleanStop,
                                 }
                             }
                             Err(err) => {
-                                tracing::warn!(error = %err, "gemini live inbound error");
-                                tool_call_paused.store(false, Ordering::Release);
-                                let _ = events_tx.send(VoiceEvent::Error {
-                                    message: format!("Gemini Live connection error: {err}"),
-                                });
-                                let _ = events_tx.send(VoiceEvent::StateChanged(
-                                    VoiceControllerState::Error,
-                                ));
-                                break;
+                                tracing::warn!(
+                                    error = %err,
+                                    last_outbound = writer.last_outbound(),
+                                    "gemini live inbound error"
+                                );
+                                DisconnectTrigger::Fault {
+                                    code: extract_ws_close_code(&err.to_string()),
+                                    reason: format!("Gemini Live connection error: {err}"),
+                                    last_outbound: writer.last_outbound().to_owned(),
+                                }
                             }
                         }
                     }
+                };
+
+                in_flight_tool_ids.clear();
+                tool_call_paused.store(false, Ordering::Release);
+                speaking.store(false, Ordering::Release);
+                let _ = writer.close().await;
+
+                let (is_go_away, mut fault_reason, mut triggers_conservative) = match trigger {
+                    DisconnectTrigger::CleanStop => break,
+                    DisconnectTrigger::GoAway { handle, reason } => {
+                        if let Some(h) = handle {
+                            state.latest_resumption_handle = Some(h);
+                        }
+                        let _ = events_tx.send(VoiceEvent::WebSocketClosed {
+                            code: Some(1001),
+                            reason: reason.clone(),
+                            last_outbound: writer.last_outbound().to_owned(),
+                        });
+                        (true, reason, false)
+                    }
+                    DisconnectTrigger::Fault {
+                        code,
+                        reason,
+                        last_outbound,
+                    } => {
+                        let _ = events_tx.send(VoiceEvent::WebSocketClosed {
+                            code,
+                            reason: reason.clone(),
+                            last_outbound,
+                        });
+                        match classify_gemini_ws_error(code, &reason, true) {
+                            GeminiWsCloseDisposition::FatalAuthOrPolicy => {
+                                let _ = events_tx.send(VoiceEvent::Error { message: reason });
+                                let _ = events_tx
+                                    .send(VoiceEvent::StateChanged(VoiceControllerState::Error));
+                                break;
+                            }
+                            GeminiWsCloseDisposition::TransientReconnect {
+                                triggers_conservative_fallback,
+                            } => (false, reason, triggers_conservative_fallback),
+                        }
+                    }
+                };
+
+                // Reset retry counter after >= 15 s of healthy session uptime!
+                if connected_at.elapsed() >= HEALTHY_UPTIME_RESET {
+                    consecutive_retries = 0;
+                    consecutive_1011_count = 0;
+                }
+
+                let mut reconnected = false;
+                let mut first_attempt_is_go_away = is_go_away;
+                loop {
+                    let backoff_ms = if first_attempt_is_go_away {
+                        first_attempt_is_go_away = false;
+                        0
+                    } else {
+                        consecutive_retries = consecutive_retries.saturating_add(1);
+                        if triggers_conservative {
+                            consecutive_1011_count = consecutive_1011_count.saturating_add(1);
+                        }
+                        if consecutive_retries > max_retries {
+                            let _ = events_tx.send(VoiceEvent::Error {
+                                message: fault_reason.clone(),
+                            });
+                            let _ = events_tx
+                                .send(VoiceEvent::StateChanged(VoiceControllerState::Error));
+                            break;
+                        }
+                        let idx = usize::try_from(consecutive_retries.saturating_sub(1))
+                            .unwrap_or(0)
+                            .min(backoff_schedule.len().saturating_sub(1));
+                        backoff_schedule[idx]
+                    };
+
+                    // On retry #2 after repeated 1011 / mid-session 1007 CONTENT_TYPE_AUDIO,
+                    // fall back cleanly to conservative BLOCKING setup without thinkingConfig!
+                    let mut conservative_fallback = false;
+                    if consecutive_1011_count >= 2
+                        && (current_cfg.non_blocking_tools || current_cfg.thinking_budget.is_some())
+                    {
+                        tracing::warn!(
+                            consecutive_1011_count,
+                            "Gemini Live hit repeated 1011/mid-session 1007; falling back to conservative BLOCKING setup without thinkingConfig"
+                        );
+                        current_cfg.non_blocking_tools = false;
+                        current_cfg.thinking_budget = None;
+                        gemini_non_blocking_active.store(false, Ordering::Release);
+                        conservative_fallback = true;
+                    }
+
+                    let resumed_with_handle = current_cfg.enable_session_resumption
+                        && state
+                            .latest_resumption_handle
+                            .as_deref()
+                            .is_some_and(|h| !h.trim().is_empty());
+
+                    let _ = events_tx.send(VoiceEvent::Reconnecting {
+                        attempt: consecutive_retries.max(1),
+                        max_attempts: max_retries,
+                        backoff_ms,
+                        reason: fault_reason.clone(),
+                        resumed_with_handle,
+                        conservative_fallback,
+                    });
+                    let _ = events_tx
+                        .send(VoiceEvent::StateChanged(VoiceControllerState::Reconnecting));
+
+                    if backoff_ms > 0 {
+                        let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                        tokio::select! {
+                            biased;
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            () = sleep => {}
+                        }
+                    }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+
+                    let mut attempt_cfg = current_cfg.clone();
+                    attempt_cfg.resumption_handle = if resumed_with_handle {
+                        state.latest_resumption_handle.clone()
+                    } else {
+                        None
+                    };
+
+                    match reconnect_gemini_live_verified(
+                        &mut attempt_cfg,
+                        &mut state.latest_resumption_handle,
+                    )
+                    .await
+                    {
+                        Ok(new_transport) => {
+                            current_cfg.enable_session_resumption =
+                                attempt_cfg.enable_session_resumption;
+                            current_cfg.non_blocking_tools = attempt_cfg.non_blocking_tools;
+                            current_cfg.thinking_budget = attempt_cfg.thinking_budget;
+                            gemini_non_blocking_active
+                                .store(current_cfg.non_blocking_tools, Ordering::Release);
+                            let (w, r) = new_transport.into_split();
+                            writer = w;
+                            reader = r;
+                            connected_at = Instant::now();
+                            let _ = events_tx
+                                .send(VoiceEvent::StateChanged(VoiceControllerState::Listening));
+                            reconnected = true;
+                            break;
+                        }
+                        Err(err) => {
+                            let err_str = err.to_string();
+                            let err_code = extract_ws_close_code(&err_str);
+                            tracing::warn!(
+                                error = %err_str,
+                                attempt = consecutive_retries,
+                                "gemini live reconnect attempt failed"
+                            );
+                            match classify_gemini_ws_error(err_code, &err_str, false) {
+                                GeminiWsCloseDisposition::FatalAuthOrPolicy => {
+                                    let _ = events_tx.send(VoiceEvent::Error { message: err_str });
+                                    let _ = events_tx.send(VoiceEvent::StateChanged(
+                                        VoiceControllerState::Error,
+                                    ));
+                                    break;
+                                }
+                                GeminiWsCloseDisposition::TransientReconnect {
+                                    triggers_conservative_fallback,
+                                } => {
+                                    fault_reason = err_str;
+                                    triggers_conservative = triggers_conservative_fallback;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !reconnected {
+                    break;
                 }
             }
         });
@@ -1345,9 +1578,118 @@ impl Drop for LiveVoiceController {
     }
 }
 
+/// Connects to Gemini Live and verifies `setupComplete`, gracefully omitting `sessionResumption`
+/// or falling back from `NON_BLOCKING`/`thinkingConfig` to conservative `BLOCKING` setup if
+/// rejected, while ALWAYS preserving `responseModalities: ["AUDIO"]`.
+async fn connect_gemini_live_verified(
+    cfg: &mut GeminiLiveConfig,
+) -> Result<GeminiLiveTransport, AudioError> {
+    if cfg.response_modalities.is_empty() || cfg.model.to_ascii_lowercase().contains("native-audio")
+    {
+        cfg.response_modalities = vec!["AUDIO".to_owned()];
+    }
+    let mut transport = GeminiLiveTransport::connect(cfg.clone()).await?;
+    match transport.verify_setup(Duration::from_secs(5)).await {
+        Ok(()) => Ok(transport),
+        Err(setup_err) => {
+            let err_str = setup_err.to_string();
+            let err_lower = err_str.to_ascii_lowercase();
+            let is_hard_auth = err_lower.contains("401")
+                || err_lower.contains("403")
+                || err_lower.contains("api key")
+                || err_lower.contains("unauthenticated")
+                || err_lower.contains("permission_denied");
+            if is_hard_auth {
+                return Err(setup_err);
+            }
+
+            if cfg.enable_session_resumption
+                && (err_lower.contains("sessionresumption")
+                    || err_lower.contains("session_resumption")
+                    || err_lower.contains("resumption"))
+            {
+                tracing::warn!(
+                    error = %err_str,
+                    "Gemini Live setup rejected sessionResumption; retrying without sessionResumption"
+                );
+                cfg.enable_session_resumption = false;
+                cfg.resumption_handle = None;
+                let mut retry = GeminiLiveTransport::connect(cfg.clone()).await?;
+                retry.verify_setup(Duration::from_secs(5)).await?;
+                return Ok(retry);
+            }
+
+            if cfg.non_blocking_tools || cfg.thinking_budget.is_some() {
+                tracing::warn!(
+                    error = %err_str,
+                    "Gemini Live setup rejected NON_BLOCKING/thinkingConfig; retrying with standard blocking setup"
+                );
+                cfg.non_blocking_tools = false;
+                cfg.thinking_budget = None;
+                let mut retry = GeminiLiveTransport::connect(cfg.clone()).await?;
+                retry.verify_setup(Duration::from_secs(5)).await?;
+                return Ok(retry);
+            }
+
+            Err(setup_err)
+        }
+    }
+}
+
+/// Reconnects Gemini Live with a saved `sessionResumption` handle when available, falling back
+/// immediately to a clean fresh session (without handle) if the server rejects the handle with
+/// `1007`, `1008`, or `1011`.
+async fn reconnect_gemini_live_verified(
+    cfg: &mut GeminiLiveConfig,
+    saved_handle: &mut Option<String>,
+) -> Result<GeminiLiveTransport, AudioError> {
+    if cfg.response_modalities.is_empty() || cfg.model.to_ascii_lowercase().contains("native-audio")
+    {
+        cfg.response_modalities = vec!["AUDIO".to_owned()];
+    }
+    let attempted_with_handle = cfg.resumption_handle.is_some();
+    let mut transport = GeminiLiveTransport::connect(cfg.clone()).await?;
+    match transport.verify_setup(Duration::from_secs(5)).await {
+        Ok(()) => Ok(transport),
+        Err(setup_err) => {
+            let err_str = setup_err.to_string();
+            let err_lower = err_str.to_ascii_lowercase();
+            let err_code = extract_ws_close_code(&err_str);
+
+            if attempted_with_handle
+                && (matches!(err_code, Some(1007 | 1008 | 1011))
+                    || err_lower.contains("resum")
+                    || err_lower.contains("handle"))
+            {
+                tracing::warn!(
+                    error = %err_str,
+                    "Gemini Live rejected sessionResumption handle; falling back to clean fresh session"
+                );
+                *saved_handle = None;
+                cfg.resumption_handle = None;
+                return connect_gemini_live_verified(cfg).await;
+            }
+
+            if cfg.enable_session_resumption
+                && (err_lower.contains("sessionresumption")
+                    || err_lower.contains("session_resumption"))
+            {
+                *saved_handle = None;
+                cfg.enable_session_resumption = false;
+                cfg.resumption_handle = None;
+                return connect_gemini_live_verified(cfg).await;
+            }
+
+            Err(setup_err)
+        }
+    }
+}
+
 enum PumpAction {
     Continue,
     ReconnectGemini { handle: Option<String> },
+    Fault { code: Option<u16>, reason: String },
+    ClosedUnexpectedly,
     Stop,
 }
 
@@ -1515,11 +1857,23 @@ impl CloudPumpState {
             }
             Ok(RealtimeEvent::Error { message }) => {
                 tracing::warn!(message = %message, "realtime transport error event");
+                if flush_on_turn_complete {
+                    return PumpAction::Fault {
+                        code: extract_ws_close_code(&message),
+                        reason: message,
+                    };
+                }
                 let _ = events_tx.send(VoiceEvent::Error { message });
                 let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Error));
                 return PumpAction::Stop;
             }
-            Ok(RealtimeEvent::Closed) | Err(_) => return PumpAction::Stop,
+            Ok(RealtimeEvent::Closed) => {
+                if flush_on_turn_complete {
+                    return PumpAction::ClosedUnexpectedly;
+                }
+                return PumpAction::Stop;
+            }
+            Err(_) => return PumpAction::Stop,
             Ok(RealtimeEvent::ToolCall {
                 call_id,
                 name,

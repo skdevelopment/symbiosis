@@ -116,17 +116,19 @@ export function SmallModeView({
     ? { label: "Stopped", tone: "destructive" as const, dot: "#F43F5E" }
     : isErrorState
       ? { label: "Voice Error", tone: "destructive" as const, dot: "#F43F5E" }
-      : pendingApprovalCount > 0
-        ? { label: "Ask First", tone: "secondary" as const, dot: "#F59E0B" }
-        : effectiveSpeaking
-          ? { label: "Speaking", tone: "default" as const, dot: "var(--lg-accent)" }
-          : voicePipelineState === "acting"
-            ? { label: "Acting", tone: "default" as const, dot: "#34D399" }
-            : voicePipelineState === "hearing"
-              ? { label: "Hearing", tone: "default" as const, dot: "var(--lg-accent)" }
-              : effectiveListening
-                ? { label: "Listening", tone: "default" as const, dot: "var(--lg-accent)" }
-                : { label: "Ready", tone: "secondary" as const, dot: "#34D399" };
+      : voicePipelineState === "reconnecting"
+        ? { label: "Reconnecting", tone: "secondary" as const, dot: "#F59E0B" }
+        : pendingApprovalCount > 0
+          ? { label: "Ask First", tone: "secondary" as const, dot: "#F59E0B" }
+          : effectiveSpeaking
+            ? { label: "Speaking", tone: "default" as const, dot: "var(--lg-accent)" }
+            : voicePipelineState === "acting"
+              ? { label: "Acting", tone: "default" as const, dot: "#34D399" }
+              : voicePipelineState === "hearing"
+                ? { label: "Hearing", tone: "default" as const, dot: "var(--lg-accent)" }
+                : effectiveListening
+                  ? { label: "Listening", tone: "default" as const, dot: "var(--lg-accent)" }
+                  : { label: "Ready", tone: "secondary" as const, dot: "#34D399" };
 
   const runCommand = async (raw: string) => {
     const text = raw.trim();
