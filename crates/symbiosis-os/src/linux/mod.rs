@@ -207,6 +207,13 @@ impl A11yDriver for LinuxDesktopDriver {
             Self::X11(d) => d.focused_controls().await,
         }
     }
+
+    async fn list_open_windows(&self) -> Vec<String> {
+        match self {
+            Self::Wayland(d) => d.list_open_windows().await,
+            Self::X11(_) => Vec::new(),
+        }
+    }
 }
 
 #[async_trait]

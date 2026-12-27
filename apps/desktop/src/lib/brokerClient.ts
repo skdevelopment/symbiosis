@@ -139,7 +139,11 @@ function maskSecretPreview(secret: string): string {
 }
 
 function mapBrokerBrainToUiAccount(selectedBrain: string): ProviderAccountKind | null {
-  const slug = selectedBrain.trim().toLowerCase().replace(/^account:/, "");
+  const lower = selectedBrain.trim().toLowerCase();
+  if (lower === "gemini_live" || lower === "gemini-live" || lower === "byok:gemini") {
+    return "gemini_live";
+  }
+  const slug = lower.replace(/^account:/, "");
   if (slug === "agy" || slug === "antigravity") return "antigravity";
   if (slug === "codex" || slug === "chatgpt") return "codex";
   if (slug === "opencode" || slug === "gemini" || slug === "acp") return "acp";
@@ -149,6 +153,8 @@ function mapBrokerBrainToUiAccount(selectedBrain: string): ProviderAccountKind |
 
 function mapUiAccountToBrokerBrain(accountId: ProviderAccountKind): string {
   switch (accountId) {
+    case "gemini_live":
+      return "gemini_live";
     case "antigravity":
       return "account:agy";
     case "codex":
@@ -198,10 +204,24 @@ function adaptBrokerAccountsResponse(
     };
   };
 
+  const geminiLiveReady =
+    typeof raw.gemini_live_ready === "boolean"
+      ? raw.gemini_live_ready
+      : activeId === "gemini_live";
+
   return {
     source: "broker",
     active_account_id: activeId,
     accounts: fallback.accounts.map((acc) => {
+      if (acc.id === "gemini_live") {
+        const active = activeId === "gemini_live";
+        return {
+          ...acc,
+          detected: geminiLiveReady || active,
+          binary_path: geminiLiveReady || active ? "Gemini API Key" : null,
+          active,
+        };
+      }
       if (acc.id === "antigravity") return mapEntry(acc, find("agy"));
       if (acc.id === "codex") return mapEntry(acc, find("codex"));
       if (acc.id === "acp") return mapEntry(acc, acpEntry);
@@ -323,6 +343,20 @@ function createDefaultProviderAccounts(): ProviderAccountsReport {
     active_account_id: "antigravity",
     source: "standalone_preview",
     accounts: [
+      {
+        id: "gemini_live",
+        name: "Gemini Live (Fastest — Live Screen + Voice)",
+        binary: "gemini",
+        detected: true,
+        binary_path: "Gemini API Key",
+        active: false,
+        requires_tos_opt_in: false,
+        tos_accepted: true,
+        tos_note: null,
+        description:
+          "Streams your live screen and acts in ~0.4s per step using your Gemini key.",
+        badge: "Fastest",
+      },
       {
         id: "antigravity",
         name: "Antigravity",

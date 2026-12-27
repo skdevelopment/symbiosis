@@ -8,6 +8,7 @@ pub mod config;
 pub mod engine;
 pub mod grounding;
 pub mod instant;
+pub mod live_tools;
 pub mod live_wiring;
 pub mod recipes;
 pub mod voice_bridge;
@@ -58,6 +59,13 @@ pub use grounding::{
     MAX_DECIDER_CHOICE_CANDIDATES, detect_label_polarity, fuzzy_label_score, has_negation_parity,
 };
 pub use instant::{InstantCommand, InstantMatch, InstantMatcher};
+pub use live_tools::{
+    DEFAULT_FAST_VISION_MAX_STEPS, DesktopObservationSnapshot, DesktopToolExecutor,
+    DesktopToolOutcome, DesktopToolStatus, FAST_VISION_SYSTEM_INSTRUCTION, FastVisionLoopOutcome,
+    UiElementSummary, capture_desktop_observation, fast_vision_tool_declarations,
+    normalize_key_chord_array, normalized_to_pixel, pixel_to_normalized,
+    run_fast_gemini_vision_loop, validate_http_url,
+};
 pub use live_wiring::{
     BrokerLiveExecutionHook, LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind,
     SupervisorWatchdogHandle, WiringError, build_configured_orchestrator,

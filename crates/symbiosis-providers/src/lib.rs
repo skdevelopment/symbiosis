@@ -27,7 +27,10 @@ pub use accounts::{
 };
 pub use anthropic::AnthropicMessagesProvider;
 pub use cli_bridge::{CliBridgeProtocol, EphemeralScreenshotGuard, SandboxedCliBridgeProvider};
-pub use gemini::GeminiProvider;
+pub use gemini::{
+    DEFAULT_GEMINI_FAST_VISION_MODEL, FastVisionStepResponse, FastVisionToolCall,
+    GeminiFastVisionClient, GeminiProvider,
+};
 pub use http::{
     ActionStreamParser, DEFAULT_POOL_IDLE_TIMEOUT_SECS, HttpTransport, HttpTransportConfig,
     NormalizedCoordScaler, ProviderSecret, SseEvent, SseParser, SseStream,
@@ -47,7 +50,7 @@ pub use vla::{
 };
 
 /// Default immutable system prompt used when callers do not supply a custom prefix.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Symbiosis, a fast precision desktop vision-to-action planner. Respond ONLY with a compact JSON array of executable desktop actions (no prose, no markdown). Supported actions: focus_window, open_app, click, double_click, right_click, type, press (key_chord), scroll, done. Example for 'open a new tab in Brave': [{\"action\":\"focus_window\",\"app\":\"Brave\"},{\"action\":\"press\",\"key\":\"Ctrl+T\"}]";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Symbiosis, a fast precision desktop vision-to-action planner. Respond ONLY with a compact JSON array of executable desktop actions (no prose, no markdown). Supported actions: focus_window, open_app, click, double_click, right_click, type, press (key_chord), scroll, done. Append {\"action\":\"done\"} at the end ONLY once the user's entire goal is complete; omit \"done\" if you need another screen observation step. Example for 'open a new tab in Brave': [{\"action\":\"focus_window\",\"app\":\"Brave\"},{\"action\":\"press\",\"key\":\"Ctrl+T\"},{\"action\":\"done\"}]";
 
 /// Supported zero-SDK HTTP/WS or local inference backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

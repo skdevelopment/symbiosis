@@ -812,8 +812,31 @@ pub fn detect_local_provider_accounts(
         ),
     ];
 
-    let mut accounts = Vec::with_capacity(specs.len());
+    let gemini_ready = std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+    let mut accounts = Vec::with_capacity(specs.len() + 1);
     let mut resolved_active = active_account_id.map(str::to_owned);
+    if resolved_active.is_none() && gemini_ready {
+        resolved_active = Some("gemini_live".to_owned());
+    }
+    accounts.push(DetectedProviderAccount {
+        id: "gemini_live".to_owned(),
+        name: "Gemini Live (Fastest — Live Screen + Voice)".to_owned(),
+        binary: "gemini".to_owned(),
+        detected: gemini_ready,
+        binary_path: if gemini_ready {
+            Some("Gemini API Key".to_owned())
+        } else {
+            None
+        },
+        active: resolved_active.as_deref() == Some("gemini_live"),
+        requires_tos_opt_in: false,
+        tos_accepted: true,
+        tos_note: None,
+        description:
+            "Streams your live screen and acts in ~0.4s per step using your Gemini API key."
+                .to_owned(),
+        badge: "Fastest".to_owned(),
+    });
 
     for (id, name, binary, requires_tos, tos_note, desc, badge) in specs {
         let detected_path = find_binary_on_host(binary);
@@ -849,6 +872,9 @@ pub fn detect_local_provider_accounts(
 
 fn map_broker_brain_to_ui_account(selected_brain: &str) -> Option<String> {
     let trimmed = selected_brain.trim().to_ascii_lowercase();
+    if trimmed == "gemini_live" || trimmed == "byok:gemini" || trimmed == "gemini-live" {
+        return Some("gemini_live".to_owned());
+    }
     let slug = trimmed.strip_prefix("account:").unwrap_or(&trimmed);
     match slug {
         "agy" | "antigravity" => Some("antigravity".to_owned()),
@@ -861,6 +887,7 @@ fn map_broker_brain_to_ui_account(selected_brain: &str) -> Option<String> {
 
 fn map_ui_account_to_broker_brain(account_id: &str) -> String {
     match account_id.trim().to_ascii_lowercase().as_str() {
+        "gemini_live" | "gemini-live" | "skydive" => "gemini_live".to_owned(),
         "antigravity" | "agy" => "account:agy".to_owned(),
         "codex" | "chatgpt" => "account:codex".to_owned(),
         "acp" => "account:acp".to_owned(),
@@ -959,7 +986,34 @@ pub fn parse_broker_accounts_response(
         }
     };
 
+    let gemini_live_ready = raw
+        .get("gemini_live_ready")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            active_account_id.as_deref() == Some("gemini_live")
+                || std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+        });
+
     let accounts = vec![
+        DetectedProviderAccount {
+            id: "gemini_live".to_owned(),
+            name: "Gemini Live (Fastest — Live Screen + Voice)".to_owned(),
+            binary: "gemini".to_owned(),
+            detected: gemini_live_ready,
+            binary_path: if gemini_live_ready {
+                Some("Gemini API Key".to_owned())
+            } else {
+                None
+            },
+            active: active_account_id.as_deref() == Some("gemini_live"),
+            requires_tos_opt_in: false,
+            tos_accepted: true,
+            tos_note: None,
+            description:
+                "Streams your live screen and acts in ~0.4s per step using your Gemini API key."
+                    .to_owned(),
+            badge: "Fastest".to_owned(),
+        },
         build_card(
             "antigravity",
             "Antigravity",
@@ -1741,7 +1795,8 @@ mod tests {
     fn provider_accounts_and_voice_mode_fallback_work_cleanly() {
         let fallback = LocalBridgeFallbackState::default();
         let report = list_provider_accounts(&fallback);
-        assert_eq!(report.accounts.len(), 4);
+        assert_eq!(report.accounts.len(), 5);
+        assert!(report.accounts.iter().any(|a| a.id == "gemini_live"));
         assert!(report.accounts.iter().any(|a| a.id == "antigravity"));
         assert!(report.accounts.iter().any(|a| a.id == "codex"));
         assert!(report.accounts.iter().any(|a| a.id == "acp"));

@@ -439,6 +439,11 @@ impl BrokerRuntimeState {
         });
     }
 
+    /// Returns the currently selected brain identifier (e.g. `"gemini_live"`, `"account:agy"`).
+    pub fn selected_brain(&self) -> String {
+        self.read_state().selected_brain.clone()
+    }
+
     /// Updates the reported active brain / provider label (used during broker startup auto-wiring).
     pub fn set_active_brain_display(
         &self,
@@ -1004,10 +1009,33 @@ impl BrokerRuntimeState {
     }
 
     /// Returns detected provider accounts (`agy`, `codex`, `opencode`, `gemini`, `claude`),
-    /// active brain/provider, active System-1 decider, and local Ollama reachability.
+    /// active brain/provider, active System-1 decider, local Ollama reachability, and whether
+    /// Gemini Live (`GEMINI_API_KEY` / vaulted Gemini key) is ready.
     pub async fn accounts_snapshot(&self) -> AccountsResponse {
         let accounts = detect_provider_accounts();
         let ollama_reachable = probe_ollama_loopback().await;
+        let mut gemini_live_ready =
+            std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+        if !gemini_live_ready {
+            let guard = self.read_state();
+            gemini_live_ready = guard.api_key_vault.contains_key(&ProviderKind::Gemini)
+                || guard
+                    .named_secret_vault
+                    .contains_key("provider.gemini.api_key")
+                || guard
+                    .named_secret_vault
+                    .contains_key("voice.gemini_live.api_key");
+        }
+        if !gemini_live_ready && let Some(store) = self.current_secret_store() {
+            gemini_live_ready = store
+                .get_secret("provider.gemini.api_key")
+                .await
+                .is_ok_and(|v| !v.trim().is_empty())
+                || store
+                    .get_secret("voice.gemini_live.api_key")
+                    .await
+                    .is_ok_and(|v| !v.trim().is_empty());
+        }
         let guard = self.read_state();
         AccountsResponse {
             accounts,
@@ -1016,6 +1044,7 @@ impl BrokerRuntimeState {
             active_planner: guard.active_planner,
             active_decider: guard.active_decider,
             ollama_reachable,
+            gemini_live_ready,
         }
     }
 
@@ -1042,7 +1071,13 @@ impl BrokerRuntimeState {
             let guard = self.read_state();
             let mut cfg = guard.user_config.clone();
 
-            let label = if let Some(acct_id) = brain.strip_prefix("account:") {
+            let label = if brain == "gemini_live" {
+                cfg.provider = ProviderConfig::for_preset(ProviderKind::Gemini);
+                cfg.provider.model = Some("gemini-3.5-flash-lite".to_owned());
+                cfg.cli_bridge.enabled = false;
+                cfg.voice.mode = VoiceMode::GeminiLive;
+                "Gemini Live (Fastest — Live Screen + Voice)".to_owned()
+            } else if let Some(acct_id) = brain.strip_prefix("account:") {
                 let (preset, default_bin, display) = match acct_id {
                     "agy" | "antigravity" => (
                         CliBridgePreset::AgyAcp,
@@ -1123,7 +1158,7 @@ impl BrokerRuntimeState {
                 format!("Local ({kind:?})")
             } else {
                 return Err(format!(
-                    "invalid brain '{brain}': expected prefix 'account:', 'byok:', or 'local:'"
+                    "invalid brain '{brain}': expected 'gemini_live' or prefix 'account:', 'byok:', or 'local:'"
                 ));
             };
 
@@ -1156,6 +1191,7 @@ impl BrokerRuntimeState {
             guard.selected_brain.clone_from(&brain);
             guard.active_provider_name.clone_from(&active_provider_name);
             guard.active_planner = active_planner;
+            guard.voice_mode = next_cfg.voice.mode;
             guard.cli_bridge = CliBridgeConfigView {
                 enabled: next_cfg.cli_bridge.enabled,
                 binary: next_cfg.cli_bridge.binary.clone(),
@@ -1478,6 +1514,26 @@ impl BrokerRuntimeState {
         });
         self.publish(BrokerStreamEvent::IslandUpdated {
             island,
+            timestamp_ms: ts,
+        });
+    }
+
+    /// Broadcasts a finalized user speech transcript for UI display ONLY (used when Gemini
+    /// Live executes desktop tools directly, preventing duplicate dispatch into a secondary planner).
+    pub fn publish_final_transcript_display(&self, text: &str) {
+        let clean = text.trim().to_owned();
+        if clean.is_empty() {
+            return;
+        }
+        let ts = now_ms();
+        {
+            let mut guard = self.write_state();
+            guard.last_final_transcript = Some(clean.clone());
+            guard.last_partial_transcript = None;
+        }
+        self.publish(BrokerStreamEvent::Transcript {
+            text: clean,
+            is_final: true,
             timestamp_ms: ts,
         });
     }
@@ -2719,10 +2775,12 @@ fn normalize_brain_identifier(raw: &str) -> String {
         return match raw {
             "account:antigravity" => "account:agy".to_owned(),
             "account:chatgpt" => "account:codex".to_owned(),
+            "account:gemini_live" | "byok:gemini_live" => "gemini_live".to_owned(),
             other => other.to_owned(),
         };
     }
     match raw {
+        "gemini_live" | "gemini-live" | "skydive" => "gemini_live".to_owned(),
         "agy" | "antigravity" => "account:agy".to_owned(),
         "codex" | "chatgpt" => "account:codex".to_owned(),
         "opencode" => "account:opencode".to_owned(),
@@ -2904,6 +2962,12 @@ fn infer_initial_brain(
     if let Some(brain) = &config.selected_brain
         && !brain.trim().is_empty()
     {
+        if brain == "gemini_live" {
+            return (
+                "gemini_live".to_owned(),
+                "Gemini Live (Fastest — Live Screen + Voice)".to_owned(),
+            );
+        }
         return (brain.clone(), brain.clone());
     }
     if config.provider.preset == ProviderKind::CliBridge && config.cli_bridge.enabled {
@@ -2917,6 +2981,12 @@ fn infer_initial_brain(
         return (
             format!("account:{slug}"),
             format!("Account Bridge ({slug})"),
+        );
+    }
+    if std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+        return (
+            "gemini_live".to_owned(),
+            "Gemini Live (Fastest — Live Screen + Voice)".to_owned(),
         );
     }
     let detected = detect_provider_accounts();

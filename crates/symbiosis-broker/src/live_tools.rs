@@ -1,0 +1,1985 @@
+//! Safe Skydive desktop tool execution engine + fast closed-loop Gemini 2.5 Flash
+//! multi-step vision-action loop (zero `unsafe`).
+//!
+//! Every desktop tool call — whether emitted by live full-duplex `GeminiLiveTransport`
+//! (`BidiGenerateContent` `toolCall`) or by the fast closed-loop `GeminiFastVisionClient`
+//! (`POST /v1/session/command`) — passes through Symbiosis's FULL deterministic security stack:
+//! - Hardware preemption (`ExecutionPreemptionGuard` armed strictly around OS input)
+//! - Excluded password-vault window blocking (`1Password`, `Bitwarden`, `KeePassXC`, etc.)
+//! - Password-field hard-blocking (via A11y `is_password` and `frame.blackout_rects`)
+//! - Strict `http://` / `https://` allowlist for `open_url`
+//! - Terminal/shell classification for `type_text` into terminal emulators
+//! - L0 [`SafetyGate`] + [`RecursiveShareAnalyzer`] + [`SensitiveSiteGuard`] + [`CommitGuard`]
+//! - Isolated approval challenge queueing for risky `Send` / `Pay` / `Delete` / `Shell` /
+//!   `Credentials` actions (NEVER auto-executing consequential actions blindly!).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use symbiosis_api::{BrokerRuntimeState, BrokerStreamEvent, LatencyBreakdown, ReplayStep};
+use symbiosis_audio::{ToolCallResponse, desktop_tool_declarations};
+use symbiosis_os::{CapturedFrame, DesktopDriver, is_excluded_vault_window};
+use symbiosis_overlay::DynamicIslandState;
+use symbiosis_policy::{
+    CommitGuard, PrivacyRedactor, RecursiveShareAnalyzer, RecursiveShareVerdict, SafetyGate,
+    SensitiveSiteGuard, SharedSurface, sanitize_for_human_display,
+};
+use symbiosis_protocol::{
+    Action, ActionKind, ApprovalChallenge, ChallengeNonce, ControlNode, ControlRole,
+    ExecutionSurface, Mode, Origin, Point, Rect, RiskTier, TargetRef,
+};
+use symbiosis_providers::{GeminiFastVisionClient, ProviderError};
+use tokio::sync::Mutex as TokioMutex;
+use uuid::Uuid;
+
+/// Default maximum closed-loop steps for a single typed multi-step command.
+pub const DEFAULT_FAST_VISION_MAX_STEPS: usize = 15;
+
+/// System instruction for fast closed-loop Gemini 2.5 Flash typed commands (`thinkingBudget: 0`).
+pub const FAST_VISION_SYSTEM_INSTRUCTION: &str = "\
+You are Symbiosis, a fast precision desktop vision-to-action operator running on the user's computer. \
+You see the user's live desktop screenshot and clickable UI elements, and you execute the user's request step-by-step using your desktop tools. \
+Rules: \
+1. Use normalized 0..1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
+2. Chain tool calls step-by-step until the user's ENTIRE request is done. Emit 1 to 3 logical steps per turn when safe, or 1 step when you need to see the updated screen before acting. \
+3. Use launch_or_focus_app(app_name) to open or switch to an app. \
+4. Use open_url(url, browser) to open an http:// or https:// website in a browser new tab in one fast step (e.g. open_url(url='https://example.com', browser='Brave')). \
+5. Use press_keys(['Control', 't']) for keyboard chords, type_text(text, submit) to type, click(x, y, ...) to click UI elements. \
+6. As soon as the user's full request is visibly completed on screen, call finish_task(summary) with a brief 3-to-12-word spoken summary. \
+7. NEVER claim completion if a tool failed or returned awaiting_user_approval or blocked_by_safety. \
+8. If a tool returns awaiting_user_approval, immediately call finish_task with a brief message asking the user to click Allow on screen.";
+
+/// Normalized clickable UI element surfaced in `toolResponse` and `read_screen_elements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiElementSummary {
+    pub index: usize,
+    pub role: String,
+    pub label: String,
+    /// Center horizontal coordinate normalized to `0..=1000`.
+    pub x: i32,
+    /// Center vertical coordinate normalized to `0..=1000`.
+    pub y: i32,
+}
+
+/// Complete redacted desktop observation returned to Gemini Live / Fast Vision after each step.
+#[derive(Debug, Clone)]
+pub struct DesktopObservationSnapshot {
+    pub frame: CapturedFrame,
+    pub controls: Vec<ControlNode>,
+    pub active_window: String,
+    pub open_windows: Vec<String>,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub ui_elements: Vec<UiElementSummary>,
+    pub masked_jpeg: Option<Vec<u8>>,
+    pub excluded_vault_active: bool,
+}
+
+impl DesktopObservationSnapshot {
+    /// Converts this observation into a compact JSON object suitable for `toolResponse`.
+    pub fn to_observation_json(&self) -> Value {
+        let elements: Vec<Value> = self
+            .ui_elements
+            .iter()
+            .map(|el| {
+                json!({
+                    "id": format!("#{}", el.index),
+                    "role": el.role,
+                    "label": el.label,
+                    "x": el.x,
+                    "y": el.y,
+                })
+            })
+            .collect();
+        json!({
+            "active_window": self.active_window,
+            "open_windows": self.open_windows,
+            "screen_size": [self.screen_width, self.screen_height],
+            "ui_elements": elements,
+            "masked_password_boxes": self.frame.blackout_rects.len(),
+        })
+    }
+
+    /// Formats a concise text summary for fast-vision multimodal prompt context.
+    pub fn to_prompt_summary(&self) -> String {
+        let mut out = format!(
+            "Active window: {} ({}x{}).",
+            self.active_window, self.screen_width, self.screen_height
+        );
+        if !self.open_windows.is_empty() {
+            out.push_str("\nOpen windows: ");
+            out.push_str(&self.open_windows.join(" | "));
+        }
+        if !self.ui_elements.is_empty() {
+            out.push_str("\nClickable elements (0..1000 coords): ");
+            let list: Vec<String> = self
+                .ui_elements
+                .iter()
+                .take(25)
+                .map(|el| {
+                    format!(
+                        "#{} [{}] \"{}\" ({},{})",
+                        el.index, el.role, el.label, el.x, el.y
+                    )
+                })
+                .collect();
+            out.push_str(&list.join(", "));
+        }
+        out
+    }
+}
+
+/// Maps normalized `0..=1000` coordinates cleanly to active monitor pixel coordinates.
+pub fn normalized_to_pixel(x_norm: i32, y_norm: i32, screen_w: u32, screen_h: u32) -> Point {
+    let w = i64::from(screen_w.max(1));
+    let h = i64::from(screen_h.max(1));
+    let xn = i64::from(x_norm.clamp(0, 1000));
+    let yn = i64::from(y_norm.clamp(0, 1000));
+    let px = ((xn * (w - 1)) + 500) / 1000;
+    let py = ((yn * (h - 1)) + 500) / 1000;
+    Point {
+        x: i32::try_from(px.clamp(0, w - 1)).unwrap_or(0),
+        y: i32::try_from(py.clamp(0, h - 1)).unwrap_or(0),
+    }
+}
+
+/// Maps an active monitor pixel point to normalized `0..=1000` coordinates.
+pub fn pixel_to_normalized(pt: Point, screen_w: u32, screen_h: u32) -> (i32, i32) {
+    let w = i64::from(screen_w.max(1));
+    let h = i64::from(screen_h.max(1));
+    let x = i64::from(pt.x).clamp(0, w - 1);
+    let y = i64::from(pt.y).clamp(0, h - 1);
+    let xn = if w <= 1 {
+        0
+    } else {
+        ((x * 1000) + ((w - 1) / 2)) / (w - 1)
+    };
+    let yn = if h <= 1 {
+        0
+    } else {
+        ((y * 1000) + ((h - 1) / 2)) / (h - 1)
+    };
+    (
+        i32::try_from(xn.clamp(0, 1000)).unwrap_or(0),
+        i32::try_from(yn.clamp(0, 1000)).unwrap_or(0),
+    )
+}
+
+/// Captures a fresh, privacy-redacted desktop observation snapshot (and optional masked JPEG).
+pub async fn capture_desktop_observation<D: DesktopDriver + ?Sized>(
+    driver: &D,
+    include_jpeg: bool,
+) -> Result<DesktopObservationSnapshot, String> {
+    let redactor = PrivacyRedactor::new();
+    let frame = driver
+        .capture_frame()
+        .await
+        .map_err(|e| format!("capture failed: {e}"))?;
+    let controls = driver.focused_controls().await.unwrap_or_default();
+    let open_windows: Vec<String> = driver
+        .list_open_windows()
+        .await
+        .into_iter()
+        .filter(|w| !is_excluded_vault_window(w, w))
+        .map(|w| redactor.redact(&w).redacted_text)
+        .collect();
+
+    let excluded_vault_active =
+        is_excluded_vault_window(&frame.active_app_name, &frame.active_window_id);
+    let active_window = if excluded_vault_active {
+        "[REDACTED PASSWORD VAULT]".to_owned()
+    } else {
+        redactor.redact(&frame.active_app_name).redacted_text
+    };
+
+    let screen_width = frame.signature.width.max(1);
+    let screen_height = frame.signature.height.max(1);
+
+    let ui_elements: Vec<UiElementSummary> = if excluded_vault_active {
+        Vec::new()
+    } else {
+        controls
+            .iter()
+            .filter(|c| {
+                c.enabled
+                    && !c.is_password
+                    && c.role != ControlRole::PasswordField
+                    && !c.label.trim().is_empty()
+            })
+            .take(35)
+            .enumerate()
+            .map(|(idx, c)| {
+                let (x, y) = pixel_to_normalized(c.bounds.center(), screen_width, screen_height);
+                UiElementSummary {
+                    index: idx + 1,
+                    role: format!("{:?}", c.role),
+                    label: redactor.redact(c.label.trim()).redacted_text,
+                    x,
+                    y,
+                }
+            })
+            .collect()
+    };
+
+    let masked_jpeg = if include_jpeg && !excluded_vault_active {
+        driver.capture_masked_jpeg().await.ok().flatten()
+    } else {
+        None
+    };
+
+    Ok(DesktopObservationSnapshot {
+        frame,
+        controls,
+        active_window,
+        open_windows,
+        screen_width,
+        screen_height,
+        ui_elements,
+        masked_jpeg,
+        excluded_vault_active,
+    })
+}
+
+/// Structured result of executing a single desktop tool call through [`DesktopToolExecutor`].
+#[derive(Debug, Clone)]
+pub struct DesktopToolOutcome {
+    pub tool_name: String,
+    pub call_id: String,
+    pub status: DesktopToolStatus,
+    pub step_label: String,
+    pub response_json: Value,
+    pub post_frame_jpeg: Option<Vec<u8>>,
+    pub latency_ms: u64,
+}
+
+impl DesktopToolOutcome {
+    pub fn into_gemini_tool_response(self) -> (ToolCallResponse, Option<Vec<u8>>) {
+        let resp = ToolCallResponse {
+            id: self.call_id,
+            name: self.tool_name,
+            response: self.response_json,
+        };
+        (resp, self.post_frame_jpeg)
+    }
+}
+
+/// Execution verdict for a single desktop tool invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopToolStatus {
+    Executed,
+    AwaitingApproval {
+        action_id: String,
+        challenge: Box<ApprovalChallenge>,
+        reason: String,
+    },
+    BlockedBySafety {
+        reason: String,
+    },
+    Preempted {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// RAII guard arming physical mouse-takeover + `Esc x2` preemption strictly around OS input.
+struct ToolExecutionPreemptionGuard<D: DesktopDriver> {
+    driver: Arc<D>,
+}
+
+impl<D: DesktopDriver> ToolExecutionPreemptionGuard<D> {
+    fn arm(driver: Arc<D>) -> Self {
+        driver.set_preemption_armed(true);
+        Self { driver }
+    }
+}
+
+impl<D: DesktopDriver> Drop for ToolExecutionPreemptionGuard<D> {
+    fn drop(&mut self) {
+        self.driver.set_preemption_armed(false);
+    }
+}
+
+/// RAII guard arming ONLY `Esc x2` preemption during network/vision thinking rounds.
+struct ToolEscapePreemptionGuard<D: DesktopDriver> {
+    driver: Arc<D>,
+}
+
+impl<D: DesktopDriver> ToolEscapePreemptionGuard<D> {
+    fn arm(driver: Arc<D>) -> Self {
+        driver.set_escape_preemption_armed(true);
+        Self { driver }
+    }
+}
+
+impl<D: DesktopDriver> Drop for ToolEscapePreemptionGuard<D> {
+    fn drop(&mut self) {
+        self.driver.set_escape_preemption_armed(false);
+    }
+}
+
+/// Safe, reusable executor translating Gemini Live / Fast Vision tool calls into
+/// policy-gated [`Action`]s and live OS driver operations.
+pub struct DesktopToolExecutor<D: DesktopDriver> {
+    driver: Arc<D>,
+    runtime: Arc<BrokerRuntimeState>,
+    safety_gate: SafetyGate,
+    sensitive_site_guard: SensitiveSiteGuard,
+    recursive_share: RecursiveShareAnalyzer,
+    commit_guard: TokioMutex<CommitGuard>,
+    step_counter: AtomicUsize,
+}
+
+impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
+    pub fn new(driver: Arc<D>, runtime: Arc<BrokerRuntimeState>) -> Self {
+        Self {
+            driver,
+            runtime,
+            safety_gate: SafetyGate::new(),
+            sensitive_site_guard: SensitiveSiteGuard::new(),
+            recursive_share: RecursiveShareAnalyzer::new(),
+            commit_guard: TokioMutex::new(CommitGuard::new(60_000)),
+            step_counter: AtomicUsize::new(0),
+        }
+    }
+
+    /// Resets the visible step counter (`Step 1: ...`, `Step 2: ...`) at the start of a new turn.
+    pub fn reset_step_counter(&self) {
+        self.step_counter.store(0, Ordering::Release);
+    }
+
+    /// Executes one tool call (`name`, `args_json`) through the FULL Symbiosis security stack
+    /// (`Preemption` -> `Vault Exclusion` -> `SafetyGate` -> `RecursiveShare` -> `SensitiveSite`
+    /// -> `Approval` -> `CommitGuard` -> `DesktopDriver` -> post-settle re-observation).
+    #[allow(clippy::too_many_lines)]
+    pub async fn execute_tool_call(
+        &self,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> DesktopToolOutcome {
+        let started = Instant::now();
+        let now_ms = unix_now_ms();
+        let step_num = self.step_counter.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // 1. Check preemption / emergency stop before doing anything.
+        if self.runtime.mode() == Mode::Preempted || self.driver.poll_preemption().await.is_some() {
+            let _ = self.driver.release_all_owned_inputs().await;
+            let reason = "Preempted by user stop or hardware takeover".to_owned();
+            return DesktopToolOutcome {
+                tool_name: name.to_owned(),
+                call_id: call_id.to_owned(),
+                status: DesktopToolStatus::Preempted {
+                    reason: reason.clone(),
+                },
+                step_label: format!("Step {step_num}: Stopped"),
+                response_json: json!({
+                    "ok": false,
+                    "status": "preempted",
+                    "reason": reason
+                }),
+                post_frame_jpeg: None,
+                latency_ms: elapsed_ms(started),
+            };
+        }
+
+        // 2. Handle pure read/wait tools first without OS mutations.
+        if name == "read_screen_elements" {
+            let label = format!("Step {step_num}: Reading screen elements…");
+            self.publish_step_progress(&label);
+            return match capture_desktop_observation(self.driver.as_ref(), true).await {
+                Ok(obs) => {
+                    let mut resp = obs.to_observation_json();
+                    resp["ok"] = json!(true);
+                    resp["step"] = json!(step_num);
+                    DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Executed,
+                        step_label: label,
+                        response_json: resp,
+                        post_frame_jpeg: obs.masked_jpeg,
+                        latency_ms: elapsed_ms(started),
+                    }
+                }
+                Err(reason) => DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: label,
+                    response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                },
+            };
+        }
+
+        if name == "wait_and_look" {
+            let wait_ms = args
+                .get("ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(500)
+                .clamp(200, 2_000);
+            let label = format!("Step {step_num}: Waiting {wait_ms}ms for screen…");
+            self.publish_step_progress(&label);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if self.runtime.mode() == Mode::Preempted
+                || self.driver.poll_preemption().await.is_some()
+            {
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Preempted {
+                        reason: "Preempted while waiting".to_owned(),
+                    },
+                    step_label: format!("Step {step_num}: Stopped"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "preempted",
+                        "reason": "Preempted while waiting"
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+            return match capture_desktop_observation(self.driver.as_ref(), true).await {
+                Ok(obs) => {
+                    let mut resp = obs.to_observation_json();
+                    resp["ok"] = json!(true);
+                    resp["waited_ms"] = json!(wait_ms);
+                    resp["step"] = json!(step_num);
+                    DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Executed,
+                        step_label: label,
+                        response_json: resp,
+                        post_frame_jpeg: obs.masked_jpeg,
+                        latency_ms: elapsed_ms(started),
+                    }
+                }
+                Err(reason) => DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: label,
+                    response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                },
+            };
+        }
+
+        // 3. Observe current desktop state for grounding + security classification.
+        let obs = match capture_desktop_observation(self.driver.as_ref(), false).await {
+            Ok(o) => o,
+            Err(reason) => {
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Capture unavailable"),
+                    response_json: json!({ "ok": false, "status": "failed", "reason": reason }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        };
+
+        // 4. Translate tool call into typed Symbiosis Action(s) + human step summary.
+        let plan = match translate_tool_call(name, args, &obs, step_num) {
+            Ok(p) => p,
+            Err(ToolTranslationError::SecurityBlocked(reason)) => {
+                self.record_blocked_verdict(call_id, &reason, now_ms);
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked by safety"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+            Err(ToolTranslationError::InvalidArgs(reason)) => {
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Invalid tool arguments"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "invalid_arguments",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        };
+
+        let safety_policy = self.runtime.safety().safety;
+        let excluded_apps = self.runtime.config().config.excluded_apps;
+
+        // 5. Evaluate EVERY action in the plan through the FULL security stack BEFORE executing ANY!
+        for step_op in &plan.ops {
+            let action = step_op.as_policy_action(&obs);
+            if let Some(target) = &action.target {
+                let target_lower = target.app_name.to_ascii_lowercase();
+                if is_excluded_vault_window(&target.app_name, target.label.as_deref().unwrap_or(""))
+                    || excluded_apps.iter().any(|ex| {
+                        !ex.trim().is_empty() && target_lower.contains(&ex.to_ascii_lowercase())
+                    })
+                {
+                    let reason = format!(
+                        "action blocked by SafetyGate: excluded privacy/vault app '{}'",
+                        target.app_name
+                    );
+                    self.record_blocked_verdict(&action.id, &reason, now_ms);
+                    return DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::BlockedBySafety {
+                            reason: reason.clone(),
+                        },
+                        step_label: format!("Step {step_num}: Blocked (excluded vault app)"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "blocked_by_safety",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+            }
+
+            // RecursiveShareAnalyzer check (prevents nested Zoom/Meet/OBS/VNC spoof clicks).
+            let mut active_surfaces = Vec::new();
+            if let Some(kind) = self.recursive_share.classify_surface(
+                &obs.frame.active_app_name,
+                &obs.active_window,
+                action.target.as_ref().and_then(|t| t.domain.as_deref()),
+            ) {
+                active_surfaces.push(SharedSurface {
+                    window_id: obs.frame.active_window_id.clone(),
+                    app_name: obs.frame.active_app_name.clone(),
+                    window_title: obs.active_window.clone(),
+                    domain: action.target.as_ref().and_then(|t| t.domain.clone()),
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: obs.screen_width.max(1),
+                        height: obs.screen_height.max(1),
+                    },
+                    kind,
+                });
+            }
+            if let RecursiveShareVerdict::Blocked { reason, .. } = self
+                .recursive_share
+                .analyze_action(&action, &active_surfaces)
+            {
+                let full_reason = format!("blocked by RecursiveShareAnalyzer: {reason}");
+                self.record_blocked_verdict(&action.id, &full_reason, now_ms);
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: full_reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked (shared screen)"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": full_reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            let decision = self
+                .safety_gate
+                .evaluate_with_config(&action, &safety_policy);
+            let target_sensitive = action
+                .target
+                .as_ref()
+                .map(|t| self.sensitive_site_guard.evaluate_target(t));
+            let frame_sensitive = self
+                .sensitive_site_guard
+                .evaluate(None, Some(&obs.frame.active_app_name));
+            let requires_approval = decision.requires_human_approval
+                || target_sensitive.as_ref().is_some_and(
+                    symbiosis_policy::SensitiveSiteDecision::requires_hard_confirmation,
+                )
+                || frame_sensitive.requires_hard_confirmation();
+
+            self.runtime.publish(BrokerStreamEvent::SafetyVerdict {
+                action_id: action.id.clone(),
+                risk_tier: decision.risk_tier,
+                allowed: !decision.is_blocked(),
+                requires_human_approval: requires_approval,
+                reasons: decision.reasons.clone(),
+                timestamp_ms: now_ms,
+            });
+
+            if decision.is_blocked() {
+                let reason = format!(
+                    "action blocked by L0 SafetyGate: {}",
+                    decision.reasons.join("; ")
+                );
+                self.record_replay_step(
+                    &obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "Blocked (L0 SafetyGate)",
+                    started,
+                );
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked by safety"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            // In Guide / DryRun / Observe modes, NEVER send OS input!
+            if matches!(
+                safety_policy.mode,
+                symbiosis_protocol::ApprovalProfile::DryRun
+                    | symbiosis_protocol::ApprovalProfile::Guide
+            ) || self.runtime.mode() == Mode::Observe
+            {
+                let reason = format!(
+                    "execution paused because safety profile is {:?} (read-only/guide)",
+                    safety_policy.mode
+                );
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Skipped ({:?})", safety_policy.mode),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "dry_run_only",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            if requires_approval {
+                let challenge = build_tool_approval_challenge(&action, &obs.frame, now_ms);
+                let reason = if decision.reasons.is_empty() {
+                    format!("Risky action {:?} requires your confirmation", action.kind)
+                } else {
+                    decision.reasons.join("; ")
+                };
+                self.runtime
+                    .register_pending_approval(challenge.clone(), action.clone());
+                self.runtime.publish_voice_state(
+                    "idle",
+                    Some(&format!("Approval needed: {}", challenge.summary)),
+                );
+                self.record_replay_step(
+                    &obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "AwaitingApproval",
+                    started,
+                );
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::AwaitingApproval {
+                        action_id: action.id.clone(),
+                        challenge: Box::new(challenge),
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Waiting for your approval"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "awaiting_user_approval",
+                        "action_id": action.id,
+                        "reason": reason,
+                        "instruction": "Tell the user briefly that you are ready and ask them to click Allow on screen."
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            // Anti-double-submit CommitGuard check.
+            if let Err(commit_err) = self
+                .commit_guard
+                .lock()
+                .await
+                .check_and_record(&action, now_ms)
+            {
+                let reason = format!("commit guard blocked duplicate submit: {commit_err}");
+                self.record_replay_step(
+                    &obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "Blocked (CommitGuard)",
+                    started,
+                );
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked (duplicate submit)"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        }
+
+        // 6. Publish live step progress to Small Mode, Large Mode, and Dynamic Island!
+        self.publish_step_progress(&plan.step_label);
+        self.runtime.log_session(
+            "INFO",
+            "live_tool.exec",
+            &format!(
+                "step={step_num} tool={name} summary=\"{}\"",
+                plan.step_label
+            ),
+        );
+
+        // 7. Execute OS input(s) with ExecutionPreemptionGuard armed STRICTLY around input!
+        {
+            let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
+            for (idx, op) in plan.ops.iter().enumerate() {
+                if self.runtime.mode() == Mode::Preempted
+                    || self.driver.poll_preemption().await.is_some()
+                {
+                    let _ = self.driver.release_all_owned_inputs().await;
+                    return DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Preempted {
+                            reason: "Preempted by physical user input".to_owned(),
+                        },
+                        step_label: format!("Step {step_num}: Stopped"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "preempted",
+                            "reason": "Preempted by physical user input"
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+
+                let exec_res = match op {
+                    ToolOp::MoveCursor { point, .. } => self.driver.move_cursor(*point).await,
+                    ToolOp::DriverAction(act) => self.driver.execute(act).await,
+                };
+                if let Err(err) = exec_res {
+                    let reason = format!("OS execution failed: {err}");
+                    let primary = op.as_policy_action(&obs);
+                    self.record_replay_step(
+                        &obs,
+                        &primary,
+                        RiskTier::Standard,
+                        &reason,
+                        "Failed",
+                        started,
+                    );
+                    return DesktopToolOutcome {
+                        tool_name: name.to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Failed {
+                            reason: reason.clone(),
+                        },
+                        step_label: plan.step_label,
+                        response_json: json!({
+                            "ok": false,
+                            "status": "failed",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+
+                // Brief inter-op focus settle for compound tools like `open_url` (focus -> Ctrl+T -> type -> Enter).
+                if idx + 1 < plan.ops.len() {
+                    let inter_ms = match op {
+                        ToolOp::DriverAction(a)
+                            if matches!(
+                                a.kind,
+                                ActionKind::LaunchApp | ActionKind::FocusWindow
+                            ) =>
+                        {
+                            200
+                        }
+                        ToolOp::DriverAction(a) if a.kind == ActionKind::KeyChord => 120,
+                        _ => 60,
+                    };
+                    tokio::time::sleep(Duration::from_millis(inter_ms)).await;
+                }
+            }
+        }
+
+        // 8. Post-action settle (~150-250ms) and fresh screen + A11y re-observation!
+        if plan.post_settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(plan.post_settle_ms)).await;
+        }
+        let post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+
+        let primary_action = plan.ops.first().map_or_else(
+            || Action {
+                id: format!("tool-{call_id}"),
+                kind: ActionKind::Observe,
+                target: None,
+                payload: Some(name.to_owned()),
+                origin: Origin::Model,
+                semantic_tags: vec!["live_tool".to_owned()],
+            },
+            |o| o.as_policy_action(&obs),
+        );
+        self.record_replay_step(
+            &obs,
+            &primary_action,
+            RiskTier::Standard,
+            "Allowed",
+            "Executed",
+            started,
+        );
+
+        let (mut resp_json, post_jpeg) = match post_obs {
+            Ok(fresh) => {
+                let mut val = fresh.to_observation_json();
+                val["ok"] = json!(true);
+                val["step"] = json!(step_num);
+                val["summary"] = json!(plan.step_label);
+                (val, fresh.masked_jpeg)
+            }
+            Err(_) => (
+                json!({
+                    "ok": true,
+                    "step": step_num,
+                    "summary": plan.step_label,
+                    "active_window": obs.active_window,
+                }),
+                None,
+            ),
+        };
+        resp_json["latency_ms"] = json!(elapsed_ms(started));
+
+        self.runtime.log_session(
+            "INFO",
+            "live_tool.done",
+            &format!(
+                "step={step_num} tool={name} latency_ms={} active_window=\"{}\"",
+                elapsed_ms(started),
+                resp_json
+                    .get("active_window")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            ),
+        );
+
+        DesktopToolOutcome {
+            tool_name: name.to_owned(),
+            call_id: call_id.to_owned(),
+            status: DesktopToolStatus::Executed,
+            step_label: plan.step_label,
+            response_json: resp_json,
+            post_frame_jpeg: post_jpeg,
+            latency_ms: elapsed_ms(started),
+        }
+    }
+
+    fn publish_step_progress(&self, step_label: &str) {
+        self.runtime.publish_voice_state("acting", Some(step_label));
+        let island = DynamicIslandState {
+            mode: self.runtime.mode(),
+            surface: ExecutionSurface::ForegroundPrimary,
+            status_text: step_label.to_owned(),
+            voice_active: self.runtime.voice_status().listening,
+            waveform_bars: vec![24, 52, 74, 58, 40, 62, 46, 26],
+            preemption_hint: "Esc×2 <5ms".to_owned(),
+        };
+        self.runtime.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: unix_now_ms(),
+        });
+    }
+
+    fn record_blocked_verdict(&self, action_id: &str, reason: &str, now_ms: u64) {
+        self.runtime.publish(BrokerStreamEvent::SafetyVerdict {
+            action_id: action_id.to_owned(),
+            risk_tier: RiskTier::HardForbidden,
+            allowed: false,
+            requires_human_approval: false,
+            reasons: vec![reason.to_owned()],
+            timestamp_ms: now_ms,
+        });
+    }
+
+    fn record_replay_step(
+        &self,
+        obs: &DesktopObservationSnapshot,
+        action: &Action,
+        risk_tier: RiskTier,
+        verdict: &str,
+        status: &str,
+        started: Instant,
+    ) {
+        #[allow(clippy::cast_precision_loss)]
+        let exec_ms = started.elapsed().as_micros() as f32 / 1_000.0;
+        let summary = format!(
+            "{:?}({})",
+            action.kind,
+            action
+                .target
+                .as_ref()
+                .and_then(|t| t.label.as_deref())
+                .or(action.payload.as_deref())
+                .unwrap_or("")
+        );
+        self.runtime.record_replay_step(ReplayStep {
+            epoch: obs.frame.signature.epoch,
+            action_id: action.id.clone(),
+            timestamp_ms: unix_now_ms(),
+            app: obs.active_window.clone(),
+            surface: ExecutionSurface::ForegroundPrimary,
+            action_summary: summary,
+            grounding_tier: "Skydive Live Tool".to_owned(),
+            risk_tier,
+            safety_verdict: verdict.to_owned(),
+            masked_password_boxes: u32::try_from(obs.frame.blackout_rects.len())
+                .unwrap_or(u32::MAX),
+            status: status.to_owned(),
+            latency: LatencyBreakdown {
+                capture_ms: 0.0,
+                grounding_ms: 0.0,
+                safety_gate_ms: 0.2,
+                decider_ms: 0.0,
+                execution_ms: exec_ms,
+            },
+        });
+    }
+}
+
+/// Terminal outcome of the fast closed-loop Gemini 2.5 Flash vision-action engine.
+#[derive(Debug, Clone)]
+pub enum FastVisionLoopOutcome {
+    Completed {
+        summary: String,
+        steps_executed: usize,
+        step_latencies_ms: Vec<u64>,
+    },
+    AwaitingApproval {
+        action_id: String,
+        reason: String,
+        steps_executed: usize,
+    },
+    Blocked {
+        reason: String,
+        steps_executed: usize,
+    },
+    Preempted {
+        reason: String,
+        steps_executed: usize,
+    },
+    MaxStepsReached {
+        max_steps: usize,
+        steps_executed: usize,
+    },
+    Failed {
+        reason: String,
+        steps_executed: usize,
+    },
+}
+
+/// Returns the desktop tool declarations plus `finish_task` for the closed-loop typed command engine.
+pub fn fast_vision_tool_declarations() -> Vec<Value> {
+    let mut tools = desktop_tool_declarations();
+    tools.push(json!({
+        "name": "finish_task",
+        "description": "Call this once the user's entire request is visibly complete on screen (or when waiting on user approval).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "summary": {
+                    "type": "STRING",
+                    "description": "Brief 3-to-12-word summary of what was completed."
+                }
+            },
+            "required": ["summary"]
+        }
+    }));
+    tools
+}
+
+/// Runs the fast closed-loop **`Observe -> Gemini 2.5 Flash (thinkingBudget: 0) -> SafetyGate ->
+/// Execute -> Re-Observe -> Repeat (up to max_steps)`** engine for typed multi-step commands.
+#[allow(clippy::too_many_lines)]
+pub async fn run_fast_gemini_vision_loop<D: DesktopDriver + 'static>(
+    client: &GeminiFastVisionClient,
+    executor: &DesktopToolExecutor<D>,
+    driver: Arc<D>,
+    runtime: Arc<BrokerRuntimeState>,
+    user_goal: &str,
+    max_steps: usize,
+) -> FastVisionLoopOutcome {
+    let max_steps = max_steps.clamp(1, 25);
+    executor.reset_step_counter();
+
+    // Auto-resume out of Preempted mode for explicit user-initiated commands unless stop word.
+    let lower_goal = user_goal.trim().to_ascii_lowercase();
+    if runtime.mode() == Mode::Preempted
+        && !matches!(
+            lower_goal.as_str(),
+            "stop" | "halt" | "abort" | "cancel" | "freeze" | "emergency stop"
+        )
+    {
+        let restored = runtime.safety().safety.mode.to_runtime_mode();
+        runtime.set_mode(restored);
+        driver.reset_preemption_baseline();
+    }
+
+    let _escape_guard = ToolEscapePreemptionGuard::arm(Arc::clone(&driver));
+
+    // L0 hard-forbidden shell/credential pre-screen before calling any cloud model!
+    let pre_action = Action {
+        id: format!("fv-l0-{}", &Uuid::new_v4().to_string()[..8]),
+        kind: ActionKind::ShellCommand,
+        target: None,
+        payload: Some(user_goal.to_owned()),
+        origin: Origin::User,
+        semantic_tags: vec!["shell".to_owned()],
+    };
+    let pre_decision =
+        SafetyGate::new().evaluate_with_config(&pre_action, &runtime.safety().safety);
+    if pre_decision.is_blocked() {
+        let reason = format!(
+            "action blocked by L0 SafetyGate: {}",
+            pre_decision.reasons.join("; ")
+        );
+        return FastVisionLoopOutcome::Blocked {
+            reason,
+            steps_executed: 0,
+        };
+    }
+
+    let initial_obs = match capture_desktop_observation(driver.as_ref(), true).await {
+        Ok(obs) => obs,
+        Err(reason) => {
+            return FastVisionLoopOutcome::Failed {
+                reason,
+                steps_executed: 0,
+            };
+        }
+    };
+
+    let tools = fast_vision_tool_declarations();
+    let initial_prompt = format!(
+        "User request: {user_goal}\nCurrent desktop state:\n{}",
+        initial_obs.to_prompt_summary()
+    );
+    let mut contents: Vec<Value> = vec![GeminiFastVisionClient::build_user_turn(
+        &initial_prompt,
+        initial_obs.masked_jpeg.as_deref(),
+    )];
+
+    let mut steps_executed = 0_usize;
+    let mut step_latencies_ms = Vec::new();
+    let mut last_signature: Option<String> = None;
+    let mut repeat_count = 0_usize;
+
+    while steps_executed < max_steps {
+        if runtime.mode() == Mode::Preempted || driver.poll_preemption().await.is_some() {
+            let _ = driver.release_all_owned_inputs().await;
+            return FastVisionLoopOutcome::Preempted {
+                reason: "Preempted by user stop or Esc×2".to_owned(),
+                steps_executed,
+            };
+        }
+
+        let round_start = Instant::now();
+        let step_resp = match client
+            .generate_step(FAST_VISION_SYSTEM_INSTRUCTION, &tools, &contents)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(ProviderError::HttpStatus { status, message }) => {
+                return FastVisionLoopOutcome::Failed {
+                    reason: format!("Gemini HTTP {status}: {message}"),
+                    steps_executed,
+                };
+            }
+            Err(err) => {
+                return FastVisionLoopOutcome::Failed {
+                    reason: err.to_string(),
+                    steps_executed,
+                };
+            }
+        };
+
+        runtime.log_session(
+            "INFO",
+            "fast_vision.plan",
+            &format!(
+                "model={} plan_ms={} calls={} tokens_in={} tokens_out={}",
+                client.model(),
+                elapsed_ms(round_start),
+                step_resp.tool_calls.len(),
+                step_resp.usage.input_tokens,
+                step_resp.usage.output_tokens
+            ),
+        );
+
+        contents.push(step_resp.model_content);
+
+        if step_resp.tool_calls.is_empty() {
+            let summary = step_resp.text.unwrap_or_else(|| "Done.".to_owned());
+            return FastVisionLoopOutcome::Completed {
+                summary,
+                steps_executed,
+                step_latencies_ms,
+            };
+        }
+
+        let mut fn_responses: Vec<(String, Value)> = Vec::new();
+        let mut latest_jpeg: Option<Vec<u8>> = None;
+
+        for tc in step_resp.tool_calls {
+            if tc.name == "finish_task" {
+                let summary = tc
+                    .args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Done.")
+                    .to_owned();
+                return FastVisionLoopOutcome::Completed {
+                    summary,
+                    steps_executed,
+                    step_latencies_ms,
+                };
+            }
+
+            let sig = format!("{}:{}", tc.name, tc.args);
+            if last_signature.as_deref() == Some(sig.as_str()) {
+                repeat_count += 1;
+                if repeat_count >= 3 {
+                    return FastVisionLoopOutcome::Failed {
+                        reason: format!("halted repeated identical tool loop on '{}'", tc.name),
+                        steps_executed,
+                    };
+                }
+            } else {
+                last_signature = Some(sig);
+                repeat_count = 1;
+            }
+
+            let outcome = executor.execute_tool_call(&tc.id, &tc.name, &tc.args).await;
+            step_latencies_ms.push(elapsed_ms(round_start));
+
+            match outcome.status {
+                DesktopToolStatus::Executed => {
+                    steps_executed += 1;
+                    if outcome.post_frame_jpeg.is_some() {
+                        latest_jpeg = outcome.post_frame_jpeg;
+                    }
+                    fn_responses.push((tc.name, outcome.response_json));
+                    if steps_executed >= max_steps {
+                        break;
+                    }
+                }
+                DesktopToolStatus::AwaitingApproval {
+                    action_id, reason, ..
+                } => {
+                    return FastVisionLoopOutcome::AwaitingApproval {
+                        action_id,
+                        reason,
+                        steps_executed,
+                    };
+                }
+                DesktopToolStatus::BlockedBySafety { reason } => {
+                    return FastVisionLoopOutcome::Blocked {
+                        reason,
+                        steps_executed,
+                    };
+                }
+                DesktopToolStatus::Preempted { reason } => {
+                    return FastVisionLoopOutcome::Preempted {
+                        reason,
+                        steps_executed,
+                    };
+                }
+                DesktopToolStatus::Failed { .. } => {
+                    // Feed recoverable tool errors back to Gemini so it can adapt (e.g. click
+                    // an alternate control or focus the right window).
+                    steps_executed += 1;
+                    fn_responses.push((tc.name, outcome.response_json));
+                }
+            }
+        }
+
+        if !fn_responses.is_empty() {
+            // Strip older inlineData JPEGs from earlier history turns to keep payload tiny & fast!
+            strip_old_inline_images(&mut contents);
+            contents.push(GeminiFastVisionClient::build_function_response_turn(
+                &fn_responses,
+                latest_jpeg.as_deref(),
+            ));
+        }
+    }
+
+    FastVisionLoopOutcome::MaxStepsReached {
+        max_steps,
+        steps_executed,
+    }
+}
+
+fn strip_old_inline_images(contents: &mut [Value]) {
+    for turn in contents {
+        if let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) {
+            parts.retain(|p| p.get("inlineData").is_none());
+            if parts.is_empty() {
+                parts.push(json!({ "text": "[prior screenshot omitted]" }));
+            }
+        }
+    }
+}
+
+enum ToolOp {
+    MoveCursor { point: Point, target: TargetRef },
+    DriverAction(Action),
+}
+
+impl ToolOp {
+    fn as_policy_action(&self, obs: &DesktopObservationSnapshot) -> Action {
+        match self {
+            Self::MoveCursor { point, target } => Action {
+                id: format!("tool-move-{}", &Uuid::new_v4().to_string()[..8]),
+                kind: ActionKind::Observe,
+                target: Some(target.clone()),
+                payload: Some(format!("{},{}", point.x, point.y)),
+                origin: Origin::Model,
+                semantic_tags: vec!["live_tool".to_owned(), "move_mouse".to_owned()],
+            },
+            Self::DriverAction(a) => {
+                let mut cloned = a.clone();
+                if cloned.target.is_none() {
+                    cloned.target = Some(TargetRef {
+                        window_id: obs.frame.active_window_id.clone(),
+                        app_name: obs.frame.active_app_name.clone(),
+                        domain: None,
+                        control_id: None,
+                        label: None,
+                        bounds: None,
+                        is_password_field: false,
+                    });
+                }
+                cloned
+            }
+        }
+    }
+}
+
+struct TranslatedToolPlan {
+    step_label: String,
+    ops: Vec<ToolOp>,
+    post_settle_ms: u64,
+}
+
+enum ToolTranslationError {
+    InvalidArgs(String),
+    SecurityBlocked(String),
+}
+
+#[allow(clippy::too_many_lines)]
+fn translate_tool_call(
+    name: &str,
+    args: &Value,
+    obs: &DesktopObservationSnapshot,
+    step_num: usize,
+) -> Result<TranslatedToolPlan, ToolTranslationError> {
+    let uid = &Uuid::new_v4().to_string()[..8];
+    match name {
+        "launch_or_focus_app" => {
+            let app_name = args
+                .get("app_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolTranslationError::InvalidArgs(
+                        "launch_or_focus_app requires app_name".to_owned(),
+                    )
+                })?;
+            if is_excluded_vault_window(app_name, app_name) {
+                return Err(ToolTranslationError::SecurityBlocked(format!(
+                    "interaction with password vault '{app_name}' is forbidden"
+                )));
+            }
+            let action = Action {
+                id: format!("tool-launch-{uid}"),
+                kind: ActionKind::LaunchApp,
+                target: Some(TargetRef {
+                    window_id: format!("win-{}", app_name.to_ascii_lowercase().replace(' ', "-")),
+                    app_name: app_name.to_owned(),
+                    domain: None,
+                    control_id: None,
+                    label: Some(format!("Open {app_name}")),
+                    bounds: None,
+                    is_password_field: false,
+                }),
+                payload: Some(app_name.to_owned()),
+                origin: Origin::Model,
+                semantic_tags: vec!["live_tool".to_owned(), "launch_or_focus_app".to_owned()],
+            };
+            Ok(TranslatedToolPlan {
+                step_label: format!("Step {step_num}: Opening {app_name}…"),
+                ops: vec![ToolOp::DriverAction(action)],
+                post_settle_ms: 250,
+            })
+        }
+        "click" => {
+            let x_norm = parse_int_arg(args, "x").ok_or_else(|| {
+                ToolTranslationError::InvalidArgs("click requires integer x".to_owned())
+            })?;
+            let y_norm = parse_int_arg(args, "y").ok_or_else(|| {
+                ToolTranslationError::InvalidArgs("click requires integer y".to_owned())
+            })?;
+            let pt = normalized_to_pixel(x_norm, y_norm, obs.screen_width, obs.screen_height);
+            let button = args
+                .get("button")
+                .and_then(Value::as_str)
+                .unwrap_or("left")
+                .to_ascii_lowercase();
+            let double_click = args
+                .get("double_click")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target_label = args
+                .get("target_label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let hit_ctrl = find_control_at_point(&obs.controls, pt);
+            let hits_blackout = obs
+                .frame
+                .blackout_rects
+                .iter()
+                .any(|r| rect_contains_point(*r, pt));
+            let is_password_field = hits_blackout
+                || hit_ctrl.is_some_and(|c| c.is_password || c.role == ControlRole::PasswordField);
+
+            let effective_label = target_label
+                .clone()
+                .or_else(|| hit_ctrl.map(|c| c.label.clone()));
+
+            let mut kind = if double_click {
+                ActionKind::DoubleClick
+            } else if button == "right" {
+                ActionKind::RightClick
+            } else {
+                ActionKind::Click
+            };
+            let mut tags = vec!["live_tool".to_owned(), "click".to_owned()];
+
+            if let Some(ref lbl) = effective_label {
+                let lower = lbl.to_ascii_lowercase();
+                if lower.contains("place order")
+                    || lower.contains("pay now")
+                    || lower.contains("confirm payment")
+                    || lower.contains("checkout")
+                    || lower.contains("wire transfer")
+                {
+                    kind = ActionKind::Pay;
+                    tags.push("pay".to_owned());
+                } else if lower.contains("delete")
+                    || lower.contains("erase")
+                    || lower.contains("remove permanently")
+                {
+                    kind = ActionKind::Delete;
+                    tags.push("delete".to_owned());
+                } else if lower == "send"
+                    || lower.starts_with("send ")
+                    || lower.ends_with(" send")
+                    || lower.contains("send email")
+                    || lower.contains("send message")
+                {
+                    kind = ActionKind::Send;
+                    tags.push("send".to_owned());
+                }
+            }
+
+            let bounds = Rect {
+                x: pt.x.saturating_sub(2),
+                y: pt.y.saturating_sub(2),
+                width: 4,
+                height: 4,
+            };
+            let action = Action {
+                id: format!("tool-click-{uid}"),
+                kind,
+                target: Some(TargetRef {
+                    window_id: obs.frame.active_window_id.clone(),
+                    app_name: obs.frame.active_app_name.clone(),
+                    domain: None,
+                    control_id: hit_ctrl.map(|c| c.id.clone()),
+                    label: effective_label.clone(),
+                    bounds: Some(bounds),
+                    is_password_field,
+                }),
+                payload: None,
+                origin: Origin::Model,
+                semantic_tags: tags,
+            };
+            let step_label = match effective_label {
+                Some(ref lbl) => format!("Step {step_num}: Clicking \"{lbl}\"…"),
+                None => format!("Step {step_num}: Clicking ({x_norm}, {y_norm})…"),
+            };
+            Ok(TranslatedToolPlan {
+                step_label,
+                ops: vec![ToolOp::DriverAction(action)],
+                post_settle_ms: 180,
+            })
+        }
+        "move_mouse" => {
+            let x_norm = parse_int_arg(args, "x").ok_or_else(|| {
+                ToolTranslationError::InvalidArgs("move_mouse requires integer x".to_owned())
+            })?;
+            let y_norm = parse_int_arg(args, "y").ok_or_else(|| {
+                ToolTranslationError::InvalidArgs("move_mouse requires integer y".to_owned())
+            })?;
+            let pt = normalized_to_pixel(x_norm, y_norm, obs.screen_width, obs.screen_height);
+            let target = TargetRef {
+                window_id: obs.frame.active_window_id.clone(),
+                app_name: obs.frame.active_app_name.clone(),
+                domain: None,
+                control_id: None,
+                label: Some(format!("Move cursor ({x_norm}, {y_norm})")),
+                bounds: Some(Rect {
+                    x: pt.x,
+                    y: pt.y,
+                    width: 1,
+                    height: 1,
+                }),
+                is_password_field: false,
+            };
+            Ok(TranslatedToolPlan {
+                step_label: format!("Step {step_num}: Moving cursor…"),
+                ops: vec![ToolOp::MoveCursor { point: pt, target }],
+                post_settle_ms: 100,
+            })
+        }
+        "type_text" => {
+            let text = args.get("text").and_then(Value::as_str).ok_or_else(|| {
+                ToolTranslationError::InvalidArgs("type_text requires text".to_owned())
+            })?;
+            let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+            let focused_is_password = obs
+                .controls
+                .iter()
+                .any(|c| c.focused && (c.is_password || c.role == ControlRole::PasswordField));
+            let active_is_terminal = is_terminal_app(&obs.frame.active_app_name);
+
+            let (kind, tags) = if active_is_terminal {
+                (
+                    ActionKind::ShellCommand,
+                    vec!["live_tool".to_owned(), "shell".to_owned()],
+                )
+            } else {
+                (
+                    ActionKind::TypeText,
+                    vec!["live_tool".to_owned(), "type_text".to_owned()],
+                )
+            };
+
+            // Also pre-screen shell/dangerous payloads even outside detected terminal emulators!
+            let shell_probe = Action {
+                id: format!("tool-type-probe-{uid}"),
+                kind: ActionKind::ShellCommand,
+                target: None,
+                payload: Some(text.to_owned()),
+                origin: Origin::Model,
+                semantic_tags: vec!["shell".to_owned()],
+            };
+            let probe_decision = SafetyGate::new().evaluate(&shell_probe);
+            if probe_decision.is_blocked() {
+                return Err(ToolTranslationError::SecurityBlocked(format!(
+                    "dangerous payload blocked by L0 SafetyGate: {}",
+                    probe_decision.reasons.join("; ")
+                )));
+            }
+
+            let mut ops = vec![ToolOp::DriverAction(Action {
+                id: format!("tool-type-{uid}"),
+                kind,
+                target: Some(TargetRef {
+                    window_id: obs.frame.active_window_id.clone(),
+                    app_name: obs.frame.active_app_name.clone(),
+                    domain: None,
+                    control_id: None,
+                    label: Some("Type text".to_owned()),
+                    bounds: None,
+                    is_password_field: focused_is_password,
+                }),
+                payload: Some(text.to_owned()),
+                origin: Origin::Model,
+                semantic_tags: tags,
+            })];
+            if submit && !active_is_terminal {
+                ops.push(ToolOp::DriverAction(Action {
+                    id: format!("tool-submit-{uid}"),
+                    kind: ActionKind::KeyChord,
+                    target: Some(TargetRef {
+                        window_id: obs.frame.active_window_id.clone(),
+                        app_name: obs.frame.active_app_name.clone(),
+                        domain: None,
+                        control_id: None,
+                        label: Some("Enter".to_owned()),
+                        bounds: None,
+                        is_password_field: focused_is_password,
+                    }),
+                    payload: Some("Enter".to_owned()),
+                    origin: Origin::Model,
+                    semantic_tags: vec!["live_tool".to_owned(), "submit".to_owned()],
+                }));
+            }
+            let preview = if text.chars().count() > 28 {
+                let s: String = text.chars().take(28).collect();
+                format!("{s}…")
+            } else {
+                text.to_owned()
+            };
+            Ok(TranslatedToolPlan {
+                step_label: format!("Step {step_num}: Typing \"{preview}\"…"),
+                ops,
+                post_settle_ms: 160,
+            })
+        }
+        "press_keys" => {
+            let keys_arr = args.get("keys").and_then(Value::as_array).ok_or_else(|| {
+                ToolTranslationError::InvalidArgs("press_keys requires keys array".to_owned())
+            })?;
+            let chord = normalize_key_chord_array(keys_arr).ok_or_else(|| {
+                ToolTranslationError::InvalidArgs(
+                    "press_keys requires non-empty key names".to_owned(),
+                )
+            })?;
+            let action = Action {
+                id: format!("tool-keys-{uid}"),
+                kind: ActionKind::KeyChord,
+                target: Some(TargetRef {
+                    window_id: obs.frame.active_window_id.clone(),
+                    app_name: obs.frame.active_app_name.clone(),
+                    domain: None,
+                    control_id: None,
+                    label: Some(chord.clone()),
+                    bounds: None,
+                    is_password_field: false,
+                }),
+                payload: Some(chord.clone()),
+                origin: Origin::Model,
+                semantic_tags: vec!["live_tool".to_owned(), "press_keys".to_owned()],
+            };
+            let friendly = friendly_chord_label(&chord);
+            Ok(TranslatedToolPlan {
+                step_label: format!("Step {step_num}: {friendly}…"),
+                ops: vec![ToolOp::DriverAction(action)],
+                post_settle_ms: 160,
+            })
+        }
+        "scroll" => {
+            let dir = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("down")
+                .to_ascii_lowercase();
+            if !matches!(dir.as_str(), "up" | "down" | "left" | "right") {
+                return Err(ToolTranslationError::InvalidArgs(format!(
+                    "invalid scroll direction '{dir}'"
+                )));
+            }
+            let amount = args
+                .get("amount")
+                .and_then(Value::as_i64)
+                .unwrap_or(5)
+                .clamp(1, 50);
+            let mut ops = Vec::new();
+            if let (Some(xn), Some(yn)) = (parse_int_arg(args, "x"), parse_int_arg(args, "y")) {
+                let pt = normalized_to_pixel(xn, yn, obs.screen_width, obs.screen_height);
+                ops.push(ToolOp::MoveCursor {
+                    point: pt,
+                    target: TargetRef {
+                        window_id: obs.frame.active_window_id.clone(),
+                        app_name: obs.frame.active_app_name.clone(),
+                        domain: None,
+                        control_id: None,
+                        label: Some("Hover before scroll".to_owned()),
+                        bounds: Some(Rect {
+                            x: pt.x,
+                            y: pt.y,
+                            width: 1,
+                            height: 1,
+                        }),
+                        is_password_field: false,
+                    },
+                });
+            }
+            ops.push(ToolOp::DriverAction(Action {
+                id: format!("tool-scroll-{uid}"),
+                kind: ActionKind::Scroll,
+                target: Some(TargetRef {
+                    window_id: obs.frame.active_window_id.clone(),
+                    app_name: obs.frame.active_app_name.clone(),
+                    domain: None,
+                    control_id: None,
+                    label: Some(format!("Scroll {dir}")),
+                    bounds: None,
+                    is_password_field: false,
+                }),
+                payload: Some(format!("{dir}:{amount}")),
+                origin: Origin::Model,
+                semantic_tags: vec!["live_tool".to_owned(), "scroll".to_owned()],
+            }));
+            Ok(TranslatedToolPlan {
+                step_label: format!("Step {step_num}: Scrolling {dir}…"),
+                ops,
+                post_settle_ms: 150,
+            })
+        }
+        "open_url" => {
+            let raw_url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolTranslationError::InvalidArgs("open_url requires url".to_owned())
+                })?;
+            let validated_url =
+                validate_http_url(raw_url).map_err(ToolTranslationError::SecurityBlocked)?;
+            let browser = args
+                .get("browser")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || infer_browser_name(&obs.frame.active_app_name),
+                    str::to_owned,
+                );
+            if is_excluded_vault_window(&browser, &browser) {
+                return Err(ToolTranslationError::SecurityBlocked(format!(
+                    "interaction with password vault '{browser}' is forbidden"
+                )));
+            }
+            let primary_mod = if cfg!(target_os = "macos") {
+                "Super"
+            } else {
+                "Ctrl"
+            };
+            let browser_target = TargetRef {
+                window_id: format!("win-{}", browser.to_ascii_lowercase().replace(' ', "-")),
+                app_name: browser.clone(),
+                domain: Some(validated_url.clone()),
+                control_id: None,
+                label: Some(format!("Open {validated_url} in {browser}")),
+                bounds: None,
+                is_password_field: false,
+            };
+            let ops = vec![
+                ToolOp::DriverAction(Action {
+                    id: format!("tool-url-app-{uid}"),
+                    kind: ActionKind::LaunchApp,
+                    target: Some(browser_target.clone()),
+                    payload: Some(browser.clone()),
+                    origin: Origin::Model,
+                    semantic_tags: vec!["live_tool".to_owned(), "open_url".to_owned()],
+                }),
+                ToolOp::DriverAction(Action {
+                    id: format!("tool-url-tab-{uid}"),
+                    kind: ActionKind::KeyChord,
+                    target: Some(browser_target.clone()),
+                    payload: Some(format!("{primary_mod}+T")),
+                    origin: Origin::Model,
+                    semantic_tags: vec!["live_tool".to_owned(), "open_url".to_owned()],
+                }),
+                ToolOp::DriverAction(Action {
+                    id: format!("tool-url-type-{uid}"),
+                    kind: ActionKind::TypeText,
+                    target: Some(browser_target.clone()),
+                    payload: Some(validated_url.clone()),
+                    origin: Origin::Model,
+                    semantic_tags: vec!["live_tool".to_owned(), "open_url".to_owned()],
+                }),
+                ToolOp::DriverAction(Action {
+                    id: format!("tool-url-go-{uid}"),
+                    kind: ActionKind::KeyChord,
+                    target: Some(browser_target),
+                    payload: Some("Enter".to_owned()),
+                    origin: Origin::Model,
+                    semantic_tags: vec!["live_tool".to_owned(), "open_url".to_owned()],
+                }),
+            ];
+            let short_host = validated_url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or(&validated_url);
+            Ok(TranslatedToolPlan {
+                step_label: format!("Step {step_num}: Navigating to {short_host}…"),
+                ops,
+                post_settle_ms: 250,
+            })
+        }
+        other => Err(ToolTranslationError::InvalidArgs(format!(
+            "unknown desktop tool '{other}'"
+        ))),
+    }
+}
+
+/// Enforces strict `http://` or `https://` URL allowlist for `open_url`.
+pub fn validate_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("ms-msdt:")
+    {
+        return Err(format!(
+            "blocked dangerous URI scheme in open_url: '{trimmed}'"
+        ));
+    }
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(format!(
+            "open_url only allows http:// or https:// URLs (got '{trimmed}')"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) || trimmed.contains(char::is_whitespace) {
+        return Err("open_url rejected URL containing control characters or whitespace".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Normalizes a Gemini `press_keys` array like `["Control", "t"]` into `"Ctrl+T"`.
+pub fn normalize_key_chord_array(keys: &[Value]) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in keys {
+        let raw = item.as_str()?.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let mapped = match raw.to_ascii_lowercase().as_str() {
+            "control" | "ctrl" | "ctrl_l" | "ctrl_r" => "Ctrl".to_owned(),
+            "shift" | "shift_l" | "shift_r" => "Shift".to_owned(),
+            "alt" | "option" | "alt_l" | "alt_r" => "Alt".to_owned(),
+            "meta" | "super" | "cmd" | "command" | "win" | "gui" => "Super".to_owned(),
+            "enter" | "return" => "Enter".to_owned(),
+            "escape" | "esc" => "Escape".to_owned(),
+            "tab" => "Tab".to_owned(),
+            "backspace" => "Backspace".to_owned(),
+            "delete" | "del" => "Delete".to_owned(),
+            "space" | " " => "Space".to_owned(),
+            "arrowup" | "up" => "Up".to_owned(),
+            "arrowdown" | "down" => "Down".to_owned(),
+            "arrowleft" | "left" => "Left".to_owned(),
+            "arrowright" | "right" => "Right".to_owned(),
+            s if s.len() == 1 => s.to_ascii_uppercase(),
+            _ => raw.to_owned(),
+        };
+        parts.push(mapped);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("+"))
+    }
+}
+
+fn friendly_chord_label(chord: &str) -> String {
+    match chord {
+        "Ctrl+T" | "Super+T" => "Opening new tab".to_owned(),
+        "Ctrl+W" | "Super+W" => "Closing tab".to_owned(),
+        "Ctrl+L" | "Super+L" => "Focusing address bar".to_owned(),
+        "Ctrl+N" | "Super+N" => "Opening new window".to_owned(),
+        "Enter" => "Pressing Enter".to_owned(),
+        "Escape" => "Pressing Escape".to_owned(),
+        other => format!("Pressing {other}"),
+    }
+}
+
+fn infer_browser_name(active_app: &str) -> String {
+    let lower = active_app.to_ascii_lowercase();
+    for (needle, name) in [
+        ("brave", "Brave"),
+        ("firefox", "Firefox"),
+        ("chromium", "Chromium"),
+        ("chrome", "Chrome"),
+        ("zen", "Zen"),
+        ("vivaldi", "Vivaldi"),
+        ("edge", "Edge"),
+    ] {
+        if lower.contains(needle) {
+            return name.to_owned();
+        }
+    }
+    "Brave".to_owned()
+}
+
+fn is_terminal_app(app_name: &str) -> bool {
+    let lower = app_name.to_ascii_lowercase();
+    [
+        "alacritty",
+        "kitty",
+        "foot",
+        "ghostty",
+        "wezterm",
+        "konsole",
+        "gnome-terminal",
+        "xterm",
+        "terminal",
+        "iterm",
+        "powershell",
+        "cmd.exe",
+        "warp",
+        "terminator",
+        "tilix",
+        "st-256color",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn parse_int_arg(args: &Value, key: &str) -> Option<i32> {
+    args.get(key).and_then(|v| {
+        v.as_i64().and_then(|n| i32::try_from(n).ok()).or_else(|| {
+            #[allow(clippy::cast_possible_truncation)]
+            v.as_f64().map(|f| f.round() as i32)
+        })
+    })
+}
+
+fn rect_contains_point(rect: Rect, pt: Point) -> bool {
+    let max_x = rect
+        .x
+        .saturating_add(i32::try_from(rect.width).unwrap_or(i32::MAX));
+    let max_y = rect
+        .y
+        .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX));
+    pt.x >= rect.x && pt.x <= max_x && pt.y >= rect.y && pt.y <= max_y
+}
+
+fn find_control_at_point(controls: &[ControlNode], pt: Point) -> Option<&ControlNode> {
+    // Prefer smallest containing control (most specific button/input rather than outer window).
+    controls
+        .iter()
+        .filter(|c| c.enabled && rect_contains_point(c.bounds, pt))
+        .min_by_key(|c| u64::from(c.bounds.width).saturating_mul(u64::from(c.bounds.height)))
+}
+
+fn build_tool_approval_challenge(
+    action: &Action,
+    frame: &CapturedFrame,
+    now_ms: u64,
+) -> ApprovalChallenge {
+    let raw_summary = format!(
+        "{:?} {} {}",
+        action.kind,
+        action
+            .target
+            .as_ref()
+            .and_then(|t| t.label.as_deref())
+            .unwrap_or(&frame.active_app_name),
+        action.payload.as_deref().unwrap_or("")
+    );
+    let redacted = PrivacyRedactor::new().redact(&raw_summary).redacted_text;
+    let summary = sanitize_for_human_display(&redacted).escaped_display;
+    let target_bounds = action
+        .target
+        .as_ref()
+        .and_then(|t| t.bounds)
+        .unwrap_or(Rect {
+            x: 0,
+            y: 0,
+            width: frame.signature.width,
+            height: frame.signature.height,
+        });
+    let digest = format!(
+        "{:?}:{}:{}",
+        action.kind,
+        action.id,
+        action.payload.as_deref().unwrap_or("")
+    );
+    ApprovalChallenge {
+        nonce: ChallengeNonce::new(format!("nonce-{}", Uuid::new_v4().simple())),
+        action_id: action.id.clone(),
+        action_digest: digest,
+        summary,
+        target_window_id: frame.active_window_id.clone(),
+        target_bounds,
+        frame_signature: frame.signature.clone(),
+        requires_scroll: false,
+        require_f8_2fa: false,
+        issued_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(30_000),
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}

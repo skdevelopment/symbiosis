@@ -30,11 +30,11 @@ use symbiosis_protocol::{
     Action, ActionKind, ApprovalChallenge, ApprovalProfile, Mode, RiskTier, ToctouSnapshot,
 };
 use symbiosis_providers::{
-    AnthropicMessagesProvider, CliBridgeProtocol, CliBridgeSandboxSpec, GeminiProvider,
-    OpenAiCompatProvider, OpenAiResponsesProvider, PlannerProvider, ProviderError, ProviderKind,
-    ProviderProfile, ProviderSecret, SandboxedCliBridgeProvider, WireProtocol,
-    build_account_bridge_provider, builtin_provider_catalog, detect_provider_accounts,
-    primary_available_account,
+    AnthropicMessagesProvider, CliBridgeProtocol, CliBridgeSandboxSpec,
+    DEFAULT_GEMINI_FAST_VISION_MODEL, GeminiFastVisionClient, GeminiProvider, OpenAiCompatProvider,
+    OpenAiResponsesProvider, PlannerProvider, ProviderError, ProviderKind, ProviderProfile,
+    ProviderSecret, SandboxedCliBridgeProvider, WireProtocol, build_account_bridge_provider,
+    builtin_provider_catalog, detect_provider_accounts, primary_available_account,
 };
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -47,6 +47,11 @@ use crate::config::{
     resolve_provider_secret_with_runtime,
 };
 use crate::engine::{ApprovalProvider, compute_toctou_pixel_diff_ratio};
+use crate::instant::InstantMatcher;
+use crate::live_tools::{
+    DEFAULT_FAST_VISION_MAX_STEPS, DesktopToolExecutor, FastVisionLoopOutcome,
+    run_fast_gemini_vision_loop,
+};
 use crate::voice_bridge::LiveVoiceBridge;
 use crate::{Broker, BrokerConfig, Orchestrator, OrchestratorConfig, TurnInput, TurnOutcome};
 
@@ -639,7 +644,6 @@ async fn build_live_planner_with_auto_accounts_and_runtime(
     secret_store: Option<&dyn SecretStore>,
 ) -> Result<Option<(Arc<dyn PlannerProvider>, String, String)>, WiringError> {
     if let Some(planner) = build_live_planner_with_runtime(config, runtime, secret_store).await? {
-        let display = planner.profile().display_name.clone();
         let brain = config.selected_brain.clone().unwrap_or_else(|| {
             if planner.profile().kind == ProviderKind::CliBridge {
                 format!("account:{}", planner.profile().default_model)
@@ -649,7 +653,29 @@ async fn build_live_planner_with_auto_accounts_and_runtime(
                 format!("byok:{:?}", planner.profile().kind).to_ascii_lowercase()
             }
         });
+        let display = if brain == "gemini_live" {
+            "Gemini Live (Fastest — Live Screen + Voice)".to_owned()
+        } else {
+            planner.profile().display_name.clone()
+        };
         return Ok(Some((planner, brain, display)));
+    }
+
+    // Skydive default: when Gemini API key is configured and no explicit non-Gemini brain is
+    // selected, default to Gemini Live (Fastest — Live Screen + Voice)!
+    if config.selected_brain.is_none() || config.selected_brain.as_deref() == Some("gemini_live") {
+        if let Some(gemini_key) = resolve_gemini_api_key_for_wiring(runtime, secret_store).await {
+            let provider = GeminiProvider::new(
+                "https://generativelanguage.googleapis.com",
+                ProviderSecret::new(gemini_key),
+                DEFAULT_GEMINI_FAST_VISION_MODEL,
+            )?;
+            return Ok(Some((
+                Arc::new(provider),
+                "gemini_live".to_owned(),
+                "Gemini Live (Fastest — Live Screen + Voice)".to_owned(),
+            )));
+        }
     }
 
     // Zero-config fallback: auto-wire first available primary signed-in account (`agy` or `codex`).
@@ -664,6 +690,32 @@ async fn build_live_planner_with_auto_accounts_and_runtime(
     }
 
     Ok(None)
+}
+
+async fn resolve_gemini_api_key_for_wiring(
+    runtime: Option<&BrokerRuntimeState>,
+    secret_store: Option<&dyn SecretStore>,
+) -> Option<String> {
+    for key in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+        if let Some(rt) = runtime
+            && let Some(s) = rt.get_vaulted_secret(key)
+        {
+            let v = s.expose().trim().to_owned();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+        if let Some(store) = secret_store
+            && let Ok(v) = store.get_secret(key).await
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 /// Builds a live [`Orchestrator`] wired with the configured [`CompositeDecider`] and
@@ -765,6 +817,8 @@ pub struct BrokerLiveExecutionHook<D: DesktopDriver> {
     runtime: Arc<BrokerRuntimeState>,
     secret_store: Option<Arc<dyn SecretStore>>,
     orchestrator: TokioMutex<Orchestrator<D>>,
+    tool_executor: Arc<DesktopToolExecutor<D>>,
+    fast_vision_client: TokioMutex<Option<Arc<GeminiFastVisionClient>>>,
     voice_bridge: LiveVoiceBridge<D>,
     approval_manager: Option<Arc<NativeApprovalManager>>,
 }
@@ -801,7 +855,7 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
         let cfg = OrchestratorConfig {
             mode: runtime.mode(),
             safety_policy: runtime.safety().safety,
-            max_steps: 6,
+            max_steps: DEFAULT_FAST_VISION_MAX_STEPS,
             ..OrchestratorConfig::default()
         };
         let mut orchestrator =
@@ -820,19 +874,192 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
             orchestrator =
                 orchestrator.with_approval_provider(Arc::clone(mgr) as Arc<dyn ApprovalProvider>);
         }
-        let voice_bridge = LiveVoiceBridge::with_optional_secret_store(
+        let tool_executor = Arc::new(DesktopToolExecutor::new(
+            Arc::clone(&driver),
+            Arc::clone(&runtime),
+        ));
+        let voice_bridge = LiveVoiceBridge::with_services(
             Arc::clone(&driver),
             Arc::clone(&runtime),
             secret_store.clone(),
+            Arc::clone(&tool_executor),
         );
         Self {
             driver,
             runtime,
             secret_store,
             orchestrator: TokioMutex::new(orchestrator),
+            tool_executor,
+            fast_vision_client: TokioMutex::new(None),
             voice_bridge,
             approval_manager,
         }
+    }
+
+    async fn resolve_fast_vision_client(&self) -> Option<Arc<GeminiFastVisionClient>> {
+        {
+            let guard = self.fast_vision_client.lock().await;
+            if let Some(client) = guard.as_ref() {
+                return Some(Arc::clone(client));
+            }
+        }
+        let key = resolve_gemini_api_key_for_wiring(
+            Some(self.runtime.as_ref()),
+            self.secret_store.as_deref(),
+        )
+        .await?;
+        let model = std::env::var("SYMBIOSIS_GEMINI_FAST_MODEL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_GEMINI_FAST_VISION_MODEL.to_owned());
+        let client = Arc::new(
+            GeminiFastVisionClient::new(
+                "https://generativelanguage.googleapis.com",
+                ProviderSecret::new(key),
+                model,
+            )
+            .ok()?,
+        );
+        let warm_client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let _ = warm_client.warm_connection().await;
+        });
+        *self.fast_vision_client.lock().await = Some(Arc::clone(&client));
+        Some(client)
+    }
+
+    fn is_gemini_fast_vision_selected(&self) -> bool {
+        let brain = self.runtime.selected_brain();
+        brain == "gemini_live" || brain == "byok:gemini"
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_fast_vision_command(
+        &self,
+        text: &str,
+        label: &str,
+    ) -> Option<SessionCommandResponse> {
+        let client = self.resolve_fast_vision_client().await?;
+        self.runtime
+            .publish_voice_state("acting", Some(&format!("Running: \"{text}\"")));
+        let outcome = run_fast_gemini_vision_loop(
+            &client,
+            &self.tool_executor,
+            Arc::clone(&self.driver),
+            Arc::clone(&self.runtime),
+            text,
+            DEFAULT_FAST_VISION_MAX_STEPS,
+        )
+        .await;
+
+        let (
+            action_id,
+            risk_tier,
+            allowed,
+            requires_human_approval,
+            executed,
+            verdict,
+            spoken_reply,
+        ) = match outcome {
+            FastVisionLoopOutcome::Completed {
+                summary,
+                steps_executed,
+                step_latencies_ms,
+            } => {
+                let avg_ms = if step_latencies_ms.is_empty() {
+                    0
+                } else {
+                    step_latencies_ms.iter().sum::<u64>() / (step_latencies_ms.len() as u64)
+                };
+                self.runtime.log_session(
+                    "INFO",
+                    "fast_vision.complete",
+                    &format!("steps={steps_executed} avg_step_ms={avg_ms} summary=\"{summary}\""),
+                );
+                (
+                    format!("{label}-fv-done"),
+                    RiskTier::Standard,
+                    true,
+                    false,
+                    true,
+                    summary.clone(),
+                    Some(summary),
+                )
+            }
+            FastVisionLoopOutcome::AwaitingApproval {
+                action_id, reason, ..
+            } => (
+                action_id,
+                RiskTier::Consequential,
+                true,
+                true,
+                false,
+                reason,
+                Some("I'm ready — click Allow on screen when you'd like me to proceed.".to_owned()),
+            ),
+            FastVisionLoopOutcome::Blocked { reason, .. } => (
+                format!("{label}-fv-blocked"),
+                RiskTier::HardForbidden,
+                false,
+                false,
+                false,
+                reason,
+                Some("Blocked by safety.".to_owned()),
+            ),
+            FastVisionLoopOutcome::Preempted { reason, .. } => (
+                format!("{label}-fv-preempted"),
+                RiskTier::Standard,
+                false,
+                false,
+                false,
+                format!("Preempted: {reason}"),
+                Some("Stopped.".to_owned()),
+            ),
+            FastVisionLoopOutcome::MaxStepsReached {
+                max_steps,
+                steps_executed,
+            } => (
+                format!("{label}-fv-max-steps"),
+                RiskTier::Standard,
+                true,
+                false,
+                steps_executed > 0,
+                format!("Reached {max_steps}-step limit after {steps_executed} steps"),
+                Some("Paused after reaching the step limit.".to_owned()),
+            ),
+            FastVisionLoopOutcome::Failed {
+                reason,
+                steps_executed,
+            } => {
+                if reason.starts_with("capture failed:") {
+                    return None;
+                }
+                (
+                    format!("{label}-fv-failed"),
+                    RiskTier::Standard,
+                    true,
+                    false,
+                    steps_executed > 0,
+                    format!("Failed: {reason}"),
+                    Some("I could not complete that command.".to_owned()),
+                )
+            }
+        };
+
+        if let Some(reply) = spoken_reply {
+            self.voice_bridge.speak_reply_in_background(reply);
+        }
+
+        Some(SessionCommandResponse {
+            action_id,
+            risk_tier,
+            allowed,
+            requires_human_approval,
+            executed,
+            verdict,
+            reasons: Vec::new(),
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -992,6 +1219,8 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
         {
             self.orchestrator.lock().await.set_decider(new_decider);
         }
+        // Invalidate cached Fast Vision client so newly saved Gemini keys take effect immediately.
+        *self.fast_vision_client.lock().await = None;
         // Hot-reload active voice bridge & refresh STT readiness after provider/secret update!
         let snap = self
             .voice_bridge
@@ -1065,6 +1294,17 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
         &self,
         req: &SessionCommandRequest,
     ) -> Option<SessionCommandResponse> {
+        // Use fast closed-loop Gemini 2.5 Flash vision-action engine for multi-step / non-Tier-0
+        // commands whenever Skydive Gemini Live / Gemini is the active brain!
+        let mut instant = InstantMatcher::new();
+        let is_instant = instant
+            .match_utterance(&req.text, "win-active", "Desktop")
+            .is_some();
+        if !is_instant && self.is_gemini_fast_vision_selected() {
+            if let Some(resp) = self.run_fast_vision_command(&req.text, "text").await {
+                return Some(resp);
+            }
+        }
         let mut input = TurnInput::text(&req.text);
         input.surface = req.surface;
         input.auto_resume_from_preempted = true;
@@ -1072,6 +1312,15 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
     }
 
     async fn on_execute_voice_command(&self, text: &str) -> Option<SessionCommandResponse> {
+        let mut instant = InstantMatcher::new();
+        let is_instant = instant
+            .match_utterance(text, "win-active", "Desktop")
+            .is_some();
+        if !is_instant && self.is_gemini_fast_vision_selected() {
+            if let Some(resp) = self.run_fast_vision_command(text, "voice").await {
+                return Some(resp);
+            }
+        }
         let mut input = TurnInput::voice(text);
         input.auto_resume_from_preempted = true;
         self.run_orchestrated_turn(input, "voice").await

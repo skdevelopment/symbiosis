@@ -135,3 +135,370 @@ async fn live_hyprland_cursor_glide_fast_capture_and_pipewire_drain() {
         done[0].drain_duration_ms
     );
 }
+
+#[tokio::test]
+#[ignore = "requires live Hyprland session and GEMINI_API_KEY"]
+#[allow(clippy::too_many_lines)]
+async fn live_gemini_live_skydive_ws_setup_video_tool_call_and_audio_reply() {
+    use symbiosis_api::{BrokerRuntimeState, UpdateSafetyRequest};
+    use symbiosis_audio::{
+        DEFAULT_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport, RealtimeEvent,
+        SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION,
+    };
+    use symbiosis_broker::DesktopToolExecutor;
+    use symbiosis_os::{
+        DesktopDriver, FakeDesktop, SecretStore, create_native_secret_store, encode_rgb_to_jpeg,
+    };
+    use symbiosis_protocol::ApprovalProfile;
+
+    let mut api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if api_key.is_none()
+        && let Ok(store) = create_native_secret_store()
+    {
+        for key_name in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+            if let Ok(val) = store.get_secret(key_name).await
+                && !val.trim().is_empty()
+            {
+                api_key = Some(val.trim().to_owned());
+                break;
+            }
+        }
+    }
+    let api_key = api_key.expect(
+        "GEMINI_API_KEY env var or OS SecretStore (provider.gemini.api_key) required for live Gemini Live probe",
+    );
+    let native_driver = Arc::new(create_native_driver().expect("connect native Wayland driver"));
+    let open_windows = native_driver.list_open_windows().await;
+    println!("LIVE_HYPRLAND: open_windows_count={}", open_windows.len());
+
+    let (jpeg, use_native_executor) = match native_driver.capture_masked_jpeg().await {
+        Ok(Some(bytes)) if !bytes.is_empty() => {
+            println!(
+                "LIVE_GEMINI_WS: capture_source=native_wayland bytes={}",
+                bytes.len()
+            );
+            (bytes, true)
+        }
+        other => {
+            println!("LIVE_GEMINI_WS: capture_source=dpms_fallback (monitor asleep: {other:?})");
+            let rgb = vec![32_u8; 640 * 360 * 3];
+            let fallback_jpeg =
+                encode_rgb_to_jpeg(&rgb, 640, 360, 65).expect("encode fallback jpeg");
+            (fallback_jpeg, false)
+        }
+    };
+
+    let fake_driver = Arc::new(FakeDesktop::new("win-brave", "Brave"));
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+        &native_driver.capabilities(),
+        None,
+    ));
+    let _ = runtime.update_safety(UpdateSafetyRequest {
+        mode: Some(ApprovalProfile::HandsFreeAuto),
+        ..UpdateSafetyRequest::default()
+    });
+    let native_executor =
+        DesktopToolExecutor::new(Arc::clone(&native_driver), Arc::clone(&runtime));
+    let fake_executor = DesktopToolExecutor::new(Arc::clone(&fake_driver), Arc::clone(&runtime));
+
+    let url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+    let cfg = GeminiLiveConfig::new(url, DEFAULT_GEMINI_LIVE_MODEL)
+        .with_api_key(api_key)
+        .with_system_instruction(SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION)
+        .with_desktop_tools(true)
+        .with_automatic_activity_detection(true);
+
+    let t0 = Instant::now();
+    let mut transport = GeminiLiveTransport::connect(cfg)
+        .await
+        .expect("connect live Gemini Live WS");
+    transport
+        .verify_setup(Duration::from_secs(10))
+        .await
+        .expect("live Gemini Live setupComplete (must accept 9 desktop tools without 1007/1008)");
+    let setup_ms = t0.elapsed().as_millis();
+    println!("LIVE_GEMINI_WS: setupComplete_ms={setup_ms}");
+
+    // Stream masked desktop JPEG via realtimeInput.video
+    let sent_vid = transport
+        .send_video_frame("image/jpeg", &jpeg)
+        .await
+        .expect("send realtimeInput.video");
+    assert!(sent_vid, "initial realtimeInput.video frame must transmit");
+    println!("LIVE_GEMINI_WS: sent_masked_jpeg_bytes={}", jpeg.len());
+
+    // Ask Gemini Live to invoke read_screen_elements and reply concisely
+    let t_prompt = Instant::now();
+    transport
+        .send_client_text(
+            "Call read_screen_elements right now, then briefly tell me in 5 words what window is active.",
+        )
+        .await
+        .expect("send_client_text");
+
+    let mut saw_tool_call = false;
+    let mut saw_audio_bytes = 0_usize;
+    let mut assistant_text = String::new();
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        let ev = tokio::time::timeout(Duration::from_secs(12), transport.next_event())
+            .await
+            .expect("live Gemini Live event timeout")
+            .expect("live Gemini Live recv");
+
+        match ev {
+            RealtimeEvent::ToolCall {
+                call_id,
+                name,
+                arguments_json,
+            } => {
+                saw_tool_call = true;
+                let t_tool = Instant::now();
+                assert!(
+                    transport.is_realtime_input_paused(),
+                    "realtimeInput MUST be paused while toolCall is in flight"
+                );
+                // Verify paused realtimeInput frames are silently skipped (0 WS 1008 errors!)
+                let skipped = transport
+                    .send_video_frame_immediate("image/jpeg", &jpeg)
+                    .await
+                    .expect("paused video skip");
+                assert!(
+                    !skipped,
+                    "paused video frame must not be sent during toolCall"
+                );
+
+                let args: serde_json::Value =
+                    serde_json::from_str(&arguments_json).unwrap_or_else(|_| serde_json::json!({}));
+                let outcome = if use_native_executor {
+                    native_executor
+                        .execute_tool_call(&call_id, &name, &args)
+                        .await
+                } else {
+                    fake_executor
+                        .execute_tool_call(&call_id, &name, &args)
+                        .await
+                };
+                let (resp, post_jpeg) = outcome.into_gemini_tool_response();
+                transport
+                    .send_tool_response(vec![resp])
+                    .await
+                    .expect("send toolResponse");
+                assert!(
+                    !transport.is_realtime_input_paused(),
+                    "realtimeInput MUST resume after toolResponse"
+                );
+                let post_bytes = post_jpeg.unwrap_or_else(|| jpeg.clone());
+                let _ = transport
+                    .send_video_frame_immediate("image/jpeg", &post_bytes)
+                    .await
+                    .expect("send post-action video frame");
+                let tool_roundtrip_ms = t_tool.elapsed().as_millis();
+                println!(
+                    "LIVE_GEMINI_WS: toolCall={name} id={call_id} exec_and_respond_ms={tool_roundtrip_ms} first_call_ms={}",
+                    t_prompt.elapsed().as_millis()
+                );
+            }
+            RealtimeEvent::AudioDelta { pcm16_le, .. } => {
+                saw_audio_bytes += pcm16_le.len();
+            }
+            RealtimeEvent::TranscriptDelta { text, role, .. } if role != "user" => {
+                assistant_text.push_str(&text);
+            }
+            RealtimeEvent::TurnComplete => {
+                println!(
+                    "LIVE_GEMINI_WS: turnComplete audio_bytes={saw_audio_bytes} reply=\"{}\" total_ms={}",
+                    assistant_text.trim(),
+                    t_prompt.elapsed().as_millis()
+                );
+                if saw_tool_call {
+                    break;
+                }
+            }
+            RealtimeEvent::Error { message } => {
+                panic!("LIVE_GEMINI_WS error (must be 0 WS 1007/1008 errors!): {message}");
+            }
+            RealtimeEvent::Closed => {
+                panic!("LIVE_GEMINI_WS closed unexpectedly before TurnComplete");
+            }
+            _ => {}
+        }
+    }
+
+    let _ = transport.close().await;
+    assert!(
+        saw_tool_call,
+        "expected Gemini Live to emit a real toolCall (read_screen_elements)"
+    );
+    assert!(
+        saw_audio_bytes > 0 || !assistant_text.trim().is_empty(),
+        "expected spoken audio or assistant transcript after toolResponse"
+    );
+    assert!(
+        !assistant_text.contains("**Initiating"),
+        "internal thought tokens must be filtered out of AssistantTranscript; got: {assistant_text}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires live Gemini key in OS SecretStore or GEMINI_API_KEY"]
+#[allow(clippy::too_many_lines)]
+async fn live_broker_port_47792_fast_vision_multi_step_command() {
+    use symbiosis_broker::{LiveBrokerOptions, run_live_broker};
+    use symbiosis_protocol::ApprovalProfile;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn http_req(
+        port: u16,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect broker 47792");
+        let payload = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        sock.write_all(req.as_bytes()).await.expect("write req");
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.expect("read resp");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = text
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned());
+        (status, body_str)
+    }
+
+    // Detect if monitors are awake for full native capture vs DPMS-asleep fallback.
+    let monitor_awake = create_native_driver().is_ok_and(|d| {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().ok()?;
+            rt.block_on(async { d.capture_masked_jpeg().await.ok().flatten() })
+        })
+        .join()
+        .ok()
+        .flatten()
+        .is_some()
+    });
+
+    let temp_root =
+        std::env::temp_dir().join(format!("symbiosis-live-47792-{}", uuid::Uuid::new_v4()));
+    let config_dir = temp_root.join("config");
+    let bridge_path = temp_root.join("bridge.json");
+    let token = "live-probe-47792-token".to_owned();
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<(u16, String)>();
+    let opts = LiveBrokerOptions {
+        bind_port: 47792,
+        mode_override: None,
+        safety_profile_override: Some(ApprovalProfile::HandsFreeAuto),
+        bearer_token: Some(symbiosis_policy::SecretString::new(token.clone())),
+        config_dir: Some(config_dir.clone()),
+        bridge_path: Some(bridge_path.clone()),
+        fake_desktop: !monitor_awake,
+        spawn_supervisor: false,
+    };
+
+    let broker_task = tokio::spawn(async move {
+        let mut tx = Some(ready_tx);
+        let _ = run_live_broker(opts, |info| {
+            if let Some(ch) = tx.take() {
+                let _ = ch.send((info.addr.port(), info.driver_kind.as_str().to_owned()));
+            }
+        })
+        .await;
+    });
+
+    let (port, driver_kind) = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("broker startup timeout")
+        .expect("broker ready");
+    assert_eq!(port, 47792);
+    println!(
+        "LIVE_BROKER_47792: ready port={port} driver={driver_kind} monitor_awake={monitor_awake}"
+    );
+
+    // 1. Verify GET /v1/accounts defaults to gemini_live automatically!
+    let (acc_status, acc_body) = http_req(port, &token, "GET", "/v1/accounts", None).await;
+    assert_eq!(acc_status, 200);
+    let acc_json: serde_json::Value = serde_json::from_str(&acc_body).expect("accounts json");
+    println!(
+        "LIVE_BROKER_47792: selected_brain={} active_provider={} gemini_live_ready={}",
+        acc_json["selected_brain"], acc_json["active_provider_name"], acc_json["gemini_live_ready"]
+    );
+    assert_eq!(acc_json["selected_brain"], serde_json::json!("gemini_live"));
+    assert_eq!(acc_json["gemini_live_ready"], serde_json::json!(true));
+
+    // 2. Execute a real multi-step command via POST /v1/session/command!
+    let cmd_body = serde_json::json!({
+        "text": "open Brave, open a new tab, and go to example.com"
+    })
+    .to_string();
+    let t_cmd = Instant::now();
+    let (cmd_status, cmd_resp) =
+        http_req(port, &token, "POST", "/v1/session/command", Some(&cmd_body)).await;
+    let total_ms = t_cmd.elapsed().as_millis();
+    assert_eq!(cmd_status, 200, "command response: {cmd_resp}");
+    let cmd_json: serde_json::Value = serde_json::from_str(&cmd_resp).expect("cmd json");
+    println!(
+        "LIVE_BROKER_47792: total_ms={total_ms} executed={} allowed={} verdict={}",
+        cmd_json["executed"], cmd_json["allowed"], cmd_json["verdict"]
+    );
+    assert_eq!(cmd_json["executed"], serde_json::json!(true));
+    assert_eq!(cmd_json["allowed"], serde_json::json!(true));
+
+    // 3. Inspect GET /v1/logs for step latency & zero false preemption!
+    let (log_status, log_body) = http_req(port, &token, "GET", "/v1/logs?limit=50", None).await;
+    assert_eq!(log_status, 200);
+    let log_json: serde_json::Value = serde_json::from_str(&log_body).expect("logs json");
+    let entries = log_json["entries"].as_array().expect("log entries");
+    let mut saw_fast_vision_complete = false;
+    for entry in entries {
+        let stage = entry["stage"].as_str().unwrap_or("");
+        let msg = entry["message"].as_str().unwrap_or("");
+        if stage.starts_with("fast_vision") || stage.starts_with("live_tool") || stage == "preempt"
+        {
+            println!("LIVE_BROKER_47792_LOG: [{stage}] {msg}");
+        }
+        assert_ne!(stage, "preempt", "expected ZERO false preemption: {msg}");
+        if stage == "fast_vision.complete" {
+            saw_fast_vision_complete = true;
+        }
+    }
+    assert!(
+        saw_fast_vision_complete,
+        "expected fast_vision.complete entry in /v1/logs"
+    );
+
+    // Clean up test tab if we actually ran on live native desktop
+    if monitor_awake {
+        let cleanup_body = serde_json::json!({ "text": "close tab in Brave" }).to_string();
+        let _ = http_req(
+            port,
+            &token,
+            "POST",
+            "/v1/session/command",
+            Some(&cleanup_body),
+        )
+        .await;
+    }
+
+    broker_task.abort();
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

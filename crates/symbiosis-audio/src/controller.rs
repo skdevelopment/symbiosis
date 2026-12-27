@@ -4,6 +4,7 @@
 //! and hot-swappable cloud full-duplex transports (`GeminiLiveTransport`,
 //! `OpenAiRealtimeTransport`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use crate::emergency_stop::{TripleClapConfig, TripleClapDetector};
 use crate::live_mic::{DEFAULT_WAVEFORM_INTERVAL_MS, WAVEFORM_BAR_COUNT, WaveformMeter};
 use crate::realtime::{
     GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig, OpenAiRealtimeTransport,
-    RealtimeEvent, RealtimeInbound,
+    RealtimeEvent, RealtimeInbound, ToolCallResponse,
 };
 use crate::resample::{ResampleQuality, Resampler};
 use crate::speculative::{BargeInDecision, BargeInFilter, SpeculativeStt, WhisperArtefactFilter};
@@ -94,6 +95,14 @@ pub enum VoiceEvent {
     AssistantAudioDelta { pcm16_le: Vec<u8>, sample_rate: u32 },
     /// Assistant finished streaming audio for the current turn (drain cleanly to EOF, NEVER kill!).
     AssistantTurnComplete,
+    /// Native desktop tool call emitted by a multimodal cloud Live transport (e.g. Gemini Live).
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments_json: String,
+    },
+    /// Cloud Live transport cancelled one or more pending tool calls (e.g. user barged in).
+    ToolCallCancelled { ids: Vec<String> },
     /// Actionable voice / cloud WebSocket error surfaced immediately to UI & `/v1/voice/status`.
     Error { message: String },
     /// Active voice mode hot-swapped cleanly at runtime.
@@ -172,10 +181,17 @@ impl SttEngine for BoxedSttEngine {
 
 enum CloudOutbound {
     Audio(Vec<f32>),
+    VideoFrame(Vec<u8>),
+    ToolResponse {
+        responses: Vec<ToolCallResponse>,
+        post_frame_jpeg: Option<Vec<u8>>,
+    },
     ActivityStart,
     ActivityEnd,
     ClientText(String),
-    CommitAudio { create_response: bool },
+    CommitAudio {
+        create_response: bool,
+    },
     ClearAudio,
 }
 
@@ -216,6 +232,7 @@ pub struct LiveVoiceController {
     speech_active: bool,
     ptt_pressed: bool,
     speaking: Arc<AtomicBool>,
+    tool_call_paused: Arc<AtomicBool>,
     generation_counter: Arc<AtomicU64>,
 
     // Active cloud full-duplex transport (torn down cleanly on set_mode / shutdown / Drop)
@@ -267,6 +284,7 @@ impl LiveVoiceController {
             speech_active: false,
             ptt_pressed: false,
             speaking: Arc::new(AtomicBool::new(false)),
+            tool_call_paused: Arc::new(AtomicBool::new(false)),
             generation_counter: Arc::new(AtomicU64::new(0)),
             active_cloud: None,
             config,
@@ -323,6 +341,28 @@ impl LiveVoiceController {
         self.active_cloud
             .as_ref()
             .is_some_and(|c| !c.task.is_finished())
+    }
+
+    /// Returns `true` while Gemini Live has an in-flight `toolCall` and outbound `realtimeInput`
+    /// (`audio`/`video`) is paused to avoid WebSocket `1008` protocol races.
+    pub fn is_tool_call_paused(&self) -> bool {
+        self.tool_call_paused.load(Ordering::Acquire)
+    }
+
+    /// Returns the shared atomic pause flag reflecting in-flight Gemini Live tool execution.
+    pub fn tool_call_pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tool_call_paused)
+    }
+
+    /// Returns `true` when the active Gemini Live transport has native desktop tools enabled.
+    pub fn gemini_desktop_tools_active(&self) -> bool {
+        self.mode == VoiceMode::GeminiLive
+            && self.has_active_cloud_transport()
+            && self
+                .config
+                .gemini_live
+                .as_ref()
+                .is_some_and(|cfg| !cfg.effective_tool_declarations().is_empty())
     }
 
     /// Updates the trigger mode (`PushToTalk` vs `HandsFreeVad`).
@@ -389,6 +429,48 @@ impl LiveVoiceController {
             return cloud
                 .outbound_tx
                 .try_send(CloudOutbound::ClientText(text.into()))
+                .is_ok();
+        }
+        false
+    }
+
+    /// Streams a masked desktop JPEG frame into an active `Gemini Live` session via
+    /// `realtimeInput.video`. Skips cleanly while a `toolCall` is in flight.
+    pub fn send_cloud_video_frame(&self, jpeg_bytes: Vec<u8>) -> bool {
+        if self.tool_call_paused.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(ref cloud) = self.active_cloud
+            && cloud.mode == VoiceMode::GeminiLive
+        {
+            return cloud
+                .outbound_tx
+                .try_send(CloudOutbound::VideoFrame(jpeg_bytes))
+                .is_ok();
+        }
+        false
+    }
+
+    /// Sends one or more `toolResponse` results back to an active `Gemini Live` session,
+    /// resuming outbound `realtimeInput` and optionally pushing a fresh post-action masked JPEG
+    /// immediately after the `toolResponse` flushes.
+    pub async fn send_cloud_tool_response(
+        &self,
+        responses: Vec<ToolCallResponse>,
+        post_frame_jpeg: Option<Vec<u8>>,
+    ) -> bool {
+        let tx = self
+            .active_cloud
+            .as_ref()
+            .filter(|c| c.mode == VoiceMode::GeminiLive)
+            .map(|c| c.outbound_tx.clone());
+        if let Some(tx) = tx {
+            return tx
+                .send(CloudOutbound::ToolResponse {
+                    responses,
+                    post_frame_jpeg,
+                })
+                .await
                 .is_ok();
         }
         false
@@ -870,6 +952,9 @@ impl LiveVoiceController {
     }
 
     fn handle_gemini_live_frame(&mut self, clean_pcm: &[f32], vad_event: Option<&VadEvent>) {
+        if self.tool_call_paused.load(Ordering::Acquire) {
+            return;
+        }
         let Some(ref cloud) = self.active_cloud else {
             return;
         };
@@ -941,27 +1026,66 @@ impl LiveVoiceController {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let events_tx = self.events_tx.clone();
         let speaking = Arc::clone(&self.speaking);
+        let tool_call_paused = Arc::clone(&self.tool_call_paused);
         let gen_counter = Arc::clone(&self.generation_counter);
 
         let task = tokio::spawn(async move {
             let mut state = CloudPumpState::new(gen_counter);
+            let mut in_flight_tool_ids: HashSet<String> = HashSet::new();
+            tool_call_paused.store(false, Ordering::Release);
             let (mut writer, mut reader) = transport.into_split();
             loop {
                 tokio::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
+                            tool_call_paused.store(false, Ordering::Release);
                             let _ = writer.close().await;
                             break;
                         }
                     }
                     outbound = outbound_rx.recv() => {
                         let Some(cmd) = outbound else {
+                            tool_call_paused.store(false, Ordering::Release);
                             let _ = writer.close().await;
                             break;
                         };
+                        let paused = tool_call_paused.load(Ordering::Acquire);
                         let send_res = match cmd {
+                            CloudOutbound::Audio(_)
+                            | CloudOutbound::VideoFrame(_)
+                            | CloudOutbound::ActivityStart
+                            | CloudOutbound::ActivityEnd
+                                if paused =>
+                            {
+                                // CRITICAL WS 1008 GUARD: never send realtimeInput while a
+                                // toolCall is awaiting toolResponse.
+                                Ok(())
+                            }
                             CloudOutbound::Audio(pcm) => writer.send_audio(&pcm).await,
+                            CloudOutbound::VideoFrame(jpeg) => {
+                                writer.send_video_frame("image/jpeg", &jpeg).await
+                            }
+                            CloudOutbound::ToolResponse {
+                                responses,
+                                post_frame_jpeg,
+                            } => {
+                                let res = writer.send_tool_response(&responses).await;
+                                for r in &responses {
+                                    in_flight_tool_ids.remove(&r.id);
+                                }
+                                if in_flight_tool_ids.is_empty() {
+                                    tool_call_paused.store(false, Ordering::Release);
+                                }
+                                if res.is_ok()
+                                    && in_flight_tool_ids.is_empty()
+                                    && let Some(jpeg) = post_frame_jpeg
+                                {
+                                    writer.send_video_frame("image/jpeg", &jpeg).await
+                                } else {
+                                    res
+                                }
+                            }
                             CloudOutbound::ActivityStart => {
                                 state.turn_started = Instant::now();
                                 writer.send_activity_start().await
@@ -972,6 +1096,7 @@ impl LiveVoiceController {
                         };
                         if let Err(err) = send_res {
                             tracing::warn!(error = %err, "gemini live send error");
+                            tool_call_paused.store(false, Ordering::Release);
                             let _ = events_tx.send(VoiceEvent::Error {
                                 message: format!("Gemini Live send error: {err}"),
                             });
@@ -988,6 +1113,23 @@ impl LiveVoiceController {
                                 }
                             }
                             Ok(RealtimeInbound::Event(ev)) => {
+                                // Update WS 1008 tool-call pause lock BEFORE broadcasting events
+                                // so concurrent audio/video senders freeze instantaneously!
+                                match &ev {
+                                    RealtimeEvent::ToolCall { call_id, .. } => {
+                                        in_flight_tool_ids.insert(call_id.clone());
+                                        tool_call_paused.store(true, Ordering::Release);
+                                    }
+                                    RealtimeEvent::ToolCallCancellation { ids } => {
+                                        for id in ids {
+                                            in_flight_tool_ids.remove(id);
+                                        }
+                                        if in_flight_tool_ids.is_empty() {
+                                            tool_call_paused.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 match state.handle_event(Ok(ev), &events_tx, &speaking, true) {
                                     PumpAction::Continue => {}
                                     PumpAction::ReconnectGemini { handle } => {
@@ -995,6 +1137,8 @@ impl LiveVoiceController {
                                             has_handle = handle.is_some(),
                                             "gemini live reconnecting on GoAway with resumption handle"
                                         );
+                                        in_flight_tool_ids.clear();
+                                        tool_call_paused.store(false, Ordering::Release);
                                         let _ = writer.close().await;
                                         let next_cfg = match handle {
                                             Some(h) => base_config.clone().with_resumption_handle(h),
@@ -1015,11 +1159,15 @@ impl LiveVoiceController {
                                             }
                                         }
                                     }
-                                    PumpAction::Stop => break,
+                                    PumpAction::Stop => {
+                                        tool_call_paused.store(false, Ordering::Release);
+                                        break;
+                                    }
                                 }
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "gemini live inbound error");
+                                tool_call_paused.store(false, Ordering::Release);
                                 let _ = events_tx.send(VoiceEvent::Error {
                                     message: format!("Gemini Live connection error: {err}"),
                                 });
@@ -1075,7 +1223,9 @@ impl LiveVoiceController {
                             CloudOutbound::ClearAudio => writer.clear_audio_buffer().await,
                             CloudOutbound::ActivityStart
                             | CloudOutbound::ActivityEnd
-                            | CloudOutbound::ClientText(_) => Ok(()),
+                            | CloudOutbound::ClientText(_)
+                            | CloudOutbound::VideoFrame(_)
+                            | CloudOutbound::ToolResponse { .. } => Ok(()),
                         };
                         if let Err(err) = send_res {
                             tracing::warn!(error = %err, "openai realtime send error");
@@ -1123,6 +1273,7 @@ impl LiveVoiceController {
     async fn teardown_active_transports(&mut self) {
         let _ = self.speculative.retract().await;
         self.active_speculative_gen = None;
+        self.tool_call_paused.store(false, Ordering::Release);
 
         if let Some(cloud) = self.active_cloud.take() {
             let _ = cloud.shutdown_tx.send(true);
@@ -1343,7 +1494,32 @@ impl CloudPumpState {
                 return PumpAction::Stop;
             }
             Ok(RealtimeEvent::Closed) | Err(_) => return PumpAction::Stop,
-            Ok(RealtimeEvent::ToolCallDelta { .. } | RealtimeEvent::ToolCall { .. }) => {}
+            Ok(RealtimeEvent::ToolCall {
+                call_id,
+                name,
+                arguments_json,
+            }) => {
+                if flush_on_turn_complete && !self.user_turn_text.trim().is_empty() {
+                    let final_text = std::mem::take(&mut self.user_turn_text);
+                    let latency_ms =
+                        u64::try_from(self.turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let _ = events_tx.send(VoiceEvent::FinalTranscript {
+                        generation: self.active_gen,
+                        text: final_text.trim().to_owned(),
+                        latency_ms,
+                    });
+                    self.active_gen = self.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                }
+                let _ = events_tx.send(VoiceEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments_json,
+                });
+            }
+            Ok(RealtimeEvent::ToolCallCancellation { ids }) => {
+                let _ = events_tx.send(VoiceEvent::ToolCallCancelled { ids });
+            }
+            Ok(RealtimeEvent::ToolCallDelta { .. }) => {}
         }
         PumpAction::Continue
     }

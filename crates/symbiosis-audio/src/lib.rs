@@ -71,6 +71,8 @@ pub use playback::{
 pub use realtime::{
     DEFAULT_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig,
     OpenAiRealtimeTransport, RealtimeEvent, ResumptionCheckpoint,
+    SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION, ToolCallResponse, build_tool_response_payload,
+    desktop_tool_declarations,
 };
 pub use resample::{
     AudioMeterReading, DynamicIslandWaveformMeter, MIN_DBFS, ResampleQuality, Resampler,

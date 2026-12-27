@@ -438,6 +438,8 @@ pub struct AccountsResponse {
     pub active_planner: ProviderKind,
     pub active_decider: System1DeciderTier,
     pub ollama_reachable: bool,
+    #[serde(default)]
+    pub gemini_live_ready: bool,
 }
 
 /// Request payload for `PUT /v1/accounts/select`.
