@@ -828,13 +828,30 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
         }
     }
 
-    async fn run_orchestrated_turn(&self, input: TurnInput, label: &str) -> SessionCommandResponse {
+    async fn run_orchestrated_turn(
+        &self,
+        input: TurnInput,
+        label: &str,
+    ) -> Option<SessionCommandResponse> {
         let mut orch = self.orchestrator.lock().await;
         // Sync latest runtime mode & safety policy onto persistent orchestrator.
         orch.set_mode(self.runtime.mode());
         orch.set_safety_policy(self.runtime.safety().safety);
         let report = orch.run_turn(input).await;
         drop(orch);
+
+        // If native capture is temporarily unavailable (e.g. monitor DPMS off / locked screen),
+        // yield to BrokerRuntimeState::submit_command so L0 SafetyGate & pending approval queueing
+        // still evaluate the command cleanly without stalling.
+        if let TurnOutcome::Failed { ref reason } = report.outcome
+            && reason.starts_with("capture failed:")
+        {
+            tracing::warn!(
+                error = %reason,
+                "live capture unavailable for orchestrated turn; falling back to local policy evaluation"
+            );
+            return None;
+        }
 
         let action_id = report
             .replay
@@ -876,7 +893,7 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
                 format!("Turn settled: {other:?}"),
             ),
         };
-        SessionCommandResponse {
+        Some(SessionCommandResponse {
             action_id,
             risk_tier,
             allowed,
@@ -884,7 +901,7 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
             executed,
             verdict,
             reasons: Vec::new(),
-        }
+        })
     }
 }
 
@@ -993,14 +1010,12 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
     ) -> Option<SessionCommandResponse> {
         let mut input = TurnInput::text(&req.text);
         input.surface = req.surface;
-        Some(self.run_orchestrated_turn(input, "text").await)
+        self.run_orchestrated_turn(input, "text").await
     }
 
     async fn on_execute_voice_command(&self, text: &str) -> Option<SessionCommandResponse> {
-        Some(
-            self.run_orchestrated_turn(TurnInput::voice(text), "voice")
-                .await,
-        )
+        self.run_orchestrated_turn(TurnInput::voice(text), "voice")
+            .await
     }
 
     async fn on_voice_start(

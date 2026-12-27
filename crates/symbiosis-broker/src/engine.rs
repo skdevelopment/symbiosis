@@ -1021,6 +1021,51 @@ impl<D: DesktopDriver> Orchestrator<D> {
         }
         ledger.scope_parse_us += elapsed_us(t_scope);
 
+        // === STAGE 2b: Deterministic L0 SafetyGate Pre-Screen on Raw Utterance ===
+        // Block obfuscated HardForbidden shell / credential payloads BEFORE screen capture
+        // or calling any LLM planner so dangerous commands never reach a model or stall on capture.
+        let t_prescreen = Instant::now();
+        let probe_action = Action {
+            id: format!("act-l0-{}", &Uuid::new_v4().to_string()[..8]),
+            kind: ActionKind::ShellCommand,
+            target: None,
+            payload: Some(input.utterance.clone()),
+            origin: Origin::User,
+            semantic_tags: vec!["shell".to_owned()],
+        };
+        let prescreen_decision = self
+            .safety_gate
+            .evaluate_with_config(&probe_action, &self.config.safety_policy);
+        ledger.safety_gate_us += elapsed_us(t_prescreen);
+        if prescreen_decision.is_blocked() {
+            let reason = format!(
+                "action blocked by L0 SafetyGate: {}",
+                prescreen_decision.reasons.join("; ")
+            );
+            self.runtime.publish(BrokerStreamEvent::SafetyVerdict {
+                action_id: probe_action.id,
+                risk_tier: prescreen_decision.risk_tier,
+                allowed: false,
+                requires_human_approval: false,
+                reasons: prescreen_decision.reasons,
+                timestamp_ms: now_ms,
+            });
+            return self.finish_report(
+                &input.utterance,
+                TurnOutcome::Blocked { reason },
+                planner_calls,
+                decider_calls,
+                steps_executed,
+                masked_password_boxes,
+                caret_flickers_suppressed,
+                Vec::new(),
+                0,
+                None,
+                ledger,
+                turn_replay,
+            );
+        }
+
         // === STAGE 3: Hardware Preemption Check (`MotionRing` / `Esc×2` / Driver) ===
         let t_preempt = Instant::now();
         if let Some((reason, lat_us)) = self.check_preemption(&input.physical_mouse_samples).await {

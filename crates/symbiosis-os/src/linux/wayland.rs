@@ -1537,6 +1537,7 @@ fn create_memfd_file(name: &str, size: usize) -> Result<File, OsError> {
     Ok(file)
 }
 
+#[allow(clippy::too_many_lines)]
 fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
     let conn = WlConnection::connect_to_env()
         .map_err(|e| OsError::Driver(format!("Wayland connection failed: {e}")))?;
@@ -1592,13 +1593,29 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
         (),
     );
     frame.copy(&buffer);
+    let _ = event_queue.flush();
 
-    for _ in 0..32 {
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while !state.frame_ready && !state.frame_failed {
         event_queue
-            .blocking_dispatch(&mut state)
+            .dispatch_pending(&mut state)
             .map_err(|e| OsError::Driver(format!("wlr-screencopy dispatch failed: {e}")))?;
         if state.frame_ready || state.frame_failed {
             break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if let Some(read_guard) = event_queue.prepare_read() {
+            let fd = read_guard.connection_fd().as_raw_fd();
+            let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(800).max(1);
+            let ready_to_read = poll_fd_readable(fd, timeout_ms);
+            if ready_to_read {
+                let _ = read_guard.read();
+            } else {
+                drop(read_guard);
+                break;
+            }
         }
     }
 
@@ -1606,9 +1623,15 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
     pool.destroy();
     frame.destroy();
 
-    if state.frame_failed || !state.frame_ready {
+    if state.frame_failed {
         return Err(OsError::Driver(
             "wlr-screencopy frame copy failed".to_owned(),
+        ));
+    }
+    if !state.frame_ready {
+        return Err(OsError::Driver(
+            "wlr-screencopy timed out (monitor may be asleep/DPMS off or session locked)"
+                .to_owned(),
         ));
     }
 
@@ -1635,6 +1658,18 @@ fn capture_via_wlr_screencopy() -> Result<RawWaylandFrame, OsError> {
         is_rgb3: false,
         pixels,
     })
+}
+
+#[allow(unsafe_code)]
+fn poll_fd_readable(fd: i32, timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack `libc::pollfd` for a single descriptor.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 
 fn capture_via_grim() -> Result<RawWaylandFrame, OsError> {
@@ -2781,7 +2816,11 @@ impl WaylandDesktopDriver {
 
         let (mut raw, snap) = tokio::task::spawn_blocking(move || {
             let snap = query_compositor_snapshot(compositor);
-            let frame = capture_via_wlr_screencopy().or_else(|_| capture_via_grim())?;
+            let frame = match capture_via_wlr_screencopy() {
+                Ok(f) => f,
+                Err(OsError::Unsupported(_)) => capture_via_grim()?,
+                Err(err) => return Err(err),
+            };
             Ok::<_, OsError>((frame, snap))
         })
         .await
