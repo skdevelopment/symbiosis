@@ -41,13 +41,14 @@ pub use mcp_connect::{
 pub use models::{
     AccountsResponse, ApprovalAttestRequest, ApprovalAttestResponse, BridgeDiscovery,
     BrokerStreamEvent, CapabilitiesView, CliBridgeConfigView, CreateWorkflowRequest,
-    DoctorResponse, LatencyBreakdown, PendingApprovalView, PendingApprovalsResponse, ProviderPatch,
-    ProviderView, ProvidersResponse, ReplayResponse, ReplayStep, SafetyResponse, SaveSecretRequest,
-    SaveSecretResponse, SelectAccountRequest, SelectAccountResponse, SessionCommandRequest,
-    SessionCommandResponse, SessionSpend, StatusResponse, StopResponse, System1DeciderTier,
-    TestApprovalRequest, TestApprovalResponse, UpdateProvidersRequest, UpdateSafetyRequest,
-    UpdateVoiceModeRequest, VoiceReadinessSnapshot, VoiceState, VoiceStatusResponse,
-    VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
+    DoctorResponse, LatencyBreakdown, MicTestResponse, PendingApprovalView,
+    PendingApprovalsResponse, ProviderPatch, ProviderView, ProvidersResponse, ReplayResponse,
+    ReplayStep, SafetyResponse, SaveSecretRequest, SaveSecretResponse, SelectAccountRequest,
+    SelectAccountResponse, SessionCommandRequest, SessionCommandResponse, SessionSpend,
+    StatusResponse, StopResponse, System1DeciderTier, TestApprovalRequest, TestApprovalResponse,
+    TestMicRequest, UpdateProvidersRequest, UpdateSafetyRequest, UpdateVoiceModeRequest,
+    VoiceDevicesResponse, VoiceInputDeviceView, VoiceReadinessSnapshot, VoiceState,
+    VoiceStatusResponse, VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
 };
 pub use store::{BrokerRuntimeState, LiveExecutionHook, probe_ollama_loopback};
 
@@ -80,6 +81,8 @@ impl LocalOriginGuard {
             "tauri://localhost",
             "http://tauri.localhost",
             "https://tauri.localhost",
+            "http://127.0.0.1:1420",
+            "http://localhost:1420",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -96,7 +99,7 @@ impl LocalOriginGuard {
         self
     }
 
-    /// Validates `Host`, `Sec-Fetch-Site`, and `Origin` without requiring Bearer auth
+    /// Validates `Host`, `Origin`, and `Sec-Fetch-Site` without requiring Bearer auth
     /// (used for public minimal `GET /v1/health` and verified local CORS preflights).
     pub fn verify_origin_and_host(&self, headers: &HeaderMap) -> Result<(), GuardError> {
         let host = headers
@@ -107,16 +110,22 @@ impl LocalOriginGuard {
             return Err(GuardError::InvalidHost(host.to_owned()));
         }
 
+        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            if !self.is_allowed_origin(origin) {
+                return Err(GuardError::UntrustedOrigin(origin.to_owned()));
+            }
+            // Origin is explicitly in our strict desktop loopback allowlist (e.g.
+            // `tauri://localhost`, `http://tauri.localhost`, `http://127.0.0.1:1420`).
+            // WebViews legitimately emit `Sec-Fetch-Site: cross-site` for `tauri://localhost`
+            // -> `http://127.0.0.1:<port>`, while non-OPTIONS protected routes still enforce
+            // constant-time Bearer token auth.
+            return Ok(());
+        }
+
         if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
             && fetch_site.eq_ignore_ascii_case("cross-site")
         {
             return Err(GuardError::CrossSiteFetch(fetch_site.to_owned()));
-        }
-
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-            && !self.is_allowed_origin(origin)
-        {
-            return Err(GuardError::UntrustedOrigin(origin.to_owned()));
         }
 
         Ok(())
@@ -231,6 +240,8 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
             get(get_safety_handler).put(put_safety_handler),
         )
         .route("/v1/voice/status", get(get_voice_status_handler))
+        .route("/v1/voice/devices", get(get_voice_devices_handler))
+        .route("/v1/voice/test-mic", post(post_voice_test_mic_handler))
         .route("/v1/voice/mode", put(put_voice_mode_handler))
         .route("/v1/voice/start", post(post_voice_start_handler))
         .route("/v1/voice/stop", post(post_voice_stop_handler))
@@ -258,8 +269,36 @@ pub fn build_loopback_router(state: Arc<ApiState>) -> Router {
 
     public_routes
         .merge(protected_routes)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            cors_preflight_middleware,
+        ))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(state)
+}
+
+async fn cors_preflight_middleware(
+    State(state): State<Arc<ApiState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == Method::OPTIONS {
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        return match state.guard.verify_origin_and_host(request.headers()) {
+            Ok(()) => {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                attach_local_cors_headers(&mut resp, origin.as_deref());
+                resp
+            }
+            Err(err) => (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+        };
+    }
+
+    next.run(request).await
 }
 
 async fn origin_only_middleware(
@@ -291,24 +330,17 @@ async fn guard_middleware(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    if request.method() == Method::OPTIONS {
-        return match state.guard.verify_origin_and_host(request.headers()) {
-            Ok(()) => {
-                let mut resp = StatusCode::NO_CONTENT.into_response();
-                attach_local_cors_headers(&mut resp, origin.as_deref());
-                resp
-            }
-            Err(err) => (StatusCode::FORBIDDEN, err.to_string()).into_response(),
-        };
-    }
-
     match state.guard.verify_headers(request.headers()) {
         Ok(()) => {
             let mut resp = next.run(request).await;
             attach_local_cors_headers(&mut resp, origin.as_deref());
             resp
         }
-        Err(GuardError::Unauthorized) => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        Err(GuardError::Unauthorized) => {
+            let mut resp = (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            attach_local_cors_headers(&mut resp, origin.as_deref());
+            resp
+        }
         Err(err) => (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     }
 }
@@ -327,6 +359,10 @@ fn attach_local_cors_headers(resp: &mut Response, verified_origin: Option<&str>)
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
         );
     }
 }
@@ -474,6 +510,24 @@ async fn put_safety_handler(
 
 async fn get_voice_status_handler(State(state): State<Arc<ApiState>>) -> Json<VoiceStatusResponse> {
     Json(state.runtime.voice_status_live().await)
+}
+
+async fn get_voice_devices_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Json<VoiceDevicesResponse> {
+    Json(state.runtime.voice_devices().await)
+}
+
+async fn post_voice_test_mic_handler(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<TestMicRequest>>,
+) -> Json<MicTestResponse> {
+    Json(
+        state
+            .runtime
+            .test_mic(body.map(|Json(v)| v).unwrap_or_default())
+            .await,
+    )
 }
 
 async fn put_voice_mode_handler(

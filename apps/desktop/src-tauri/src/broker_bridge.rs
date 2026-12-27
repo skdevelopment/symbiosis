@@ -212,18 +212,29 @@ pub fn decode_http_body_bytes(headers: &str, body_bytes: &[u8]) -> Result<String
     Ok(text.trim().to_owned())
 }
 
-/// Sends an authenticated HTTP/1.1 request strictly over `127.0.0.1` loopback.
+/// Sends an authenticated HTTP/1.1 request strictly over `127.0.0.1` loopback with default timeout.
 pub fn send_loopback_http(
     info: &BrokerConnectionInfo,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    send_loopback_http_with_timeout(info, method, path, body, Duration::from_secs(5))
+}
+
+/// Sends an authenticated HTTP/1.1 request strictly over `127.0.0.1` loopback with an explicit read timeout.
+pub fn send_loopback_http_with_timeout(
+    info: &BrokerConnectionInfo,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    read_timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(650))
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
         .map_err(|err| format!("loopback connect failed: {err}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
     let payload = body.unwrap_or("");
     let content_headers = if body.is_some() {
@@ -355,7 +366,13 @@ pub fn submit_broker_command(
         "surface": surface,
     });
     let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-    send_loopback_http(&info, "POST", "/v1/session/command", Some(&encoded))
+    send_loopback_http_with_timeout(
+        &info,
+        "POST",
+        "/v1/session/command",
+        Some(&encoded),
+        Duration::from_secs(60),
+    )
 }
 
 /// Detects host OS capabilities (enriched from live broker `GET /v1/doctor` when connected)
@@ -582,6 +599,43 @@ pub struct SafetySettingsPatch {
     pub confirm_outbound_messages: Option<bool>,
     pub confirm_new_recipients: Option<bool>,
     pub confirm_system_settings: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInputDeviceView {
+    pub id: String,
+    pub name: String,
+    pub backend: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceDevicesResponse {
+    pub devices: Vec<VoiceInputDeviceView>,
+    #[serde(default)]
+    pub default_device: Option<String>,
+    pub capture_backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicTestResponse {
+    pub ok: bool,
+    pub device_name: String,
+    pub backend: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_ms: u64,
+    pub frames_captured: usize,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+    pub peak_level_pct: u8,
+    pub waveform_bars: Vec<u8>,
+    pub signal_detected: bool,
+    pub message: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1289,49 +1343,95 @@ pub fn get_voice_status(fallback: &LocalBridgeFallbackState) -> VoiceBridgeState
         .unwrap_or_default()
 }
 
+/// Lists available native audio input devices via `GET /v1/voice/devices`.
+pub fn list_voice_devices() -> Result<VoiceDevicesResponse, String> {
+    let info = discover_broker_info().ok_or_else(|| {
+        "no local symbiosis-broker running on 127.0.0.1 (start `symbiosis up`)".to_owned()
+    })?;
+    let raw = send_loopback_http(&info, "GET", "/v1/voice/devices", None)?;
+    serde_json::from_value(raw).map_err(|err| format!("failed to parse voice devices: {err}"))
+}
+
+/// Runs a bounded native Rust microphone capture test via `POST /v1/voice/test-mic`
+/// (bypassing `WebView` `getUserMedia` completely).
+pub fn test_microphone(
+    device: Option<&str>,
+    duration_ms: Option<u64>,
+) -> Result<MicTestResponse, String> {
+    let info = discover_broker_info().ok_or_else(|| {
+        "no local symbiosis-broker running on 127.0.0.1 (start `symbiosis up`)".to_owned()
+    })?;
+    let payload = serde_json::json!({
+        "device": device.map(str::trim).filter(|s| !s.is_empty()),
+        "duration_ms": duration_ms,
+    });
+    let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+    let raw = send_loopback_http_with_timeout(
+        &info,
+        "POST",
+        "/v1/voice/test-mic",
+        Some(&encoded),
+        Duration::from_secs(8),
+    )?;
+    serde_json::from_value(raw).map_err(|err| format!("failed to parse mic test result: {err}"))
+}
+
 /// Starts voice capture (`POST /v1/voice/start`).
 pub fn voice_start(
     fallback: &LocalBridgeFallbackState,
     voice_mode: Option<String>,
     trigger_mode: Option<String>,
 ) -> Result<VoiceBridgeState, String> {
-    let next = {
-        let mut guard = fallback
+    let desired = {
+        let guard = fallback
             .0
             .lock()
             .map_err(|_| "voice state lock poisoned".to_owned())?;
+        let mut next = guard.voice.clone();
         if let Some(m) = voice_mode {
-            guard.voice.voice_mode = normalize_voice_mode(&m);
+            next.voice_mode = normalize_voice_mode(&m);
         }
         if let Some(t) = trigger_mode {
-            guard.voice.trigger_mode = normalize_trigger_mode(&t);
+            next.trigger_mode = normalize_trigger_mode(&t);
         }
-        guard.voice.listening = true;
-        "Listening...".clone_into(&mut guard.voice.status);
-        guard.voice.clone()
+        next.listening = true;
+        "Listening...".clone_into(&mut next.status);
+        next
     };
 
     if let Some(info) = discover_broker_info() {
         let payload = serde_json::json!({
-            "voice_mode": next.voice_mode,
-            "input_mode": next.trigger_mode,
+            "voice_mode": desired.voice_mode,
+            "input_mode": desired.trigger_mode,
         });
-        if let Ok(encoded) = serde_json::to_string(&payload)
-            && let Ok(raw) = send_loopback_http(&info, "POST", "/v1/voice/start", Some(&encoded))
-            && let Some(parsed) = parse_broker_voice_status(&raw)
-        {
-            if let Ok(mut guard) = fallback.0.lock() {
-                guard.voice = parsed.clone();
-            }
-            return Ok(parsed);
+        let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+        let raw = send_loopback_http(&info, "POST", "/v1/voice/start", Some(&encoded))?;
+        let parsed = parse_broker_voice_status(&raw)
+            .ok_or_else(|| "broker returned unexpected /v1/voice/start payload".to_owned())?;
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.voice = parsed.clone();
         }
+        return Ok(parsed);
     }
 
-    Ok(next)
+    if let Ok(mut guard) = fallback.0.lock() {
+        guard.voice = desired.clone();
+    }
+    Ok(desired)
 }
 
 /// Stops voice capture (`POST /v1/voice/stop`).
 pub fn voice_stop(fallback: &LocalBridgeFallbackState) -> Result<VoiceBridgeState, String> {
+    if let Some(info) = discover_broker_info() {
+        let raw = send_loopback_http(&info, "POST", "/v1/voice/stop", None)?;
+        let parsed = parse_broker_voice_status(&raw)
+            .ok_or_else(|| "broker returned unexpected /v1/voice/stop payload".to_owned())?;
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.voice = parsed.clone();
+        }
+        return Ok(parsed);
+    }
+
     let next = {
         let mut guard = fallback
             .0
@@ -1341,17 +1441,6 @@ pub fn voice_stop(fallback: &LocalBridgeFallbackState) -> Result<VoiceBridgeStat
         "Click mic or press Alt+Space to talk".clone_into(&mut guard.voice.status);
         guard.voice.clone()
     };
-
-    if let Some(info) = discover_broker_info()
-        && let Ok(raw) = send_loopback_http(&info, "POST", "/v1/voice/stop", None)
-        && let Some(parsed) = parse_broker_voice_status(&raw)
-    {
-        if let Ok(mut guard) = fallback.0.lock() {
-            guard.voice = parsed.clone();
-        }
-        return Ok(parsed);
-    }
-
     Ok(next)
 }
 
@@ -1361,38 +1450,41 @@ pub fn set_voice_mode(
     voice_mode: &str,
     trigger_mode: Option<String>,
 ) -> Result<VoiceBridgeState, String> {
-    let next = {
-        let mut guard = fallback
+    let desired = {
+        let guard = fallback
             .0
             .lock()
             .map_err(|_| "voice state lock poisoned".to_owned())?;
-        guard.voice.voice_mode = normalize_voice_mode(voice_mode);
+        let mut next = guard.voice.clone();
+        next.voice_mode = normalize_voice_mode(voice_mode);
         if let Some(t) = trigger_mode {
-            guard.voice.trigger_mode = normalize_trigger_mode(&t);
+            next.trigger_mode = normalize_trigger_mode(&t);
         }
-        guard.voice.clone()
+        next
     };
 
     if let Some(info) = discover_broker_info() {
         let payload = serde_json::json!({
-            "voice_mode": next.voice_mode,
-            "input_mode": next.trigger_mode,
+            "voice_mode": desired.voice_mode,
+            "input_mode": desired.trigger_mode,
         });
-        if let Ok(encoded) = serde_json::to_string(&payload)
-            && let Ok(raw) = send_loopback_http(&info, "PUT", "/v1/voice/mode", Some(&encoded))
-            && let Some(parsed) = parse_broker_voice_status(&raw)
-        {
-            if let Ok(mut guard) = fallback.0.lock() {
-                guard.voice = parsed.clone();
-            }
-            return Ok(parsed);
+        let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+        let raw = send_loopback_http(&info, "PUT", "/v1/voice/mode", Some(&encoded))?;
+        let parsed = parse_broker_voice_status(&raw)
+            .ok_or_else(|| "broker returned unexpected /v1/voice/mode payload".to_owned())?;
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.voice = parsed.clone();
         }
+        return Ok(parsed);
     }
 
-    Ok(next)
+    if let Ok(mut guard) = fallback.0.lock() {
+        guard.voice = desired.clone();
+    }
+    Ok(desired)
 }
 
-/// Submits a finalized voice transcript (`POST /v1/voice/transcript`, falling back to `POST /v1/session/command`).
+/// Submits a finalized voice transcript (`POST /v1/voice/transcript`).
 pub fn submit_voice_transcript(
     fallback: &LocalBridgeFallbackState,
     transcript: &str,
@@ -1403,11 +1495,6 @@ pub fn submit_voice_transcript(
         return Err("voice transcript must not be empty".to_owned());
     }
 
-    if let Ok(mut guard) = fallback.0.lock() {
-        guard.voice.last_transcript = Some(trimmed.to_owned());
-        guard.voice.status = format!("Heard: {trimmed}");
-    }
-
     if let Some(info) = discover_broker_info() {
         let payload = serde_json::json!({
             "text": trimmed,
@@ -1415,13 +1502,23 @@ pub fn submit_voice_transcript(
             "target_app": target_app,
         });
         let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-        if let Ok(resp) = send_loopback_http(&info, "POST", "/v1/voice/transcript", Some(&encoded))
-        {
-            return Ok(resp);
+        let resp = send_loopback_http_with_timeout(
+            &info,
+            "POST",
+            "/v1/voice/transcript",
+            Some(&encoded),
+            Duration::from_secs(60),
+        )?;
+        if let Ok(mut guard) = fallback.0.lock() {
+            guard.voice.last_transcript = Some(trimmed.to_owned());
+            guard.voice.status = format!("Heard: {trimmed}");
         }
-        if let Ok(resp) = send_loopback_http(&info, "POST", "/v1/session/command", Some(&encoded)) {
-            return Ok(resp);
-        }
+        return Ok(resp);
+    }
+
+    if let Ok(mut guard) = fallback.0.lock() {
+        guard.voice.last_transcript = Some(trimmed.to_owned());
+        guard.voice.status = format!("Heard: {trimmed}");
     }
 
     Ok(serde_json::json!({
@@ -1685,5 +1782,92 @@ mod tests {
         assert_eq!(voice.trigger_mode, "hands_free_vad");
         assert!(voice.mic_detected);
         assert_eq!(voice.mic_device.as_deref(), Some("PipeWire Default Mic"));
+    }
+
+    #[test]
+    fn loopback_http_handles_voice_devices_and_mic_test_payloads() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).expect("read req");
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let body = if req_str.starts_with("GET /v1/voice/devices") {
+                    serde_json::json!({
+                        "devices": [{
+                            "id": "alsa_input.c270",
+                            "name": "Logitech C270",
+                            "backend": "pipewire",
+                            "sample_rate": 48_000,
+                            "channels": 1,
+                            "is_default": true
+                        }],
+                        "default_device": "Logitech C270",
+                        "capture_backend": "pipewire"
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": true,
+                        "device_name": "Logitech C270",
+                        "backend": "pipewire_subprocess",
+                        "sample_rate": 16_000,
+                        "channels": 1,
+                        "duration_ms": 850,
+                        "frames_captured": 42,
+                        "rms_dbfs": -34.2,
+                        "peak_dbfs": -19.5,
+                        "peak_level_pct": 71,
+                        "waveform_bars": [18, 28, 42, 55, 71, 60, 48, 36, 44, 52, 46, 32, 26, 22, 16, 12],
+                        "signal_detected": true,
+                        "message": "Microphone OK: Logitech C270"
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write resp");
+            }
+        });
+
+        let info = BrokerConnectionInfo {
+            host: "127.0.0.1".to_owned(),
+            port,
+            token: "test-token".to_owned(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            ws_url: format!("ws://127.0.0.1:{port}/v1/events"),
+            protocol_version: "0.1.0".to_owned(),
+            pid: 1,
+            bridge_path: "/tmp/bridge.json".to_owned(),
+        };
+
+        let dev_json =
+            send_loopback_http(&info, "GET", "/v1/voice/devices", None).expect("get devices");
+        let devices: VoiceDevicesResponse =
+            serde_json::from_value(dev_json).expect("parse devices");
+        assert_eq!(devices.devices.len(), 1);
+        assert_eq!(devices.default_device.as_deref(), Some("Logitech C270"));
+
+        let mic_json = send_loopback_http_with_timeout(
+            &info,
+            "POST",
+            "/v1/voice/test-mic",
+            Some(r#"{"duration_ms":850}"#),
+            Duration::from_secs(4),
+        )
+        .expect("post test-mic");
+        let mic: MicTestResponse = serde_json::from_value(mic_json).expect("parse mic test");
+        assert!(mic.ok);
+        assert!(mic.signal_detected);
+        assert_eq!(mic.frames_captured, 42);
+        assert_eq!(mic.waveform_bars.len(), 16);
+
+        server.join().expect("server thread");
     }
 }

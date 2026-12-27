@@ -32,6 +32,38 @@ export interface VoiceBridgeState {
   stt_hint?: string | null;
 }
 
+export interface VoiceInputDeviceView {
+  id: string;
+  name: string;
+  backend: string;
+  sample_rate: number;
+  channels: number;
+  is_default: boolean;
+}
+
+export interface VoiceDevicesResponse {
+  devices: VoiceInputDeviceView[];
+  default_device: string | null;
+  capture_backend: string;
+}
+
+export interface MicTestResponse {
+  ok: boolean;
+  device_name: string;
+  backend: string;
+  sample_rate: number;
+  channels: number;
+  duration_ms: number;
+  frames_captured: number;
+  rms_dbfs: number;
+  peak_dbfs: number;
+  peak_level_pct: number;
+  waveform_bars: number[];
+  signal_detected: boolean;
+  message: string;
+  error?: string | null;
+}
+
 export type ProviderAccountKind = "antigravity" | "codex" | "acp" | "claude";
 
 export interface DetectedProviderAccount {

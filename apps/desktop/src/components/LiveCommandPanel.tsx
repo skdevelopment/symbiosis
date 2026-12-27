@@ -126,6 +126,7 @@ export function LiveCommandPanel({
   const [submitting, setSubmitting] = useState(false);
   const [simulatingVoice, setSimulatingVoice] = useState(false);
   const [lastResult, setLastResult] = useState<SessionCommandResponse | null>(null);
+  const [commandError, setCommandError] = useState<string | null>(null);
   const sampleTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -154,9 +155,12 @@ export function LiveCommandPanel({
     const trimmed = text.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
+    setCommandError(null);
     try {
       const res = await onSubmitCommand(trimmed, app ?? targetApp);
       setLastResult(res);
+    } catch (err) {
+      setCommandError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -386,6 +390,20 @@ export function LiveCommandPanel({
           </button>
         ))}
       </div>
+
+      {commandError && (
+        <div
+          role="alert"
+          className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs ${
+            isLight
+              ? "border-rose-500/35 bg-rose-500/15 text-rose-800"
+              : "border-rose-500/35 bg-rose-500/15 text-rose-300"
+          }`}
+        >
+          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+          <span>Command failed: {commandError}</span>
+        </div>
+      )}
 
       {/* Step-by-Step Action Log & Live Stream */}
       {(lastResult || recentSteps.length > 0 || recentEvents.length > 0) && (

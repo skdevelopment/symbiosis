@@ -347,7 +347,14 @@ export function ProvidersPanel({
 
           <button
             type="button"
-            onClick={() => void onRefreshAccounts()}
+            onClick={async () => {
+              try {
+                await onRefreshAccounts();
+                flash("ok", "Refreshed detected provider accounts");
+              } catch (err) {
+                flash("err", err instanceof Error ? err.message : String(err));
+              }
+            }}
             className="flex items-center gap-1.5 rounded-full border border-current/15 px-3 py-1 text-xs font-medium transition hover:border-[var(--lg-accent)]"
           >
             <RefreshCw className="h-3 w-3" />

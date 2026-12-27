@@ -20,8 +20,8 @@ use crate::approval_window::{
 };
 use crate::broker_bridge::{
     BridgeStatusReport, BrokerConnectionInfo, DoctorDiagnostics, LocalBridgeFallbackState,
-    ProviderAccountsReport, SafetySettings, SafetySettingsPatch, SaveSecretResponse,
-    VoiceBridgeState,
+    MicTestResponse, ProviderAccountsReport, SafetySettings, SafetySettingsPatch,
+    SaveSecretResponse, VoiceBridgeState, VoiceDevicesResponse,
 };
 use crate::hotkeys::HotkeyState;
 use crate::tray::AppLifecycleState;
@@ -275,6 +275,22 @@ async fn get_voice_status(
     run_blocking(move || broker_bridge::get_voice_status(&state)).await
 }
 
+/// Lists native host audio input devices (`GET /v1/voice/devices`).
+#[tauri::command]
+async fn list_voice_devices() -> Result<VoiceDevicesResponse, String> {
+    run_blocking(broker_bridge::list_voice_devices).await?
+}
+
+/// Runs a bounded native Rust microphone test (`POST /v1/voice/test-mic`), completely
+/// eliminating `WebKitGTK` / `WebView` `getUserMedia` permission errors.
+#[tauri::command]
+async fn test_microphone(
+    device: Option<String>,
+    duration_ms: Option<u64>,
+) -> Result<MicTestResponse, String> {
+    run_blocking(move || broker_bridge::test_microphone(device.as_deref(), duration_ms)).await?
+}
+
 /// Starts voice capture (`POST /v1/voice/start`).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
@@ -467,6 +483,8 @@ pub fn run() {
             get_safety_settings,
             update_safety_settings,
             get_voice_status,
+            list_voice_devices,
+            test_microphone,
             voice_start,
             voice_stop,
             set_voice_mode,

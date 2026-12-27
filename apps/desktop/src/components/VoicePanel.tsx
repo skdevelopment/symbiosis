@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   Lock,
   Mic,
   MicOff,
   Radio,
+  RefreshCw,
   Send,
   Sparkles,
   Volume2,
   Waves,
 } from "lucide-react";
-import { normalizeWaveform16, useMicAnalyser } from "../lib/useMicAnalyser";
+import { normalizeWaveform16 } from "../lib/useMicAnalyser";
 import type {
+  MicTestResponse,
   VoiceBridgeState,
+  VoiceDevicesResponse,
   VoiceEngineMode,
   VoiceTriggerMode,
 } from "../types";
@@ -74,12 +78,41 @@ export function resolveVoiceEngineOption(id: VoiceEngineMode): VoiceEngineOption
   return VOICE_ENGINE_OPTIONS.find((v) => v.id === id) ?? VOICE_ENGINE_OPTIONS[0];
 }
 
+/** Formats a concise, human-readable summary of a native Rust microphone test result. */
+export function formatMicTestSummary(result: MicTestResponse): {
+  kind: "ok" | "warn" | "err";
+  headline: string;
+  detail: string;
+} {
+  if (!result.ok) {
+    return {
+      kind: "err",
+      headline: "Microphone test failed",
+      detail: result.error || result.message || "Unable to open native microphone input.",
+    };
+  }
+  if (!result.signal_detected) {
+    return {
+      kind: "warn",
+      headline: `Captured ${result.frames_captured} frames (near silent)`,
+      detail: `${result.device_name} · ${result.sample_rate} Hz · ${result.channels}ch · Peak ${result.peak_dbfs.toFixed(1)} dBFS — check mute switch or input gain.`,
+    };
+  }
+  return {
+    kind: "ok",
+    headline: `Microphone OK — ${result.device_name}`,
+    detail: `${result.backend} · ${result.sample_rate} Hz · ${result.channels}ch · ${result.frames_captured} frames · RMS ${result.rms_dbfs.toFixed(1)} dBFS · Peak ${result.peak_dbfs.toFixed(1)} dBFS`,
+  };
+}
+
 interface VoicePanelProps {
   voiceState: VoiceBridgeState;
   waveformBars: number[];
   liveBroker?: boolean;
   onSetVoiceMode: (engine: VoiceEngineMode, triggerMode?: VoiceTriggerMode) => Promise<void>;
   onToggleListening: () => Promise<void>;
+  onTestMicrophone?: (device?: string, durationMs?: number) => Promise<MicTestResponse>;
+  onListVoiceDevices?: () => Promise<VoiceDevicesResponse>;
   onSubmitTranscript: (transcript: string) => Promise<void>;
   isLight: boolean;
 }
@@ -90,13 +123,19 @@ export function VoicePanel({
   liveBroker = false,
   onSetVoiceMode,
   onToggleListening,
+  onTestMicrophone,
+  onListVoiceDevices,
   onSubmitTranscript,
   isLight,
 }: VoicePanelProps) {
-  const [testingPreviewMic, setTestingPreviewMic] = useState(false);
+  const [devicesInfo, setDevicesInfo] = useState<VoiceDevicesResponse | null>(null);
+  const [selectedDevice, setSelectedDevice] = useState<string>("");
+  const [testingMic, setTestingMic] = useState(false);
+  const [togglingVoice, setTogglingVoice] = useState(false);
+  const [micTestResult, setMicTestResult] = useState<MicTestResponse | null>(null);
   const [testPhrase, setTestPhrase] = useState("Scroll down and open the next tab");
   const [sendingPhrase, setSendingPhrase] = useState(false);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -107,25 +146,34 @@ export function VoicePanel({
     };
   }, []);
 
-  // When liveBroker is true, drive waveforms strictly from broker /v1/events (zero duplicate getUserMedia).
-  // Browser WebAudio mic check is reserved strictly for standalone offline preview.
-  const mic = useMicAnalyser(!liveBroker && testingPreviewMic);
+  const refreshDevices = async () => {
+    if (!onListVoiceDevices) return;
+    try {
+      const res = await onListVoiceDevices();
+      setDevicesInfo(res);
+    } catch {
+      // keep existing device info if probe fails
+    }
+  };
+
+  useEffect(() => {
+    void refreshDevices();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveBroker]);
+
+  // 100% native Rust audio levels — NEVER calls WebView `navigator.mediaDevices.getUserMedia`.
   const brokerBars16 = normalizeWaveform16(waveformBars);
-  const activeMeter = liveBroker ? voiceState.listening : testingPreviewMic && mic.micActive;
-  const meterBars = liveBroker
-    ? voiceState.listening
-      ? brokerBars16
-      : brokerBars16.map(() => 10)
-    : mic.micActive
-      ? mic.bars
-      : brokerBars16.map(() => 10);
-  // Never fabricate a 74% fallback signal level when mic capture is unavailable or idle.
-  const effectivePeak = liveBroker
-    ? voiceState.listening
-      ? Math.max(0, ...brokerBars16)
-      : 0
-    : mic.micActive
-      ? mic.peakLevel
+  const testBars16 = micTestResult?.waveform_bars?.length
+    ? normalizeWaveform16(micTestResult.waveform_bars)
+    : null;
+  const activeMeter = voiceState.listening || Boolean(micTestResult?.ok);
+  const meterBars = voiceState.listening
+    ? brokerBars16
+    : testBars16 ?? brokerBars16.map(() => 10);
+  const effectivePeak = voiceState.listening
+    ? Math.max(0, ...brokerBars16)
+    : micTestResult?.ok
+      ? micTestResult.peak_level_pct
       : 0;
 
   const muted = isLight ? "text-slate-600" : "text-zinc-400";
@@ -138,42 +186,114 @@ export function VoicePanel({
   const inputCls = isLight
     ? "bg-white/80 border-slate-900/15 text-slate-900"
     : "bg-black/30 border-white/15 text-zinc-100";
+  const errBadgeCls = isLight
+    ? "bg-rose-500/15 text-rose-700 border-rose-500/30"
+    : "bg-rose-500/15 text-rose-300 border-rose-500/30";
+  const warnBadgeCls = isLight
+    ? "bg-amber-500/15 text-amber-800 border-amber-500/30"
+    : "bg-amber-500/15 text-amber-300 border-amber-500/30";
+  const okBadgeCls = isLight
+    ? "bg-emerald-500/15 text-emerald-800 border-emerald-500/30"
+    : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
 
-  const flash = (msg: string) => {
+  const flash = (kind: "ok" | "warn" | "err", text: string) => {
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
-    setSavedNotice(msg);
+    setNotice({ kind, text });
     noticeTimerRef.current = window.setTimeout(() => {
       noticeTimerRef.current = null;
-      setSavedNotice(null);
-    }, 2400);
+      setNotice(null);
+    }, 4500);
   };
 
   const handleEngineSwitch = async (engine: VoiceEngineMode) => {
-    await onSetVoiceMode(engine, voiceState.trigger_mode);
-    flash(`Voice engine switched to ${resolveVoiceEngineOption(engine).title}`);
+    try {
+      await onSetVoiceMode(engine, voiceState.trigger_mode);
+      flash("ok", `Voice engine switched to ${resolveVoiceEngineOption(engine).title}`);
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleTriggerSwitch = async (trigger: VoiceTriggerMode) => {
-    await onSetVoiceMode(voiceState.voice_mode, trigger);
-    flash(
-      trigger === "hands_free_vad"
-        ? "Hands-Free VAD (Always Listening) enabled"
-        : "Push-to-Talk (Alt+Space) enabled"
-    );
+    try {
+      await onSetVoiceMode(voiceState.voice_mode, trigger);
+      flash(
+        "ok",
+        trigger === "hands_free_vad"
+          ? "Hands-Free VAD (Always Listening) enabled"
+          : "Push-to-Talk (Alt+Space) enabled"
+      );
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : String(err));
+    }
   };
 
-  const handleTestMicrophone = async () => {
-    if (liveBroker) {
+  const handleQuickTestMicrophone = async () => {
+    if (testingMic) return;
+    setTestingMic(true);
+    try {
+      if (onTestMicrophone) {
+        const res = await onTestMicrophone(selectedDevice || undefined, 900);
+        setMicTestResult(res);
+        const formatted = formatMicTestSummary(res);
+        flash(formatted.kind, formatted.headline);
+      } else {
+        await onToggleListening();
+        flash(
+          "ok",
+          voiceState.listening
+            ? "Stopped live broker microphone"
+            : "Started live broker microphone pipeline"
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMicTestResult({
+        ok: false,
+        device_name: selectedDevice || "System Default",
+        backend: "error",
+        sample_rate: 16_000,
+        channels: 1,
+        duration_ms: 0,
+        frames_captured: 0,
+        rms_dbfs: -96,
+        peak_dbfs: -96,
+        peak_level_pct: 0,
+        waveform_bars: [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+        signal_detected: false,
+        message: msg,
+        error: msg,
+      });
+      flash("err", msg);
+    } finally {
+      setTestingMic(false);
+    }
+  };
+
+  const handleToggleLiveVoice = async () => {
+    if (togglingVoice) return;
+    setTogglingVoice(true);
+    try {
       await onToggleListening();
-      flash(
-        voiceState.listening
-          ? "Stopped live broker microphone test"
-          : "Started live broker microphone pipeline"
-      );
-    } else {
-      setTestingPreviewMic((v) => !v);
+      if (!voiceState.listening && voiceState.stt_hint) {
+        const needsKey =
+          voiceState.stt_hint.toLowerCase().includes("save your") ||
+          voiceState.stt_hint.toLowerCase().includes("not installed");
+        flash(needsKey ? "warn" : "ok", voiceState.stt_hint);
+      } else {
+        flash(
+          "ok",
+          voiceState.listening
+            ? "Stopped live voice capture"
+            : "Live voice capture started via native Rust audio"
+        );
+      }
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingVoice(false);
     }
   };
 
@@ -183,13 +303,20 @@ export function VoicePanel({
     setSendingPhrase(true);
     try {
       await onSubmitTranscript(testPhrase.trim());
-      flash(`Sent transcript: "${testPhrase.trim()}"`);
+      flash("ok", `Sent transcript: "${testPhrase.trim()}"`);
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : String(err));
     } finally {
       setSendingPhrase(false);
     }
   };
 
-  const testingActive = liveBroker ? voiceState.listening : testingPreviewMic;
+  const formattedTest = micTestResult ? formatMicTestSummary(micTestResult) : null;
+  const sttNeedsAction =
+    Boolean(voiceState.stt_hint) &&
+    (voiceState.stt_hint!.toLowerCase().includes("save your") ||
+      voiceState.stt_hint!.toLowerCase().includes("not installed") ||
+      voiceState.stt_hint!.toLowerCase().includes("no ggml model"));
 
   return (
     <div className="space-y-6">
@@ -200,21 +327,37 @@ export function VoicePanel({
             Voice &amp; Microphone
           </h2>
           <p className={`text-sm ${muted}`}>
-            Just talk and Symbiosis acts. Pick your speech engine, choose Push-to-Talk or
-            Hands-Free VAD, and test your USB or built-in microphone live.
+            Just talk and Symbiosis acts. Microphone capture runs 100% natively via the Rust
+            broker (PipeWire / PulseAudio / CoreAudio / WASAPI) with zero WebView permission popups.
           </p>
         </div>
 
-        {savedNotice && (
+        {notice && (
           <span
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
-            style={{
-              backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
-              color: "var(--lg-accent-ink)",
-            }}
+            role="status"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+              notice.kind === "err"
+                ? errBadgeCls
+                : notice.kind === "warn"
+                  ? warnBadgeCls
+                  : ""
+            }`}
+            style={
+              notice.kind === "ok"
+                ? {
+                    borderColor: "rgba(var(--lg-accent-rgb), 0.35)",
+                    backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
+                    color: "var(--lg-accent-ink)",
+                  }
+                : undefined
+            }
           >
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            {savedNotice}
+            {notice.kind === "ok" ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>{notice.text}</span>
           </span>
         )}
       </div>
@@ -263,6 +406,23 @@ export function VoicePanel({
             );
           })}
         </div>
+
+        {voiceState.stt_hint && (
+          <div
+            className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+              sttNeedsAction ? warnBadgeCls : cardBg
+            }`}
+          >
+            {sttNeedsAction ? (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--lg-accent-ink)" }} />
+            )}
+            <span>
+              <strong>STT Readiness:</strong> {voiceState.stt_hint}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Push-to-Talk vs Hands-Free VAD */}
@@ -315,59 +475,123 @@ export function VoicePanel({
         </div>
       </div>
 
-      {/* Live Test Microphone Meter */}
+      {/* Native Rust Quick Test Microphone & Live Voice Capture */}
       <div className={`rounded-2xl border p-5 space-y-4 ${cardBg}`}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-sm font-semibold">
               <Waves className="h-4 w-4" style={{ color: "var(--lg-accent-ink)" }} />
-              Live Microphone Test Meter
+              Native Microphone Test &amp; Live Capture
             </div>
             <p className={`text-xs ${muted}`}>
               {liveBroker
                 ? voiceState.listening
-                  ? `Broker audio active: ${voiceState.mic_device ?? "Default System Microphone"} — waveform driven by /v1/events`
+                  ? `Live capture active: ${voiceState.mic_device ?? "Default System Microphone"} — waveform driven by /v1/events`
                   : voiceState.mic_status ||
-                    "Click Test Microphone to start the live broker PipeWire/cpal capture pipeline."
-                : mic.micActive
-                  ? `Browser preview input: ${mic.deviceLabel ?? "System Microphone"} — speak now to test.`
-                  : "Standalone preview — click Test Microphone for a browser-only mic check."}
+                    "Click Quick Test Microphone to sample real frames via native Rust audio (no API keys required)."
+                : "Broker offline — start `symbiosis up` so native Rust audio can test your microphone."}
             </p>
-            {voiceState.stt_hint && (
-              <p className={`text-[11px] ${muted}`}>
-                <strong>STT Readiness:</strong> {voiceState.stt_hint}
-              </p>
-            )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void handleTestMicrophone()}
-              className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition"
+              disabled={testingMic}
+              onClick={() => void handleQuickTestMicrophone()}
+              className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-55"
               style={{
-                backgroundColor: testingActive
-                  ? "rgba(244, 63, 94, 0.18)"
-                  : "var(--lg-accent)",
-                color: testingActive ? (isLight ? "#BE123C" : "#FB7185") : "#071018",
+                backgroundColor: "var(--lg-accent)",
+                color: "#071018",
               }}
             >
-              {testingActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-              {testingActive ? "Stop Mic Test" : "Test Microphone"}
+              {testingMic ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Mic className="h-3.5 w-3.5" />
+              )}
+              {testingMic ? "Testing Mic (1s)…" : "Quick Test Microphone"}
             </button>
 
-            {!liveBroker && (
-              <button
-                type="button"
-                onClick={() => void onToggleListening()}
-                className="flex items-center gap-1.5 rounded-xl border border-current/15 px-3.5 py-2 text-xs font-medium transition hover:border-[var(--lg-accent)]"
-              >
+            <button
+              type="button"
+              disabled={togglingVoice}
+              onClick={() => void handleToggleLiveVoice()}
+              className="flex items-center gap-1.5 rounded-xl border border-current/15 px-3.5 py-2 text-xs font-semibold transition hover:border-[var(--lg-accent)] disabled:opacity-55"
+              style={
+                voiceState.listening
+                  ? {
+                      borderColor: "rgba(244, 63, 94, 0.45)",
+                      backgroundColor: "rgba(244, 63, 94, 0.16)",
+                      color: isLight ? "#BE123C" : "#FB7185",
+                    }
+                  : undefined
+              }
+            >
+              {voiceState.listening ? (
+                <MicOff className="h-3.5 w-3.5" />
+              ) : (
                 <Volume2 className="h-3.5 w-3.5" style={{ color: "var(--lg-accent-ink)" }} />
-                {voiceState.listening ? "Pause Voice Control" : "Start Listening"}
-              </button>
-            )}
+              )}
+              {voiceState.listening ? "Stop Live Voice" : "Start Live Voice"}
+            </button>
           </div>
         </div>
+
+        {/* Native Input Device Selector */}
+        {devicesInfo && devicesInfo.devices.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label className="flex items-center gap-2 flex-1 min-w-[220px]">
+              <span className={`shrink-0 ${muted}`}>Input Device:</span>
+              <select
+                aria-label="Microphone input device"
+                value={selectedDevice}
+                onChange={(e) => setSelectedDevice(e.target.value)}
+                className={`flex-1 rounded-xl border px-3 py-1.5 text-xs outline-none ${inputCls}`}
+              >
+                <option value="">
+                  System Default ({devicesInfo.default_device ?? devicesInfo.devices[0]?.name})
+                </option>
+                {devicesInfo.devices.map((dev) => (
+                  <option key={dev.id} value={dev.id}>
+                    {dev.name} ({dev.backend} · {dev.sample_rate} Hz · {dev.channels}ch)
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() => void refreshDevices()}
+              className="inline-flex items-center gap-1 rounded-xl border border-current/15 px-2.5 py-1.5 text-[11px] font-medium hover:border-[var(--lg-accent)]"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Refresh
+            </button>
+          </div>
+        )}
+
+        {/* Structured Quick Test Result Banner */}
+        {formattedTest && (
+          <div
+            role="status"
+            className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-1 ${
+              formattedTest.kind === "ok"
+                ? okBadgeCls
+                : formattedTest.kind === "warn"
+                  ? warnBadgeCls
+                  : errBadgeCls
+            }`}
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              {formattedTest.kind === "ok" ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{formattedTest.headline}</span>
+            </div>
+            <p className="font-mono text-[11px] opacity-90">{formattedTest.detail}</p>
+          </div>
+        )}
 
         {/* 16-Bar Live Frequency Meter */}
         <div className={`rounded-xl border p-4 space-y-3 ${meterSurface}`}>
@@ -396,9 +620,10 @@ export function VoicePanel({
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <span className={muted}>
-              Signal Level:{" "}
-              <strong className="font-mono">{effectivePeak}%</strong>
-              {!liveBroker && mic.error ? ` · ${mic.error}` : ""}
+              Signal Level: <strong className="font-mono">{effectivePeak}%</strong>
+              {micTestResult?.ok
+                ? ` · RMS ${micTestResult.rms_dbfs.toFixed(1)} dBFS · Peak ${micTestResult.peak_dbfs.toFixed(1)} dBFS`
+                : ""}
             </span>
             <span className="font-mono opacity-80">
               {voiceState.last_transcript

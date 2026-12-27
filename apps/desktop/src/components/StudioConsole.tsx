@@ -18,6 +18,7 @@ import type {
   CreateWorkflowRequest,
   DoctorDiagnostics,
   ExecutionSurface,
+  MicTestResponse,
   OperatingMode,
   PendingApprovalView,
   PendingApprovalsResponse,
@@ -36,6 +37,7 @@ import type {
   ThemeSpec,
   UpdateProvidersRequest,
   VoiceBridgeState,
+  VoiceDevicesResponse,
   VoiceEngineMode,
   VoiceTriggerMode,
   WorkflowDefinition,
@@ -60,6 +62,8 @@ interface StudioConsoleProps {
   onToggleVoice: () => void;
   voiceState: VoiceBridgeState;
   onSetVoiceMode: (engine: VoiceEngineMode, triggerMode?: VoiceTriggerMode) => Promise<void>;
+  onTestMicrophone: (device?: string, durationMs?: number) => Promise<MicTestResponse>;
+  onListVoiceDevices: () => Promise<VoiceDevicesResponse>;
   onSubmitVoiceTranscript: (transcript: string) => Promise<void>;
   waveformBars: number[];
   statusText: string;
@@ -116,6 +120,8 @@ export function StudioConsole({
   onToggleVoice,
   voiceState,
   onSetVoiceMode,
+  onTestMicrophone,
+  onListVoiceDevices,
   onSubmitVoiceTranscript,
   waveformBars,
   statusText,
@@ -499,6 +505,8 @@ export function StudioConsole({
             liveBroker={themeSyncedLive}
             onSetVoiceMode={onSetVoiceMode}
             onToggleListening={async () => onToggleVoice()}
+            onTestMicrophone={onTestMicrophone}
+            onListVoiceDevices={onListVoiceDevices}
             onSubmitTranscript={onSubmitVoiceTranscript}
             isLight={isLight}
           />

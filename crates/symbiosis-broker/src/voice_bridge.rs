@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use symbiosis_api::{
-    BrokerRuntimeState, VoiceInputMode, VoiceMode as ApiVoiceMode, VoiceReadinessSnapshot,
-    VoiceTranscriptRequest,
+    BrokerRuntimeState, MicTestResponse, VoiceDevicesResponse, VoiceInputDeviceView,
+    VoiceInputMode, VoiceMode as ApiVoiceMode, VoiceReadinessSnapshot, VoiceTranscriptRequest,
 };
 use symbiosis_audio::{
     AudioDeviceBackend, AudioDeviceConfig, GeminiLiveConfig, ListeningTrigger, LiveMicBackendKind,
     LiveVoiceConfig, LiveVoiceController, LocalWhisperManager, OpenAiRealtimeConfig,
     PipeWireSubprocessConfig, PipeWireSubprocessMic, SubprocessCaptureCommand, VoiceEvent,
-    VoiceMode as AudioVoiceMode, list_input_devices_async,
+    VoiceMode as AudioVoiceMode, list_input_devices_async, run_bounded_mic_test,
 };
 use symbiosis_os::{DesktopDriver, SecretStore};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -429,6 +429,74 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                 .await;
         }
         readiness
+    }
+
+    /// Lists physical native host audio input devices without blocking the async runtime.
+    pub async fn list_devices(&self) -> VoiceDevicesResponse {
+        let all = list_input_devices_async().await;
+        let devices: Vec<VoiceInputDeviceView> = all
+            .into_iter()
+            .filter(|d| d.backend != LiveMicBackendKind::Synthetic)
+            .map(|d| VoiceInputDeviceView {
+                id: d.id,
+                name: d.name,
+                backend: format!("{:?}", d.backend).to_ascii_lowercase(),
+                sample_rate: d.sample_rate,
+                channels: d.channels,
+                is_default: d.is_default,
+            })
+            .collect();
+        let default_device = devices
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| devices.first())
+            .map(|d| d.name.clone());
+        let has_cpal = devices.iter().any(|d| d.backend == "cpal");
+        let capture_backend = if has_cpal {
+            "cpal".to_owned()
+        } else {
+            tokio::task::spawn_blocking(|| {
+                if let Some(cmd) = SubprocessCaptureCommand::resolve_available(16_000, None) {
+                    format!("{:?}", cmd.backend).to_ascii_lowercase()
+                } else {
+                    "unavailable".to_owned()
+                }
+            })
+            .await
+            .unwrap_or_else(|_| "unavailable".to_owned())
+        };
+
+        VoiceDevicesResponse {
+            devices,
+            default_device,
+            capture_backend,
+        }
+    }
+
+    /// Runs a bounded cross-OS native microphone capture test (`~900 ms` default) directly via
+    /// `symbiosis-audio` with zero `WebView` `getUserMedia` dependencies and zero cloud API keys.
+    pub async fn test_mic(
+        &self,
+        device: Option<&str>,
+        duration_ms: Option<u64>,
+    ) -> MicTestResponse {
+        let report = run_bounded_mic_test(device, duration_ms.unwrap_or(900)).await;
+        MicTestResponse {
+            ok: report.ok,
+            device_name: report.device_name,
+            backend: report.backend,
+            sample_rate: report.sample_rate,
+            channels: report.channels,
+            duration_ms: report.duration_ms,
+            frames_captured: report.frames_captured,
+            rms_dbfs: report.rms_dbfs,
+            peak_dbfs: report.peak_dbfs,
+            peak_level_pct: report.peak_level_pct,
+            waveform_bars: report.waveform_bars,
+            signal_detected: report.signal_detected,
+            message: report.message,
+            error: report.error,
+        }
     }
 
     /// Cleanly stops microphone capture, terminates any `pw-record`/`parec`/`ffmpeg` subprocess,
