@@ -152,6 +152,7 @@ pub fn parse_bridge_json(raw: &str, source_path: &Path) -> Option<BrokerConnecti
 }
 
 /// Discovers a running local `symbiosis-broker` instance from `bridge.json`.
+#[cfg(not(test))]
 pub fn discover_broker_info() -> Option<BrokerConnectionInfo> {
     for path in candidate_bridge_paths() {
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -161,6 +162,12 @@ pub fn discover_broker_info() -> Option<BrokerConnectionInfo> {
             return Some(info);
         }
     }
+    None
+}
+
+/// Hermetic unit-test stub: never mutate a developer's live desktop broker during `cargo test`.
+#[cfg(test)]
+pub const fn discover_broker_info() -> Option<BrokerConnectionInfo> {
     None
 }
 
@@ -639,12 +646,21 @@ pub struct MicTestResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VoiceBridgeState {
     pub listening: bool,
     pub voice_mode: String,
     pub trigger_mode: String,
     pub status: String,
     pub last_transcript: Option<String>,
+    #[serde(default = "default_voice_state_idle")]
+    pub voice_state: String,
+    #[serde(default)]
+    pub voice_error: Option<String>,
+    #[serde(default = "default_talkback_enabled")]
+    pub talkback_enabled: bool,
+    #[serde(default)]
+    pub last_assistant_reply: Option<String>,
     #[serde(default)]
     pub mic_detected: bool,
     #[serde(default)]
@@ -657,14 +673,26 @@ pub struct VoiceBridgeState {
     pub stt_hint: Option<String>,
 }
 
+fn default_voice_state_idle() -> String {
+    "idle".to_owned()
+}
+
+const fn default_talkback_enabled() -> bool {
+    true
+}
+
 impl Default for VoiceBridgeState {
     fn default() -> Self {
         Self {
             listening: false,
             voice_mode: "local_whisper".to_owned(),
-            trigger_mode: "push_to_talk".to_owned(),
+            trigger_mode: "hands_free_vad".to_owned(),
             status: "Click mic or press Alt+Space to talk".to_owned(),
             last_transcript: None,
+            voice_state: "idle".to_owned(),
+            voice_error: None,
+            talkback_enabled: true,
+            last_assistant_reply: None,
             mic_detected: false,
             mic_device: None,
             mic_status: None,
@@ -1300,11 +1328,32 @@ pub fn parse_broker_voice_status(raw: &serde_json::Value) -> Option<VoiceBridgeS
         .get("stt_hint")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
-    let status = if listening {
+    let voice_state = raw
+        .get("voice_state")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(
+            || if listening { "listening" } else { "idle" }.to_owned(),
+            str::to_owned,
+        );
+    let voice_error = raw
+        .get("voice_error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let talkback_enabled = raw
+        .get("talkback_enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let last_assistant_reply = raw
+        .get("last_assistant_reply")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let status = if let Some(ref err) = voice_error {
+        format!("Voice error: {err}")
+    } else if listening {
         mic_status
             .clone()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Listening...".to_owned())
+            .unwrap_or_else(|| "Listening — speak now".to_owned())
     } else {
         mic_status
             .clone()
@@ -1317,6 +1366,10 @@ pub fn parse_broker_voice_status(raw: &serde_json::Value) -> Option<VoiceBridgeS
         trigger_mode,
         status,
         last_transcript,
+        voice_state,
+        voice_error,
+        talkback_enabled,
+        last_assistant_reply,
         mic_detected,
         mic_device,
         mic_status,
@@ -1444,11 +1497,12 @@ pub fn voice_stop(fallback: &LocalBridgeFallbackState) -> Result<VoiceBridgeStat
     Ok(next)
 }
 
-/// Updates the active voice engine / trigger mode (`PUT /v1/voice/mode`).
+/// Updates the active voice engine / trigger mode / talk-back mute (`PUT /v1/voice/mode`).
 pub fn set_voice_mode(
     fallback: &LocalBridgeFallbackState,
     voice_mode: &str,
     trigger_mode: Option<String>,
+    talkback_enabled: Option<bool>,
 ) -> Result<VoiceBridgeState, String> {
     let desired = {
         let guard = fallback
@@ -1460,6 +1514,9 @@ pub fn set_voice_mode(
         if let Some(t) = trigger_mode {
             next.trigger_mode = normalize_trigger_mode(&t);
         }
+        if let Some(tb) = talkback_enabled {
+            next.talkback_enabled = tb;
+        }
         next
     };
 
@@ -1467,6 +1524,7 @@ pub fn set_voice_mode(
         let payload = serde_json::json!({
             "voice_mode": desired.voice_mode,
             "input_mode": desired.trigger_mode,
+            "talkback_enabled": desired.talkback_enabled,
         });
         let encoded = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
         let raw = send_loopback_http(&info, "PUT", "/v1/voice/mode", Some(&encoded))?;
@@ -1715,10 +1773,12 @@ mod tests {
             &fallback,
             "openai_realtime",
             Some("push_to_talk".to_owned()),
+            Some(false),
         )
         .expect("voice mode");
         assert_eq!(switched.voice_mode, "openai_realtime");
         assert_eq!(switched.trigger_mode, "push_to_talk");
+        assert!(!switched.talkback_enabled);
 
         let stopped = voice_stop(&fallback).expect("voice stop");
         assert!(!stopped.listening);

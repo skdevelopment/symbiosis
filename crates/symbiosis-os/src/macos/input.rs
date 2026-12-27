@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use symbiosis_protocol::{Action, ActionKind, Point};
 
 use crate::input_common::{
-    DoubleEscapeDetector, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
+    HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput, PreemptionGate,
     PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG_U64, parse_key_chord, parse_scroll_payload,
 };
 use crate::macos::capture::enumerate_on_screen_windows;
@@ -31,7 +31,7 @@ use crate::macos::ffi::{
     CGEventSetIntegerValueField, CGEventTapCreate, CGEventTapEnable, CGEventTapProxy, CGPoint,
     RetainedRunLoop, activate_application_by_pid, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
 };
-use crate::{MotionRing, OsError, PreemptionSignal};
+use crate::{OsError, PreemptionSignal};
 
 /// macOS virtual keycode for physical Escape (`kVK_Escape`).
 const MAC_VK_ESCAPE: i64 = 0x35;
@@ -39,9 +39,7 @@ const MAC_VK_ESCAPE: i64 = 0x35;
 /// Shared state accessed from the passive `.listenOnly` `CGEventTap` callback.
 struct PreemptionTapContext {
     tap_port: AtomicUsize,
-    motion_ring: Mutex<MotionRing>,
-    double_escape: Mutex<DoubleEscapeDetector>,
-    pending: Arc<Mutex<Option<PreemptionSignal>>>,
+    preemption_gate: Arc<PreemptionGate>,
     release_channel: Arc<PriorityReleaseChannel>,
 }
 
@@ -73,7 +71,7 @@ unsafe extern "C" fn listen_only_tap_callback(
             return;
         }
 
-        if event.is_null() {
+        if event.is_null() || !ctx.preemption_gate.is_armed() {
             return;
         }
 
@@ -91,34 +89,23 @@ unsafe extern "C" fn listen_only_tap_callback(
                 x: loc.x as i32,
                 y: loc.y as i32,
             };
-            let mut ring = ctx
-                .motion_ring
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(displacement_px) = ring.record_physical(pt, unix_now_ms()) {
-                *ctx.pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(PreemptionSignal::PhysicalMouseTakeover {
-                        displacement_px,
-                        latency_us: 1_000,
-                    });
+            if ctx
+                .preemption_gate
+                .on_physical_pointer(pt, unix_now_ms(), 1_000)
+                .is_some()
+            {
                 ctx.release_channel.trigger_release();
             }
         } else if event_type == CG_EVENT_KEY_DOWN {
             // SAFETY: `event` is a valid keyboard `CGEventRef`.
             let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) };
-            if keycode == MAC_VK_ESCAPE {
-                let mut det = ctx
-                    .double_escape
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(sig) = det.record_escape_at(Instant::now()) {
-                    *ctx.pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig);
-                    ctx.release_channel.trigger_release();
-                }
+            if keycode == MAC_VK_ESCAPE
+                && ctx
+                    .preemption_gate
+                    .on_physical_escape(Instant::now())
+                    .is_some()
+            {
+                ctx.release_channel.trigger_release();
             }
         }
     }));
@@ -394,7 +381,7 @@ pub(crate) fn parse_pid_from_window_id(
 /// macOS `CGEvent` input & passive preemption controller.
 pub struct MacOsInput {
     core: Arc<MacOsInputCore>,
-    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
+    preemption_gate: Arc<PreemptionGate>,
     runloop: Arc<Mutex<Option<RetainedRunLoop>>>,
     stop_flag: Arc<AtomicBool>,
     tap_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -410,12 +397,12 @@ impl MacOsInput {
     pub fn new() -> Self {
         let ledger = Arc::new(HeldInputLedger::with_default_journal());
         let release_channel = Arc::new(PriorityReleaseChannel::new());
-        let pending_preemption = Arc::new(Mutex::new(None));
+        let preemption_gate = Arc::new(PreemptionGate::new());
         let runloop = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let tap_thread = spawn_listen_only_tap(
-            Arc::clone(&pending_preemption),
+            Arc::clone(&preemption_gate),
             Arc::clone(&release_channel),
             Arc::clone(&runloop),
             Arc::clone(&stop_flag),
@@ -426,7 +413,7 @@ impl MacOsInput {
                 ledger,
                 release_channel,
             }),
-            pending_preemption,
+            preemption_gate,
             runloop,
             stop_flag,
             tap_thread: Mutex::new(tap_thread),
@@ -434,10 +421,15 @@ impl MacOsInput {
     }
 
     pub fn poll_preemption(&self) -> Option<PreemptionSignal> {
-        self.pending_preemption
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.preemption_gate.poll()
+    }
+
+    pub fn set_preemption_armed(&self, armed: bool) {
+        self.preemption_gate.set_armed(armed);
+    }
+
+    pub fn reset_preemption_baseline(&self) {
+        self.preemption_gate.reset_baseline();
     }
 
     pub async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
@@ -573,6 +565,20 @@ impl MacOsInput {
                 .await
                 .map_err(|e| OsError::Driver(format!("macOS focus task panicked: {e}")))?
             }
+            ActionKind::LaunchApp => {
+                let target = crate::app_launch::extract_safe_launch_target(action)?;
+                let action_cloned = action.clone();
+                tokio::task::spawn_blocking(move || {
+                    if matches!(target, crate::app_launch::SafeLaunchTarget::App(_))
+                        && MacOsInputCore::focus_window_sync(&action_cloned).is_ok()
+                    {
+                        return Ok(());
+                    }
+                    crate::app_launch::launch_macos_target(&target)
+                })
+                .await
+                .map_err(|e| OsError::Driver(format!("macOS LaunchApp task panicked: {e}")))?
+            }
             ActionKind::Observe => Ok(()),
             other => Err(OsError::Unsupported(format!(
                 "action kind {other:?} is not a macOS input operation"
@@ -624,7 +630,7 @@ impl Drop for MacOsInput {
 
 #[allow(unsafe_code)]
 fn spawn_listen_only_tap(
-    pending: Arc<Mutex<Option<PreemptionSignal>>>,
+    preemption_gate: Arc<PreemptionGate>,
     release_channel: Arc<PriorityReleaseChannel>,
     runloop_slot: Arc<Mutex<Option<RetainedRunLoop>>>,
     stop_flag: Arc<AtomicBool>,
@@ -634,9 +640,7 @@ fn spawn_listen_only_tap(
         .spawn(move || {
             let ctx = Arc::new(PreemptionTapContext {
                 tap_port: AtomicUsize::new(0),
-                motion_ring: Mutex::new(MotionRing::new(16, 200, 48)),
-                double_escape: Mutex::new(DoubleEscapeDetector::default()),
-                pending,
+                preemption_gate,
                 release_channel,
             });
             let ctx_raw = Arc::into_raw(ctx).cast_mut().cast::<c_void>();

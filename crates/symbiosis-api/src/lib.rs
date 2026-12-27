@@ -1562,6 +1562,7 @@ mod tests {
                 serde_json::to_vec(&UpdateVoiceModeRequest {
                     voice_mode: Some(VoiceMode::LocalWhisper),
                     input_mode: Some(VoiceInputMode::PushToTalk),
+                    talkback_enabled: None,
                 })
                 .expect("ser"),
             ))

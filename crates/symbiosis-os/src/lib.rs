@@ -1,6 +1,7 @@
 //! Cross-platform desktop perception, input, preemption, and secret-storage traits
 //! covering macOS 14+, Windows 10/11, and Linux (Wayland + X11 first-class).
 
+pub mod app_launch;
 pub mod diagnostics;
 pub mod drivers;
 pub mod fake;
@@ -20,6 +21,11 @@ use serde::{Deserialize, Serialize};
 use symbiosis_protocol::{Action, ControlNode, FrameSignature, Point, Rect};
 use thiserror::Error;
 
+pub use app_launch::{
+    ResolvedDesktopApp, SafeLaunchTarget, extract_safe_launch_target, is_forbidden_binary_name,
+    linux_desktop_application_dirs, parse_desktop_entry_str, resolve_linux_desktop_entry_in_dirs,
+    validate_safe_launch_target,
+};
 pub use diagnostics::{
     CapabilitiesSnapshot, CheckStatus, DiagnosticCheck, HostDiagnostics, LinuxDiagnostics,
     MacOsDiagnostics, SecretStoreDiagnostics, WindowsDiagnostics, classify_windows_integrity_rid,
@@ -32,9 +38,9 @@ pub use imaging::{
     is_excluded_vault_window, should_exclude_window,
 };
 pub use input_common::{
-    DoubleEscapeDetector, DynamicXkbKeymapBuilder, HeldInputLedger, KeyChord, KeyModifier,
-    LogicalKey, OwnedHeldInput, PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG,
-    SYMBIOSIS_EVENT_TAG_U64, SYMBIOSIS_EVENT_TAG_USIZE, ScrollDelta,
+    DEFAULT_PREEMPTION_GRACE_MS, DoubleEscapeDetector, DynamicXkbKeymapBuilder, HeldInputLedger,
+    KeyChord, KeyModifier, LogicalKey, OwnedHeldInput, PreemptionGate, PriorityReleaseChannel,
+    SYMBIOSIS_EVENT_TAG, SYMBIOSIS_EVENT_TAG_U64, SYMBIOSIS_EVENT_TAG_USIZE, ScrollDelta,
     default_input_ledger_journal_path, parse_key_chord, parse_scroll_payload,
     unicode_to_x11_keysym, us_qwerty_evdev_for_char,
 };
@@ -143,6 +149,15 @@ pub trait InputDriver: Send + Sync {
 #[async_trait]
 pub trait PreemptionMonitor: Send + Sync {
     async fn poll_preemption(&self) -> Option<PreemptionSignal>;
+
+    /// Arms or disarms physical mouse-takeover monitoring for active execution turns.
+    ///
+    /// Native drivers start disarmed (idle) so normal mouse motion before submitting a
+    /// command never causes false-positive preemption.
+    fn set_preemption_armed(&self, _armed: bool) {}
+
+    /// Clears any stale preemption signal and resets the pointer baseline.
+    fn reset_preemption_baseline(&self) {}
 }
 
 #[async_trait]
@@ -210,6 +225,14 @@ impl InputDriver for NativeDesktopDriver {
 impl PreemptionMonitor for NativeDesktopDriver {
     async fn poll_preemption(&self) -> Option<PreemptionSignal> {
         self.inner.poll_preemption().await
+    }
+
+    fn set_preemption_armed(&self, armed: bool) {
+        self.inner.set_preemption_armed(armed);
+    }
+
+    fn reset_preemption_baseline(&self) {
+        self.inner.reset_preemption_baseline();
     }
 }
 

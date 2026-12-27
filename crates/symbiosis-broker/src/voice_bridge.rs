@@ -1,7 +1,8 @@
 //! Live voice bridge connecting `symbiosis-audio`'s [`LiveVoiceController`]
 //! (`PipeWireSubprocessMic` + `WaveformMeter` + `SpeechBandVad` + `TripleClapDetector` +
-//! `LocalWhisperManager` + `GeminiLiveTransport` / `OpenAiRealtimeTransport`) directly into
-//! `symbiosis-broker`'s live [`BrokerRuntimeState`], `/v1/events` stream, and [`DesktopDriver`].
+//! `LocalWhisperManager` + `GeminiLiveTransport` / `OpenAiRealtimeTransport` + `AudioSpeaker`)
+//! directly into `symbiosis-broker`'s live [`BrokerRuntimeState`], `/v1/events` stream, and
+//! [`DesktopDriver`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,14 +12,19 @@ use symbiosis_api::{
     VoiceInputMode, VoiceMode as ApiVoiceMode, VoiceReadinessSnapshot, VoiceTranscriptRequest,
 };
 use symbiosis_audio::{
-    AudioDeviceBackend, AudioDeviceConfig, GeminiLiveConfig, ListeningTrigger, LiveMicBackendKind,
-    LiveVoiceConfig, LiveVoiceController, LocalWhisperManager, OpenAiRealtimeConfig,
-    PipeWireSubprocessConfig, PipeWireSubprocessMic, SubprocessCaptureCommand, VoiceEvent,
-    VoiceMode as AudioVoiceMode, list_input_devices_async, run_bounded_mic_test,
+    AudioDeviceBackend, AudioDeviceConfig, AudioSpeaker, DEFAULT_GEMINI_LIVE_MODEL, EarconKind,
+    GeminiLiveConfig, ListeningTrigger, LiveMicBackendKind, LiveVoiceConfig, LiveVoiceController,
+    LocalWhisperManager, OpenAiRealtimeConfig, PipeWireSubprocessConfig, PipeWireSubprocessMic,
+    SubprocessCaptureCommand, VoiceControllerState, VoiceEvent, VoiceMode as AudioVoiceMode,
+    list_input_devices_async, run_bounded_mic_test, speak_text_reply,
 };
 use symbiosis_os::{DesktopDriver, SecretStore};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
+
+const GEMINI_LIVE_SYSTEM_INSTRUCTION: &str = "You are Symbiosis, a fast, helpful hands-free desktop assistant. \
+Acknowledge the user's desktop command concisely in 2 to 6 natural spoken words (for example: 'Opening Thunderbird.' or 'Scrolling down.'). \
+Keep replies brief and direct.";
 
 enum VoiceTaskCmd {
     HotSwap {
@@ -35,12 +41,13 @@ struct ActiveVoiceSession {
     task: JoinHandle<()>,
 }
 
-/// Manages a live [`LiveVoiceController`] + microphone capture loop attached to a running
-/// `symbiosis-broker` daemon.
+/// Manages a live [`LiveVoiceController`], microphone capture loop, and native [`AudioSpeaker`]
+/// attached to a running `symbiosis-broker` daemon.
 pub struct LiveVoiceBridge<D: DesktopDriver> {
     driver: Arc<D>,
     runtime: Arc<BrokerRuntimeState>,
     secret_store: Option<Arc<dyn SecretStore>>,
+    speaker: Arc<AudioSpeaker>,
     session: Mutex<Option<ActiveVoiceSession>>,
     last_readiness: Mutex<VoiceReadinessSnapshot>,
 }
@@ -59,13 +66,65 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         runtime: Arc<BrokerRuntimeState>,
         secret_store: Option<Arc<dyn SecretStore>>,
     ) -> Self {
+        let speaker = Arc::new(AudioSpeaker::spawn_host());
+        speaker.set_muted(!runtime.talkback_enabled());
         Self {
             driver,
             runtime,
             secret_store,
+            speaker,
             session: Mutex::new(None),
             last_readiness: Mutex::new(VoiceReadinessSnapshot::default()),
         }
+    }
+
+    pub fn speaker(&self) -> &Arc<AudioSpeaker> {
+        &self.speaker
+    }
+
+    /// Synchronizes mute state with the runtime's `talkback_enabled` toggle.
+    pub fn sync_talkback_mute(&self) {
+        self.speaker.set_muted(!self.runtime.talkback_enabled());
+    }
+
+    /// Speaks a concise confirmation or status reply asynchronously through the host speakers
+    /// (Gemini TTS when configured, falling back to OS TTS or subtle earcon chime).
+    ///
+    /// Security invariant: assistant speech is published strictly as `AssistantTranscript`
+    /// and played to speakers with self-hearing suppression; it NEVER dispatches commands.
+    pub fn speak_reply_in_background(&self, text: impl Into<String>) {
+        let reply = text.into();
+        let clean = reply.trim().to_owned();
+        if clean.is_empty() {
+            return;
+        }
+        self.runtime.publish_assistant_transcript(&clean, true);
+        self.sync_talkback_mute();
+        if !self.runtime.talkback_enabled() {
+            return;
+        }
+
+        let speaker = Arc::clone(&self.speaker);
+        let runtime = Arc::clone(&self.runtime);
+        let secret_store = self.secret_store.clone();
+        tokio::spawn(async move {
+            let api_key = resolve_gemini_key(&runtime, secret_store.as_deref()).await;
+            speak_text_reply(&speaker, api_key.as_deref(), &clean).await;
+            if runtime.voice_status().listening {
+                runtime.publish_voice_state("listening", Some("Listening — speak now"));
+            } else {
+                runtime.publish_voice_state("idle", None);
+            }
+        });
+    }
+
+    /// Immediately stops speaker playback and plays the soft descending emergency-stop earcon.
+    pub async fn emergency_stop_audio(&self) {
+        self.speaker.flush_and_stop();
+        if self.runtime.talkback_enabled() {
+            self.speaker.play_earcon(EarconKind::EmergencyStop);
+        }
+        let _ = self.stop().await;
     }
 
     /// Probes microphone devices, `whisper-server`/`whisper-cli` + GGML model availability,
@@ -114,7 +173,10 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         let stt_hint = match voice_mode {
             ApiVoiceMode::GeminiLive => {
                 if self.resolve_gemini_api_key().await.is_some() {
-                    "Gemini Live API key active — ready for full-duplex cloud voice".to_owned()
+                    format!(
+                        "Gemini Live ready ({DEFAULT_GEMINI_LIVE_MODEL}, speaker: {})",
+                        self.speaker.sink_kind().as_str()
+                    )
                 } else {
                     "Gemini Live selected — save your Gemini API key in Accounts & Providers (or set GEMINI_API_KEY)"
                         .to_owned()
@@ -122,7 +184,10 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
             }
             ApiVoiceMode::OpenAiRealtime => {
                 if self.resolve_openai_api_key().await.is_some() {
-                    "OpenAI Realtime API key active — ready for full-duplex cloud voice".to_owned()
+                    format!(
+                        "OpenAI Realtime ready (speaker: {})",
+                        self.speaker.sink_kind().as_str()
+                    )
                 } else {
                     "OpenAI Realtime selected — save your OpenAI API key in Accounts & Providers (or set OPENAI_API_KEY)"
                         .to_owned()
@@ -173,8 +238,8 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         snapshot
     }
 
-    /// Starts live microphone capture and streams [`VoiceEvent`]s onto the broker's
-    /// `/v1/events` broadcast channel. Falls back gracefully in headless CI environments.
+    /// Starts live microphone capture, connects Gemini Live / `OpenAI` Realtime / local Whisper,
+    /// plays a subtle rising start-listening earcon, and streams [`VoiceEvent`]s onto `/v1/events`.
     #[allow(clippy::too_many_lines)]
     pub async fn start(
         &self,
@@ -183,18 +248,27 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
     ) -> VoiceReadinessSnapshot {
         // Cleanly stop any prior session before starting a fresh one.
         let _ = self.stop().await;
+        self.sync_talkback_mute();
 
         let mut readiness = self.probe_readiness(voice_mode, input_mode).await;
         let audio_mode = map_api_voice_mode(voice_mode);
         let trigger = map_api_input_mode(input_mode);
-        let gemini_cfg = self.build_gemini_live_config().await;
-        let openai_cfg = self.build_openai_realtime_config().await;
+        let gemini_cfg = self.build_gemini_live_config(input_mode).await;
+        let openai_cfg = self.build_openai_realtime_config(input_mode).await;
 
-        // If a cloud mode was requested without credentials, keep mic waveform + triple-clap
-        // running locally while surfacing the clear actionable `stt_hint`!
         let effective_mode = match audio_mode {
-            AudioVoiceMode::GeminiLive if gemini_cfg.is_none() => AudioVoiceMode::LocalWhisper,
-            AudioVoiceMode::OpenAiRealtime if openai_cfg.is_none() => AudioVoiceMode::LocalWhisper,
+            AudioVoiceMode::GeminiLive if gemini_cfg.is_none() => {
+                self.runtime.publish_voice_error(
+                    "Gemini Live API key is missing — save it in Accounts & Providers or set GEMINI_API_KEY",
+                );
+                AudioVoiceMode::LocalWhisper
+            }
+            AudioVoiceMode::OpenAiRealtime if openai_cfg.is_none() => {
+                self.runtime.publish_voice_error(
+                    "OpenAI Realtime API key is missing — save it in Accounts & Providers or set OPENAI_API_KEY",
+                );
+                AudioVoiceMode::LocalWhisper
+            }
             other => other,
         };
 
@@ -220,11 +294,22 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
             }
         }
 
-        // Start LiveVoiceController (if cloud WebSocket connect fails, degrade gracefully to local waveform).
+        // Start LiveVoiceController; surface any cloud WebSocket error explicitly over SSE + status!
         if let Err(err) = controller.start_listening().await {
-            tracing::warn!(error = %err, "LiveVoiceController cloud start failed; falling back to local listening");
-            readiness.stt_hint = format!("Cloud voice connect failed ({err}); mic waveform active");
+            let err_msg = format!("Cloud voice connect failed: {err}");
+            tracing::warn!(error = %err, "LiveVoiceController cloud start failed; falling back to local waveform");
+            readiness.stt_hint.clone_from(&err_msg);
+            self.runtime.publish_voice_error(&err_msg);
             let _ = controller.set_mode(AudioVoiceMode::LocalWhisper).await;
+        } else {
+            self.runtime
+                .publish_voice_state("listening", Some("Listening — speak now"));
+        }
+
+        // In Push-to-Talk mode, clicking "Start Listening" actively opens the utterance gate
+        // until "Stop Listening" is clicked (preventing silent dropped frames!).
+        if trigger == ListeningTrigger::PushToTalk {
+            controller.begin_push_to_talk();
         }
 
         // Open real PipeWire/PulseAudio/ffmpeg microphone capture when a real device is present.
@@ -245,6 +330,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         readiness.mic_device.as_deref().unwrap_or("default mic")
                     );
                     live_mic = Some(mic);
+                    if self.runtime.talkback_enabled() {
+                        self.speaker.play_earcon(EarconKind::ListenStart);
+                    }
                 }
                 Err(err) => {
                     tracing::info!(error = %err, "live subprocess mic unavailable; running in headless standby");
@@ -260,16 +348,18 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<VoiceTaskCmd>(16);
         let runtime = Arc::clone(&self.runtime);
         let driver = Arc::clone(&self.driver);
+        let speaker = Arc::clone(&self.speaker);
 
         let task = tokio::spawn(async move {
             let mut voice_events = controller.subscribe();
             let event_runtime = Arc::clone(&runtime);
             let event_driver = Arc::clone(&driver);
+            let event_speaker = Arc::clone(&speaker);
             let mut event_shutdown = shutdown_rx.clone();
 
             let event_forwarder = tokio::spawn(async move {
                 // Single-active-turn cancellable worker handle so multi-step Orchestrator turns
-                // NEVER block 25 Hz waveform frames or starve `VoiceEvent::EmergencyStopTriggered`!
+                // NEVER block waveform frames or starve `VoiceEvent::EmergencyStopTriggered`!
                 let mut active_turn: Option<JoinHandle<()>> = None;
                 loop {
                     tokio::select! {
@@ -285,10 +375,12 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         recv = voice_events.recv() => {
                             match recv {
                                 Ok(VoiceEvent::EmergencyStopTriggered { source }) => {
-                                    // Immediately abort any running Orchestrator turn, halt broker,
-                                    // and release every owned OS input!
                                     if let Some(turn) = active_turn.take() {
                                         turn.abort();
+                                    }
+                                    event_speaker.flush_and_stop();
+                                    if event_runtime.talkback_enabled() {
+                                        event_speaker.play_earcon(EarconKind::EmergencyStop);
                                     }
                                     tracing::warn!(
                                         source = %source,
@@ -301,7 +393,15 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 Ok(VoiceEvent::FinalTranscript { text, .. }) => {
                                     let clean = text.trim().to_owned();
                                     if !clean.is_empty() {
-                                        // Replace any completed or superseded previous turn cleanly.
+                                        if event_runtime.talkback_enabled()
+                                            && !event_speaker.is_playback_active()
+                                        {
+                                            event_speaker.play_earcon(EarconKind::CommandHeard);
+                                        }
+                                        event_runtime.publish_voice_state(
+                                            "thinking",
+                                            Some(&format!("Heard: \"{clean}\" — planning…")),
+                                        );
                                         if let Some(prev) = active_turn.take() {
                                             prev.abort();
                                         }
@@ -319,7 +419,13 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                     }
                                 }
                                 Ok(ev) => {
-                                    dispatch_voice_event_to_runtime(ev, &event_runtime, event_driver.as_ref()).await;
+                                    dispatch_voice_event_with_speaker(
+                                        ev,
+                                        &event_runtime,
+                                        event_driver.as_ref(),
+                                        Some(&event_speaker),
+                                    )
+                                    .await;
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -339,6 +445,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                     biased;
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
+                            if controller.trigger() == ListeningTrigger::PushToTalk {
+                                let _ = controller.end_push_to_talk().await;
+                            }
                             break;
                         }
                     }
@@ -353,7 +462,14 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 }
                                 controller.set_trigger(trigger);
                                 if let Err(err) = controller.set_mode(mode).await {
+                                    let msg = format!("Voice mode switch failed: {err}");
                                     tracing::warn!(error = %err, ?mode, "voice mode hot-swap failed; retaining current transport");
+                                    runtime.publish_voice_error(&msg);
+                                } else {
+                                    if trigger == ListeningTrigger::PushToTalk {
+                                        controller.begin_push_to_talk();
+                                    }
+                                    runtime.publish_voice_state("listening", Some("Listening — speak now"));
                                 }
                             }
                         }
@@ -367,12 +483,19 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         if let Some(res) = frame_res {
                             match res {
                                 Ok(frame) => {
-                                    if let Err(err) = controller.process_frame(&frame).await {
+                                    // Suppress uploading mic frames to STT/Gemini Live while our own
+                                    // speaker is playing audio so Symbiosis NEVER hears itself!
+                                    let suppress = speaker.is_playback_active();
+                                    if let Err(err) = controller
+                                        .process_frame_with_suppression(&frame, suppress)
+                                        .await
+                                    {
                                         tracing::debug!(error = %err, "voice frame processing warning");
                                     }
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "live mic stream stopped; keeping voice controller standby");
+                                    runtime.publish_voice_error(&format!("Microphone stream interrupted: {err}"));
                                     if let Some(mut mic) = live_mic.take() {
                                         let _ = mic.stop().await;
                                     }
@@ -399,16 +522,17 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         readiness
     }
 
-    /// Hot-swaps the active voice engine (`local_whisper` / `gemini_live` / `openai_realtime`)
-    /// and trigger mode (`push_to_talk` / `hands_free_vad`) on any running [`LiveVoiceController`].
+    /// Hot-swaps the active voice engine (`local_whisper` / `gemini_live` / `openai_realtime`),
+    /// trigger mode (`push_to_talk` / `hands_free_vad`), and speaker mute on any running session.
     pub async fn set_mode(
         &self,
         voice_mode: ApiVoiceMode,
         input_mode: VoiceInputMode,
     ) -> VoiceReadinessSnapshot {
+        self.sync_talkback_mute();
         let readiness = self.probe_readiness(voice_mode, input_mode).await;
-        let gemini = self.build_gemini_live_config().await;
-        let openai = self.build_openai_realtime_config().await;
+        let gemini = self.build_gemini_live_config(input_mode).await;
+        let openai = self.build_openai_realtime_config(input_mode).await;
         let requested_mode = map_api_voice_mode(voice_mode);
         let effective_mode = match requested_mode {
             AudioVoiceMode::GeminiLive if gemini.is_none() => AudioVoiceMode::LocalWhisper,
@@ -526,24 +650,7 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
     }
 
     async fn resolve_gemini_api_key(&self) -> Option<String> {
-        for key in ["voice.gemini_live.api_key", "provider.gemini.api_key"] {
-            if let Some(s) = self.runtime.get_vaulted_secret(key) {
-                let val = s.expose().trim().to_owned();
-                if !val.is_empty() {
-                    return Some(val);
-                }
-            }
-            if let Some(store) = &self.secret_store
-                && let Ok(val) = store.get_secret(key).await
-                && !val.trim().is_empty()
-            {
-                return Some(val.trim().to_owned());
-            }
-        }
-        std::env::var("GEMINI_API_KEY")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
+        resolve_gemini_key(&self.runtime, self.secret_store.as_deref()).await
     }
 
     async fn resolve_openai_api_key(&self) -> Option<String> {
@@ -567,38 +674,90 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
             .filter(|v| !v.is_empty())
     }
 
-    async fn build_gemini_live_config(&self) -> Option<GeminiLiveConfig> {
+    async fn build_gemini_live_config(
+        &self,
+        input_mode: VoiceInputMode,
+    ) -> Option<GeminiLiveConfig> {
         let key = self.resolve_gemini_api_key().await?;
         let model = std::env::var("SYMBIOSIS_GEMINI_LIVE_MODEL")
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "models/gemini-2.5-flash-native-audio-preview".to_owned());
+            .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_owned());
         // Pass API key strictly via `x-goog-api-key` WS upgrade header (never `?key=` URL query).
         let url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-        Some(GeminiLiveConfig::new(url, model).with_api_key(key))
+        Some(
+            GeminiLiveConfig::new(url, model)
+                .with_api_key(key)
+                .with_system_instruction(GEMINI_LIVE_SYSTEM_INSTRUCTION)
+                // Use Gemini's neural server-side VAD in Hands-Free VAD mode for reliable
+                // endpointing across accents/rooms; keep manual activityStart/End for PTT.
+                .with_automatic_activity_detection(input_mode == VoiceInputMode::HandsFreeVad),
+        )
     }
 
-    async fn build_openai_realtime_config(&self) -> Option<OpenAiRealtimeConfig> {
+    async fn build_openai_realtime_config(
+        &self,
+        input_mode: VoiceInputMode,
+    ) -> Option<OpenAiRealtimeConfig> {
         let key = self.resolve_openai_api_key().await?;
         Some(
             OpenAiRealtimeConfig::new(
                 "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview",
             )
-            .with_api_key(key),
+            .with_api_key(key)
+            .with_server_vad(input_mode == VoiceInputMode::HandsFreeVad),
         )
     }
 }
 
-/// Converts a single [`VoiceEvent`] emitted by [`LiveVoiceController`] into live broker actions:
-/// - `Waveform` -> streams 16-bar real-time mic levels onto `/v1/events`
-/// - `PartialTranscript` -> streams live `"Heard: ..."` onto `/v1/events`
-/// - `FinalTranscript` -> streams final transcript AND dispatches into the live Orchestrator
-/// - `EmergencyStopTriggered` -> invokes emergency stop + `release_all_owned_inputs()` immediately
+async fn resolve_gemini_key(
+    runtime: &BrokerRuntimeState,
+    secret_store: Option<&dyn SecretStore>,
+) -> Option<String> {
+    for key in ["voice.gemini_live.api_key", "provider.gemini.api_key"] {
+        if let Some(s) = runtime.get_vaulted_secret(key) {
+            let val = s.expose().trim().to_owned();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+        if let Some(store) = secret_store
+            && let Ok(val) = store.get_secret(key).await
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_owned());
+        }
+    }
+    std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Converts a single [`VoiceEvent`] emitted by [`LiveVoiceController`] into live broker actions
+/// (backwards-compatible wrapper without speaker playback for unit tests).
 pub async fn dispatch_voice_event_to_runtime(
     event: VoiceEvent,
     runtime: &BrokerRuntimeState,
     driver: &dyn DesktopDriver,
+) {
+    dispatch_voice_event_with_speaker(event, runtime, driver, None).await;
+}
+
+/// Converts a [`VoiceEvent`] into live broker telemetry, speaker audio playback, and commands:
+/// - `Waveform` -> streams 16-bar real-time mic levels onto `/v1/events`
+/// - `PartialTranscript` -> streams live `"Hearing: ..."` onto `/v1/events`
+/// - `FinalTranscript` -> streams final transcript AND dispatches into the live Orchestrator
+/// - `AssistantAudioDelta` -> plays `24 kHz` `PCM16LE` directly to speakers with self-hearing suppression
+/// - `AssistantTranscript` -> streams assistant replies to UI (NEVER executed as user command!)
+/// - `Error` -> surfaces exact actionable WebSocket/mic error immediately over SSE & `/v1/voice/status`
+/// - `EmergencyStopTriggered` -> stops audio, halts broker, and calls `release_all_owned_inputs()`
+pub async fn dispatch_voice_event_with_speaker(
+    event: VoiceEvent,
+    runtime: &BrokerRuntimeState,
+    driver: &dyn DesktopDriver,
+    speaker: Option<&AudioSpeaker>,
 ) {
     match event {
         VoiceEvent::Waveform {
@@ -627,6 +786,12 @@ pub async fn dispatch_voice_event_to_runtime(
         }
         VoiceEvent::EmergencyStopTriggered { source } => {
             tracing::warn!(source = %source, "acoustic emergency stop triggered; releasing all owned inputs");
+            if let Some(sp) = speaker {
+                sp.flush_and_stop();
+                if runtime.talkback_enabled() {
+                    sp.play_earcon(EarconKind::EmergencyStop);
+                }
+            }
             let _ = runtime.emergency_stop();
             let _ = driver.release_all_owned_inputs().await;
         }
@@ -634,15 +799,41 @@ pub async fn dispatch_voice_event_to_runtime(
             // Stream assistant replies to the UI without ever dispatching them as user commands.
             runtime.publish_assistant_transcript(&text, is_final);
         }
-        VoiceEvent::BargeInInterrupt { .. }
-        | VoiceEvent::StateChanged(_)
-        | VoiceEvent::AssistantAudioDelta { .. }
-        | VoiceEvent::ModeChanged { .. } => {}
+        VoiceEvent::AssistantAudioDelta {
+            pcm16_le,
+            sample_rate,
+        } => {
+            if let Some(sp) = speaker
+                && runtime.talkback_enabled()
+            {
+                sp.play_pcm16(pcm16_le, sample_rate);
+            }
+        }
+        VoiceEvent::BargeInInterrupt { .. } => {
+            if let Some(sp) = speaker {
+                sp.flush_and_stop();
+            }
+            runtime.publish_voice_state("listening", Some("Listening — speak now"));
+        }
+        VoiceEvent::StateChanged(state) => {
+            let (label, detail) = match state {
+                VoiceControllerState::Idle => ("idle", None),
+                VoiceControllerState::Listening => ("listening", Some("Listening — speak now")),
+                VoiceControllerState::Transcribing => ("hearing", Some("Transcribing…")),
+                VoiceControllerState::Speaking => ("speaking", Some("Symbiosis speaking…")),
+                VoiceControllerState::Error => ("error", None),
+            };
+            runtime.publish_voice_state(label, detail);
+        }
+        VoiceEvent::Error { message } => {
+            runtime.publish_voice_error(&message);
+        }
+        VoiceEvent::ModeChanged { .. } => {}
     }
 }
 
-/// Converts `16` normalized `0.0..=1.0` waveform bars into `8..=100` integer levels for the
-/// Floating Dynamic Island.
+/// Converts `16` normalized `0.0..=1.0` waveform bars into `6..=100` integer levels for the
+/// Floating Dynamic Island and Studio meter.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn waveform_f32_to_u8(bars: &[f32]) -> Vec<u8> {
     bars.iter()
@@ -652,7 +843,7 @@ pub fn waveform_f32_to_u8(bars: &[f32]) -> Vec<u8> {
             } else {
                 0.0
             };
-            (8.0 + clamped * 92.0).round() as u8
+            (6.0 + clamped * 94.0).round() as u8
         })
         .collect()
 }

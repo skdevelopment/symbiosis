@@ -233,6 +233,7 @@ impl SafetyGate {
         let mut tier = match action.kind {
             ActionKind::Observe => RiskTier::ReadOnly,
             ActionKind::FocusWindow
+            | ActionKind::LaunchApp
             | ActionKind::Click
             | ActionKind::DoubleClick
             | ActionKind::RightClick
@@ -353,7 +354,19 @@ impl SafetyGate {
                 reasons.push(format!("dangerous URI scheme '{scheme}' in payload"));
             }
 
-            if action.kind == ActionKind::ShellCommand {
+            if action.kind == ActionKind::LaunchApp {
+                if let Some(reason) = detect_forbidden_launch_target(payload) {
+                    tier = RiskTier::HardForbidden;
+                    reasons.push(reason);
+                }
+                let payload_norm = normalize_text(payload);
+                if VAULT_APP_KEYWORDS.iter().any(|k| payload_norm.contains(k)) {
+                    tier = RiskTier::HardForbidden;
+                    reasons.push(format!(
+                        "launching credential vault app '{payload}' is forbidden"
+                    ));
+                }
+            } else if action.kind == ActionKind::ShellCommand {
                 let normalized = normalize_shell_command(payload);
                 if let Some(pattern) = detect_hard_forbidden_shell(&normalized) {
                     tier = RiskTier::HardForbidden;
@@ -375,6 +388,15 @@ impl SafetyGate {
                     ));
                 }
             }
+        }
+
+        // Also validate `target.app_name` on `ActionKind::LaunchApp` even if `payload` is None.
+        if action.kind == ActionKind::LaunchApp
+            && let Some(target) = &action.target
+            && let Some(reason) = detect_forbidden_launch_target(&target.app_name)
+        {
+            tier = RiskTier::HardForbidden;
+            reasons.push(reason);
         }
 
         SafetyDecision {
@@ -629,6 +651,98 @@ fn strip_shell_wrappers<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
         break;
     }
     &tokens[idx..]
+}
+
+const FORBIDDEN_LAUNCH_BINARIES: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "ash",
+    "csh",
+    "tcsh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "powershell.exe",
+    "cmd",
+    "cmd.exe",
+    "sudo",
+    "su",
+    "doas",
+    "pkexec",
+    "rm",
+    "dd",
+    "mkfs",
+    "chmod",
+    "chown",
+    "kill",
+    "killall",
+    "pkill",
+    "reboot",
+    "shutdown",
+    "poweroff",
+    "systemctl",
+    "curl",
+    "wget",
+    "nc",
+    "netcat",
+    "ncat",
+    "socat",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "node",
+    "eval",
+    "exec",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+];
+
+/// Blocks `ActionKind::LaunchApp` from ever invoking shell interpreters, destructive CLI
+/// tools, path traversals, or shell metacharacter injection payloads.
+pub fn detect_forbidden_launch_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = normalize_text(trimmed);
+    // Safe http:// or https:// URLs are allowed (checked separately for dangerous URI schemes).
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Some("LaunchApp URL contains whitespace or control characters".to_owned());
+        }
+        return None;
+    }
+
+    if trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\n' | '\r'
+                )
+        })
+    {
+        return Some(format!(
+            "LaunchApp target '{trimmed}' contains forbidden shell metacharacters or path traversal"
+        ));
+    }
+
+    for token in lower.split_whitespace() {
+        let base = command_basename(token);
+        if FORBIDDEN_LAUNCH_BINARIES.contains(&base) {
+            return Some(format!(
+                "LaunchApp target '{base}' is a forbidden shell/system binary"
+            ));
+        }
+    }
+    None
 }
 
 fn is_shell_interpreter_basename(base: &str) -> bool {
@@ -1242,6 +1356,69 @@ mod tests {
                 RiskTier::HardForbidden,
                 "vault app '{vault}' must be HardForbidden"
             );
+        }
+    }
+
+    #[test]
+    fn launch_app_allows_safe_gui_apps_and_blocks_shells_injections_and_vaults() {
+        let gate = SafetyGate::new();
+        let cfg = SafetyPolicyConfig::hands_free_auto();
+
+        let safe_launch = Action {
+            id: "launch-tb".to_owned(),
+            kind: ActionKind::LaunchApp,
+            target: Some(TargetRef {
+                window_id: "win-thunderbird".to_owned(),
+                app_name: "Thunderbird".to_owned(),
+                domain: None,
+                control_id: None,
+                label: Some("Open Thunderbird".to_owned()),
+                bounds: None,
+                is_password_field: false,
+            }),
+            payload: Some("Thunderbird".to_owned()),
+            origin: Origin::User,
+            semantic_tags: vec!["instant_tier0".to_owned(), "open".to_owned()],
+        };
+        let ok_decision = gate.evaluate_with_config(&safe_launch, &cfg);
+        assert_eq!(ok_decision.risk_tier, RiskTier::Standard);
+        assert_eq!(ok_decision.verdict(), SafetyVerdict::Allow);
+
+        for forbidden in [
+            "bash",
+            "sh",
+            "zsh",
+            "sudo rm -rf /",
+            "thunderbird; rm -rf /",
+            "1Password",
+            "Bitwarden",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "powershell",
+        ] {
+            let bad = Action {
+                id: format!("launch-bad-{forbidden}"),
+                kind: ActionKind::LaunchApp,
+                target: Some(TargetRef {
+                    window_id: "win-bad".to_owned(),
+                    app_name: forbidden.to_owned(),
+                    domain: None,
+                    control_id: None,
+                    label: Some(format!("Open {forbidden}")),
+                    bounds: None,
+                    is_password_field: false,
+                }),
+                payload: Some(forbidden.to_owned()),
+                origin: Origin::User,
+                semantic_tags: vec!["open".to_owned()],
+            };
+            let decision = gate.evaluate_with_config(&bad, &cfg);
+            assert_eq!(
+                decision.risk_tier,
+                RiskTier::HardForbidden,
+                "LaunchApp '{forbidden}' MUST be HardForbidden"
+            );
+            assert!(decision.is_blocked());
         }
     }
 }

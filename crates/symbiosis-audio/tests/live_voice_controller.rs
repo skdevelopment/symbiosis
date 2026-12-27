@@ -1155,3 +1155,77 @@ async fn live_voice_controller_hot_swap_local_gemini_openai_and_back() {
     controller.shutdown().await;
     assert_eq!(controller.state(), VoiceControllerState::Idle);
 }
+
+#[tokio::test]
+async fn gemini_live_close_1008_surfaces_actionable_error_and_suppression_blocks_self_hearing() {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    // 1. Mock Gemini WS server that immediately rejects an invalid model with Close 1008.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind close 1008 mock");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            let _ = ws.next().await; // read setup
+            let _ = ws
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "models/invalid-model is not found".into(),
+                })))
+                .await;
+        }
+    });
+
+    let mut bad_controller = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::GeminiLive,
+        trigger: ListeningTrigger::HandsFreeVad,
+        gemini_live: Some(GeminiLiveConfig::new(
+            format!("ws://{addr}"),
+            "models/invalid-model",
+        )),
+        ..LiveVoiceConfig::default()
+    });
+    let err = bad_controller
+        .start_listening()
+        .await
+        .expect_err("1008 close MUST fail start_listening with actionable error");
+    assert!(
+        err.to_string().contains("1008") && err.to_string().contains("invalid-model"),
+        "expected 1008 close reason in error, got: {err}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+    // 2. Self-hearing suppression gates STT while keeping WaveformMeter responsive.
+    let suppressed_calls = Arc::new(AtomicUsize::new(0));
+    let mut local_ctrl = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::LocalWhisper,
+        trigger: ListeningTrigger::PushToTalk,
+        ..LiveVoiceConfig::default()
+    })
+    .with_local_stt(CountingStt {
+        calls: Arc::clone(&suppressed_calls),
+        text: "Should not be transcribed".to_owned(),
+    });
+    local_ctrl.start_listening().await.expect("start local");
+    local_ctrl.begin_push_to_talk();
+    for i in 0..4 {
+        local_ctrl
+            .process_frame_with_suppression(
+                &make_frame(&generate_speech_like_frame(i, 0.5), i as u64),
+                true,
+            )
+            .await
+            .expect("suppressed frame");
+    }
+    let transcript = local_ctrl.end_push_to_talk().await.expect("end ptt");
+    assert_eq!(
+        transcript, None,
+        "frames captured while speaker playback is active MUST NOT be transcribed"
+    );
+    assert_eq!(suppressed_calls.load(Ordering::Acquire), 0);
+    local_ctrl.shutdown().await;
+}

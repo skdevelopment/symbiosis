@@ -58,17 +58,36 @@ pub struct MotionRing {
     capacity: usize,
     window_ms: u64,
     takeover_threshold_px: u32,
+    min_sample_delta_px: u32,
     samples: VecDeque<(Point, u64)>,
 }
 
 impl MotionRing {
     pub fn new(capacity: usize, window_ms: u64, takeover_threshold_px: u32) -> Self {
+        Self::with_deadzone(capacity, window_ms, takeover_threshold_px, 0)
+    }
+
+    /// Creates a [`MotionRing`] that ignores per-sample micro-jitter `<= min_sample_delta_px`
+    /// (filtering optical sensor jitter and fractional `HiDPI` coordinate rounding).
+    pub fn with_deadzone(
+        capacity: usize,
+        window_ms: u64,
+        takeover_threshold_px: u32,
+        min_sample_delta_px: u32,
+    ) -> Self {
         Self {
             capacity: capacity.max(2),
             window_ms,
             takeover_threshold_px,
+            min_sample_delta_px,
             samples: VecDeque::with_capacity(capacity.max(2)),
         }
+    }
+
+    /// Anchors a fresh cursor baseline without computing displacement from any prior coordinate.
+    pub fn anchor_baseline(&mut self, point: Point, timestamp_ms: u64) {
+        self.samples.clear();
+        self.samples.push_back((point, timestamp_ms));
     }
 
     /// Records a physical (non-synthetic) mouse coordinate sample and returns `Some(displacement_px)`
@@ -79,6 +98,17 @@ impl MotionRing {
                 self.samples.pop_front();
             } else {
                 break;
+            }
+        }
+        if self.min_sample_delta_px > 0
+            && let Some(&(last_pt, _)) = self.samples.back()
+        {
+            let step_delta = last_pt
+                .x
+                .abs_diff(point.x)
+                .saturating_add(last_pt.y.abs_diff(point.y));
+            if step_delta <= self.min_sample_delta_px {
+                return None;
             }
         }
         if self.samples.len() == self.capacity {

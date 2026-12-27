@@ -63,15 +63,15 @@ use crate::imaging::{
     should_exclude_window,
 };
 use crate::input_common::{
-    DoubleEscapeDetector, DynamicXkbKeymapBuilder, HeldInputLedger, KeyModifier, LogicalKey,
-    OwnedHeldInput, PriorityReleaseChannel, logical_key_to_x11_keysym, parse_key_chord,
+    DynamicXkbKeymapBuilder, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
+    PreemptionGate, PriorityReleaseChannel, logical_key_to_x11_keysym, parse_key_chord,
     parse_scroll_payload, unicode_to_x11_keysym, us_qwerty_evdev_for_char,
 };
 use crate::linux::atspi::AtSpiDriver;
 use crate::linux::{LinuxSessionInfo, WaylandCompositor};
 use crate::{
-    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, MotionRing,
-    OsCapabilities, OsError, PreemptionMonitor, PreemptionSignal, password_blackout_rects,
+    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
+    PreemptionMonitor, PreemptionSignal, password_blackout_rects,
 };
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -2453,15 +2453,16 @@ fn open_physical_evdev_devices() -> Vec<File> {
 
 /// Spawns a live Wayland physical preemption monitor:
 /// 1. Reads `/dev/input/event*` (excluding virtual/uinput devices) via `poll()` for `<5 ms`
-///    hardware mouse takeover (`MotionRing`) and `Esc x2` (`DoubleEscapeDetector`).
+///    hardware mouse takeover (`PreemptionGate` / `MotionRing`) and `Esc x2` (`DoubleEscapeDetector`).
 /// 2. Falls back to Hyprland IPC `j/cursorpos` polling when `/dev/input` is not readable
 ///    (filtering out synthetic pointer moves).
+///
+/// Only fires when `preemption_gate` is armed for an active execution turn; moving the mouse
+/// while idle or clicking the Studio "Run" button never causes false-positive preemption.
 #[allow(unsafe_code, clippy::too_many_lines)]
 fn spawn_wayland_preemption_thread(
     compositor: WaylandCompositor,
-    motion_ring: Arc<Mutex<MotionRing>>,
-    double_escape: Arc<Mutex<DoubleEscapeDetector>>,
-    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
+    preemption_gate: Arc<PreemptionGate>,
     release_channel: Arc<PriorityReleaseChannel>,
     last_synthetic_cursor: Arc<Mutex<Option<(Point, Instant)>>>,
     stop_flag: Arc<AtomicBool>,
@@ -2532,38 +2533,34 @@ fn spawn_wayland_preemption_thread(
                                     }
                                     _ => {}
                                 },
-                                EV_KEY if ev.code == KEY_ESC && ev.value == 1 => {
-                                    let mut det = double_escape
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    if let Some(sig) = det.record_escape_at(Instant::now()) {
-                                        *pending_preemption
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                            Some(sig);
-                                        release_channel.trigger_release();
-                                    }
+                                EV_KEY
+                                    if ev.code == KEY_ESC
+                                        && ev.value == 1
+                                        && preemption_gate
+                                            .on_physical_escape(Instant::now())
+                                            .is_some() =>
+                                {
+                                    release_channel.trigger_release();
                                 }
                                 _ => {}
                             }
                         }
-                        if moved {
-                            let pt = Point {
-                                x: cursor_x,
-                                y: cursor_y,
-                            };
-                            let mut ring = motion_ring
+                        if moved && preemption_gate.is_armed() {
+                            let is_recent_synthetic = last_synthetic_cursor
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(displacement_px) = ring.record_physical(pt, unix_now_ms()) {
-                                *pending_preemption
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(PreemptionSignal::PhysicalMouseTakeover {
-                                        displacement_px,
-                                        latency_us: 1_000,
-                                    });
-                                release_channel.trigger_release();
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_some_and(|(_, ts)| ts.elapsed() < Duration::from_millis(150));
+                            if !is_recent_synthetic {
+                                let pt = Point {
+                                    x: cursor_x,
+                                    y: cursor_y,
+                                };
+                                if preemption_gate
+                                    .on_physical_pointer(pt, unix_now_ms(), 1_000)
+                                    .is_some()
+                                {
+                                    release_channel.trigger_release();
+                                }
                             }
                         }
                     }
@@ -2572,39 +2569,42 @@ fn spawn_wayland_preemption_thread(
             }
 
             // Fallback: when /dev/input/event* is not readable, poll Hyprland cursor position
-            // over the compositor socket so physical mouse takeover still fires live on Hyprland.
+            // over the compositor socket ONLY while armed so physical mouse takeover fires live
+            // during active execution without ever false-triggering while idle.
             if compositor == WaylandCompositor::Hyprland && hyprland_socket_path().is_some() {
                 let mut last_seen: Option<Point> = None;
+                let mut was_armed = false;
                 while !stop_flag.load(Ordering::Relaxed) {
+                    let armed = preemption_gate.is_armed();
+                    if !armed {
+                        was_armed = false;
+                        last_seen = None;
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
                     if let Some(pt) = query_hyprland_cursor_pos() {
-                        if last_seen != Some(pt) {
+                        if !was_armed {
+                            was_armed = true;
+                            last_seen = Some(pt);
+                            preemption_gate.anchor_baseline(pt, unix_now_ms());
+                        } else if last_seen != Some(pt) {
                             last_seen = Some(pt);
                             let is_synthetic = {
                                 let guard = last_synthetic_cursor
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.is_some_and(|(s_pt, ts)| {
-                                    ts.elapsed() < Duration::from_millis(120)
-                                        && s_pt.x.abs_diff(pt.x) <= 6
-                                        && s_pt.y.abs_diff(pt.y) <= 6
+                                    ts.elapsed() < Duration::from_millis(180)
+                                        && s_pt.x.abs_diff(pt.x) <= 12
+                                        && s_pt.y.abs_diff(pt.y) <= 12
                                 })
                             };
-                            if !is_synthetic {
-                                let mut ring = motion_ring
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if let Some(displacement_px) =
-                                    ring.record_physical(pt, unix_now_ms())
-                                {
-                                    *pending_preemption
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                        Some(PreemptionSignal::PhysicalMouseTakeover {
-                                            displacement_px,
-                                            latency_us: 4_000,
-                                        });
-                                    release_channel.trigger_release();
-                                }
+                            if !is_synthetic
+                                && preemption_gate
+                                    .on_physical_pointer(pt, unix_now_ms(), 4_000)
+                                    .is_some()
+                            {
+                                release_channel.trigger_release();
                             }
                         }
                     }
@@ -2659,10 +2659,8 @@ pub struct WaylandDesktopDriver {
     ledger: Arc<HeldInputLedger>,
     release_channel: Arc<PriorityReleaseChannel>,
     wlr_worker: PersistentWlrInputWorker,
-    motion_ring: Arc<Mutex<MotionRing>>,
-    double_escape: Arc<Mutex<DoubleEscapeDetector>>,
+    preemption_gate: Arc<PreemptionGate>,
     last_synthetic_cursor: Arc<Mutex<Option<(Point, Instant)>>>,
-    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
     preempt_stop: Arc<AtomicBool>,
     preempt_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -2699,10 +2697,8 @@ impl WaylandDesktopDriver {
 
         let ledger = Arc::new(HeldInputLedger::with_default_journal());
         let release_channel = Arc::new(PriorityReleaseChannel::new());
-        let motion_ring = Arc::new(Mutex::new(MotionRing::new(16, 200, 48)));
-        let double_escape = Arc::new(Mutex::new(DoubleEscapeDetector::default()));
+        let preemption_gate = Arc::new(PreemptionGate::new());
         let last_synthetic_cursor = Arc::new(Mutex::new(None));
-        let pending_preemption = Arc::new(Mutex::new(None));
         let preempt_stop = Arc::new(AtomicBool::new(false));
 
         let wlr_worker = PersistentWlrInputWorker::spawn(
@@ -2713,9 +2709,7 @@ impl WaylandDesktopDriver {
 
         let preempt_thread = spawn_wayland_preemption_thread(
             compositor,
-            Arc::clone(&motion_ring),
-            Arc::clone(&double_escape),
-            Arc::clone(&pending_preemption),
+            Arc::clone(&preemption_gate),
             Arc::clone(&release_channel),
             Arc::clone(&last_synthetic_cursor),
             Arc::clone(&preempt_stop),
@@ -2735,10 +2729,8 @@ impl WaylandDesktopDriver {
             ledger,
             release_channel,
             wlr_worker,
-            motion_ring,
-            double_escape,
+            preemption_gate,
             last_synthetic_cursor,
-            pending_preemption,
             preempt_stop,
             preempt_thread: Mutex::new(preempt_thread),
         })
@@ -2752,36 +2744,20 @@ impl WaylandDesktopDriver {
         &self.session
     }
 
-    /// Feeds an external physical pointer sample into the Wayland preemption ring.
+    /// Feeds an external physical pointer sample into the Wayland preemption gate.
     pub fn record_physical_pointer(&self, point: Point, timestamp_ms: u64) {
-        let mut ring = self
-            .motion_ring
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(displacement_px) = ring.record_physical(point, timestamp_ms) {
-            let mut pending = self
-                .pending_preemption
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *pending = Some(PreemptionSignal::PhysicalMouseTakeover {
-                displacement_px,
-                latency_us: 1_000,
-            });
+        if self
+            .preemption_gate
+            .on_physical_pointer(point, timestamp_ms, 1_000)
+            .is_some()
+        {
             self.release_channel.trigger_release();
         }
     }
 
     /// Feeds a physical Escape key press into the Wayland `Esc x2` detector.
     pub fn record_physical_escape(&self, now: Instant) {
-        let mut det = self
-            .double_escape
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sig) = det.record_escape_at(now) {
-            *self
-                .pending_preemption
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig);
+        if self.preemption_gate.on_physical_escape(now).is_some() {
             self.release_channel.trigger_release();
         }
     }
@@ -3038,11 +3014,10 @@ impl WaylandDesktopDriver {
 
         tokio::task::spawn_blocking(move || match compositor {
             WaylandCompositor::Hyprland => {
-                if let Some(addr) = window_id.as_deref().and_then(|id| id.strip_prefix("hypr:")) {
-                    let cmd = format!("dispatch focuswindow address:{addr}");
-                    if hyprland_ipc_request(&cmd).is_some() {
-                        return Ok(());
-                    }
+                if let Some(addr) = window_id.as_deref().and_then(|id| id.strip_prefix("hypr:"))
+                    && hyprland_dispatch_focus_address(addr)
+                {
+                    return Ok(());
                 }
                 let sanitized: String = app
                     .chars()
@@ -3051,17 +3026,27 @@ impl WaylandDesktopDriver {
                 if sanitized.is_empty() {
                     return Err(OsError::Driver("invalid window focus target".to_owned()));
                 }
-                let cmd = format!("dispatch focuswindow class:^(?i){sanitized}$");
-                if let Some(resp) = hyprland_ipc_request(&cmd)
-                    && resp.trim().eq_ignore_ascii_case("ok")
-                {
-                    return Ok(());
+                if let Some(clients_json) = hyprland_ipc_request("j/clients") {
+                    if let Some(addr) =
+                        match_hyprland_client_address_from_json(&clients_json, &sanitized)
+                        && hyprland_dispatch_focus_address(&addr)
+                    {
+                        return Ok(());
+                    }
+                    return Err(OsError::Driver(format!(
+                        "Hyprland has no open window matching '{sanitized}'"
+                    )));
                 }
-                let title_cmd = format!("dispatch focuswindow title:^(?i).*{sanitized}.*$");
-                if let Some(resp) = hyprland_ipc_request(&title_cmd)
-                    && resp.trim().eq_ignore_ascii_case("ok")
-                {
-                    return Ok(());
+                // Fallback when `j/clients` is unavailable: try Hyprland 0.57+ Lua IPC first,
+                // then legacy `dispatch focuswindow` syntax for older Hyprland releases.
+                for selector in [
+                    format!("class:^(?i){sanitized}$"),
+                    format!("class:^(?i).*{sanitized}.*$"),
+                    format!("title:^(?i).*{sanitized}.*$"),
+                ] {
+                    if hyprland_dispatch_focus_selector(&selector) {
+                        return Ok(());
+                    }
                 }
                 Err(OsError::Driver(format!(
                     "Hyprland could not focus window matching '{sanitized}'"
@@ -3376,6 +3361,19 @@ impl InputDriver for WaylandDesktopDriver {
                 self.portal.notify_pointer_axis(s.dx, s.dy).await
             }
             ActionKind::FocusWindow => self.focus_window(action).await,
+            ActionKind::LaunchApp => {
+                let target = crate::app_launch::extract_safe_launch_target(action)?;
+                // If an app window is already open on Hyprland/Sway, focus it first;
+                // otherwise safely launch it via XDG .desktop / gtk-launch / verified PATH binary.
+                if matches!(target, crate::app_launch::SafeLaunchTarget::App(_))
+                    && self.focus_window(action).await.is_ok()
+                {
+                    return Ok(());
+                }
+                tokio::task::spawn_blocking(move || crate::app_launch::launch_linux_target(&target))
+                    .await
+                    .map_err(|e| OsError::Driver(format!("LaunchApp task panicked: {e}")))?
+            }
             ActionKind::Observe => Ok(()),
             other => Err(OsError::Unsupported(format!(
                 "action kind {other:?} is not a Wayland input operation"
@@ -3443,10 +3441,21 @@ impl InputDriver for WaylandDesktopDriver {
 #[async_trait]
 impl PreemptionMonitor for WaylandDesktopDriver {
     async fn poll_preemption(&self) -> Option<PreemptionSignal> {
-        self.pending_preemption
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.preemption_gate.poll()
+    }
+
+    fn set_preemption_armed(&self, armed: bool) {
+        self.preemption_gate.set_armed(armed);
+        if armed
+            && self.compositor == WaylandCompositor::Hyprland
+            && let Some(pt) = query_hyprland_cursor_pos()
+        {
+            self.preemption_gate.anchor_baseline(pt, unix_now_ms());
+        }
+    }
+
+    fn reset_preemption_baseline(&self) {
+        self.preemption_gate.reset_baseline();
     }
 }
 
@@ -3467,6 +3476,119 @@ fn now_ms_u32() -> u32 {
     {
         unix_now_ms() as u32
     }
+}
+
+fn normalize_hypr_match_token(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn match_hyprland_client_address_from_json(clients_json: &str, app: &str) -> Option<String> {
+    let clients = serde_json::from_str::<Vec<serde_json::Value>>(clients_json).ok()?;
+    let needle = normalize_hypr_match_token(app);
+    if needle.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(u8, String)> = None;
+    for client in clients {
+        let mapped = client
+            .get("mapped")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let hidden = client
+            .get("hidden")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !mapped || hidden {
+            continue;
+        }
+        let Some(addr) = client
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|a| {
+                !a.is_empty()
+                    && a.chars()
+                        .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
+            })
+        else {
+            continue;
+        };
+        let class = client
+            .get("class")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let initial_class = client
+            .get("initialClass")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let title = client
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+
+        let class_norm = normalize_hypr_match_token(class);
+        let class_tail_norm = class
+            .rsplit('.')
+            .next()
+            .map(normalize_hypr_match_token)
+            .unwrap_or_default();
+        let initial_norm = normalize_hypr_match_token(initial_class);
+        let title_norm = normalize_hypr_match_token(title);
+
+        let rank = if class_norm == needle || class_tail_norm == needle || initial_norm == needle {
+            Some(0)
+        } else if class_norm.contains(&needle) || initial_norm.contains(&needle) {
+            Some(1)
+        } else if title_norm.contains(&needle) {
+            Some(2)
+        } else {
+            None
+        };
+
+        if let Some(rank) = rank
+            && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank)
+        {
+            best = Some((rank, addr.to_owned()));
+        }
+    }
+    best.map(|(_, addr)| addr)
+}
+
+fn hyprland_dispatch_focus_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
+    {
+        return false;
+    }
+    hyprland_dispatch_focus_selector(&format!("address:{trimmed}"))
+}
+
+fn hyprland_dispatch_focus_selector(selector: &str) -> bool {
+    // Reject quotes/newlines so the selector cannot escape the Lua string literal.
+    if selector.is_empty()
+        || selector
+            .chars()
+            .any(|c| matches!(c, '"' | '\'' | '\\' | '\n' | '\r'))
+    {
+        return false;
+    }
+    // Hyprland >= 0.57 Lua IPC dispatcher syntax:
+    let lua_cmd = format!(r#"dispatch hl.dsp.focus({{window="{selector}"}})"#);
+    if let Some(resp) = hyprland_ipc_request(&lua_cmd)
+        && resp.trim().eq_ignore_ascii_case("ok")
+    {
+        return true;
+    }
+    // Legacy Hyprland <= 0.56 IPC dispatcher syntax:
+    let legacy_cmd = format!("dispatch focuswindow {selector}");
+    hyprland_ipc_request(&legacy_cmd).is_some_and(|resp| resp.trim().eq_ignore_ascii_case("ok"))
 }
 
 #[cfg(test)]
@@ -3586,5 +3708,25 @@ mod tests {
         assert!(is_virtual_evdev_device(BUS_VIRTUAL, "Any Device"));
         assert!(is_virtual_evdev_device(0x03, "ydotool virtual device"));
         assert!(!is_virtual_evdev_device(0x03, "Logitech MX Master 3S"));
+    }
+
+    #[test]
+    fn matches_hyprland_clients_for_reverse_dns_class_and_title() {
+        let json = r#"[
+            {"address":"0x55a1cc716fd0","mapped":true,"hidden":false,"class":"org.mozilla.Thunderbird","initialClass":"org.mozilla.Thunderbird","title":"Inbox - Mozilla Thunderbird"},
+            {"address":"0x55a1cc3af910","mapped":true,"hidden":false,"class":"brave-browser","initialClass":"brave-browser","title":"Docs - Brave"}
+        ]"#;
+        assert_eq!(
+            match_hyprland_client_address_from_json(json, "Thunderbird").as_deref(),
+            Some("0x55a1cc716fd0")
+        );
+        assert_eq!(
+            match_hyprland_client_address_from_json(json, "brave").as_deref(),
+            Some("0x55a1cc3af910")
+        );
+        assert_eq!(
+            match_hyprland_client_address_from_json(json, "NonExistentApp"),
+            None
+        );
     }
 }

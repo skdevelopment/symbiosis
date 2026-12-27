@@ -25,6 +25,7 @@ pub mod controller;
 pub mod emergency_stop;
 pub mod live_mic;
 pub mod local_stt_manager;
+pub mod playback;
 pub mod realtime;
 pub mod resample;
 pub mod speculative;
@@ -62,9 +63,14 @@ pub use local_stt_manager::{
     download_and_verify_model, download_and_verify_model_with_progress,
     verify_whisper_model_sha256,
 };
+pub use playback::{
+    AudioSpeaker, DEFAULT_GEMINI_TTS_MODEL, DEFAULT_SELF_HEAR_TAIL_MS, EarconKind,
+    PlaybackSinkKind, pcm16_duration_ms, speak_text_reply, synthesize_earcon_pcm16,
+    synthesize_gemini_tts_pcm16,
+};
 pub use realtime::{
-    GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig, OpenAiRealtimeTransport,
-    RealtimeEvent, ResumptionCheckpoint,
+    DEFAULT_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport, OpenAiRealtimeConfig,
+    OpenAiRealtimeTransport, RealtimeEvent, ResumptionCheckpoint,
 };
 pub use resample::{
     AudioMeterReading, DynamicIslandWaveformMeter, MIN_DBFS, ResampleQuality, Resampler,

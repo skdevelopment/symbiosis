@@ -19,12 +19,25 @@ export type VoiceEngineMode = "local_whisper" | "gemini_live" | "openai_realtime
 
 export type VoiceTriggerMode = "push_to_talk" | "hands_free_vad";
 
+export type VoicePipelineState =
+  | "idle"
+  | "listening"
+  | "hearing"
+  | "thinking"
+  | "acting"
+  | "speaking"
+  | "error";
+
 export interface VoiceBridgeState {
   listening: boolean;
   voice_mode: VoiceEngineMode;
   trigger_mode: VoiceTriggerMode;
   status: string;
+  voice_state?: VoicePipelineState;
+  voice_error?: string | null;
+  talkback_enabled?: boolean;
   last_transcript?: string | null;
+  last_assistant_reply?: string | null;
   mic_detected?: boolean;
   mic_device?: string | null;
   mic_status?: string | null;
@@ -535,6 +548,13 @@ export type BrokerStreamEvent =
       stream_event: "assistant_transcript";
       text: string;
       is_final: boolean;
+      timestamp_ms: number;
+    }
+  | {
+      stream_event: "voice_state";
+      state: VoicePipelineState;
+      detail?: string | null;
+      error?: string | null;
       timestamp_ms: number;
     }
   | {

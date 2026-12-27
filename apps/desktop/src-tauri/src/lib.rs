@@ -329,11 +329,13 @@ async fn set_voice_mode(
     fallback: State<'_, LocalBridgeFallbackState>,
     voice_mode: String,
     trigger_mode: Option<String>,
+    talkback_enabled: Option<bool>,
 ) -> Result<VoiceBridgeState, String> {
     let state = fallback.inner().clone();
-    let voice =
-        run_blocking(move || broker_bridge::set_voice_mode(&state, &voice_mode, trigger_mode))
-            .await??;
+    let voice = run_blocking(move || {
+        broker_bridge::set_voice_mode(&state, &voice_mode, trigger_mode, talkback_enabled)
+    })
+    .await??;
     let _ = app.emit("symbiosis:voice-updated", &voice);
     Ok(voice)
 }

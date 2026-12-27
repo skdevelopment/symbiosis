@@ -260,6 +260,10 @@ impl DeciderConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Active voice pipeline configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -272,6 +276,10 @@ pub struct VoiceConfig {
     pub secret_store_key: Option<String>,
     pub triple_clap_stop: bool,
     pub voice_guard_enabled: bool,
+    /// When `true` (default), Symbiosis speaks concise confirmations & status replies
+    /// back through the host speakers (via Gemini Live audio, Gemini TTS, or OS TTS).
+    #[serde(default = "default_true")]
+    pub talkback_enabled: bool,
 }
 
 impl Default for VoiceConfig {
@@ -283,6 +291,7 @@ impl Default for VoiceConfig {
             secret_store_key: None,
             triple_clap_stop: true,
             voice_guard_enabled: true,
+            talkback_enabled: true,
         }
     }
 }

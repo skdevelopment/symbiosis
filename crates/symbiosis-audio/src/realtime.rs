@@ -28,6 +28,9 @@ use crate::capture::{SAMPLE_RATE_16K, SAMPLE_RATE_24K};
 use crate::resample::{f32_to_pcm16, pcm16_to_le_bytes};
 use crate::{AudioError, RealtimeTransport};
 
+/// Verified live `Gemini Live` (`BidiGenerateContent` v1beta) native audio model resource name.
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<WsStream, Message>;
 type WsSource = SplitStream<WsStream>;
@@ -126,7 +129,7 @@ pub struct GeminiLiveConfig {
     /// Optional Gemini API key sent via the `x-goog-api-key` WebSocket upgrade HTTP header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Gemini Live model resource name (e.g. `"models/gemini-2.5-flash-native-audio-preview"`).
+    /// Gemini Live model resource name (e.g. `"models/gemini-2.5-flash-native-audio-preview-12-2025"`).
     #[zeroize(skip)]
     pub model: String,
     /// Optional system instruction text.
@@ -191,6 +194,13 @@ impl GeminiLiveConfig {
         self
     }
 
+    /// Sets an explicit system instruction guiding Gemini Live's concise spoken replies.
+    #[must_use]
+    pub fn with_system_instruction(mut self, instruction: impl Into<String>) -> Self {
+        self.system_instruction = Some(instruction.into());
+        self
+    }
+
     /// Configures a custom video frame rate-limit interval in milliseconds.
     #[must_use]
     pub const fn with_video_frame_interval_ms(mut self, interval_ms: u64) -> Self {
@@ -228,6 +238,19 @@ impl GeminiLiveWriter {
     pub(crate) async fn send_activity_end(&mut self) -> Result<(), AudioError> {
         self.send_json(&json!({ "realtimeInput": { "activityEnd": {} } }))
             .await
+    }
+
+    pub(crate) async fn send_client_text(&mut self, text: &str) -> Result<(), AudioError> {
+        self.send_json(&json!({
+            "clientContent": {
+                "turns": [{
+                    "role": "user",
+                    "parts": [{ "text": text }]
+                }],
+                "turnComplete": true
+            }
+        }))
+        .await
     }
 
     pub(crate) async fn send_pong(&mut self, payload: Vec<u8>) -> Result<(), AudioError> {
@@ -288,7 +311,18 @@ impl GeminiLiveReader {
                     AudioError::Realtime(format!("gemini live non-utf8 binary frame: {e}"))
                 })?,
                 Message::Ping(p) => return Ok(RealtimeInbound::Ping(p.to_vec())),
-                Message::Close(_) => return Ok(RealtimeInbound::Event(RealtimeEvent::Closed)),
+                Message::Close(frame) => {
+                    if let Some(cf) = frame {
+                        let code: u16 = cf.code.into();
+                        let reason = sanitize_ws_error(cf.reason.as_str());
+                        if code != 1000 && code != 1001 {
+                            return Ok(RealtimeInbound::Event(RealtimeEvent::Error {
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                            }));
+                        }
+                    }
+                    return Ok(RealtimeInbound::Event(RealtimeEvent::Closed));
+                }
                 Message::Pong(_) | Message::Frame(_) => continue,
             };
 
@@ -374,6 +408,30 @@ impl GeminiLiveTransport {
         transport.send_setup().await?;
         tracing::debug!(session_id = %transport.session_id, "gemini live setup sent");
         Ok(transport)
+    }
+
+    /// Waits up to `timeout` for the server's `setupComplete` handshake acknowledgement,
+    /// surfacing immediate WebSocket close errors (`1007`/`1008`/invalid model/auth) instead
+    /// of silently succeeding before the server rejects `setup`.
+    pub async fn verify_setup(&mut self, timeout: Duration) -> Result<(), AudioError> {
+        let ev = tokio::time::timeout(timeout, self.next_event())
+            .await
+            .map_err(|_| {
+                AudioError::Realtime(
+                    "timed out waiting for Gemini Live setupComplete handshake".to_owned(),
+                )
+            })??;
+        match ev {
+            RealtimeEvent::SessionReady { .. } => Ok(()),
+            RealtimeEvent::Error { message } => Err(AudioError::Realtime(message)),
+            RealtimeEvent::Closed => Err(AudioError::Realtime(
+                "Gemini Live WebSocket closed before setupComplete".to_owned(),
+            )),
+            other => {
+                self.pending_events.push_front(other);
+                Ok(())
+            }
+        }
     }
 
     /// Splits this transport into a write half and a cancellation-safe read half.
@@ -486,7 +544,18 @@ impl GeminiLiveTransport {
                     })?;
                     continue;
                 }
-                Message::Close(_) => return Ok(RealtimeEvent::Closed),
+                Message::Close(frame) => {
+                    if let Some(cf) = frame {
+                        let code: u16 = cf.code.into();
+                        let reason = sanitize_ws_error(cf.reason.as_str());
+                        if code != 1000 && code != 1001 {
+                            return Ok(RealtimeEvent::Error {
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                            });
+                        }
+                    }
+                    return Ok(RealtimeEvent::Closed);
+                }
                 Message::Pong(_) | Message::Frame(_) => continue,
             };
 
@@ -928,7 +997,18 @@ impl OpenAiRealtimeReader {
                     AudioError::Realtime(format!("openai realtime non-utf8 binary frame: {e}"))
                 })?,
                 Message::Ping(p) => return Ok(RealtimeInbound::Ping(p.to_vec())),
-                Message::Close(_) => return Ok(RealtimeInbound::Event(RealtimeEvent::Closed)),
+                Message::Close(frame) => {
+                    if let Some(cf) = frame {
+                        let code: u16 = cf.code.into();
+                        let reason = sanitize_ws_error(cf.reason.as_str());
+                        if code != 1000 && code != 1001 {
+                            return Ok(RealtimeInbound::Event(RealtimeEvent::Error {
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                            }));
+                        }
+                    }
+                    return Ok(RealtimeInbound::Event(RealtimeEvent::Closed));
+                }
                 Message::Pong(_) | Message::Frame(_) => continue,
             };
 
@@ -998,6 +1078,30 @@ impl OpenAiRealtimeTransport {
         };
         transport.send_session_update().await?;
         Ok(transport)
+    }
+
+    /// Waits up to `timeout` for the server's `setupComplete` handshake acknowledgement,
+    /// surfacing immediate WebSocket close errors (`1007`/`1008`/invalid model/auth) instead
+    /// of silently succeeding before the server rejects `setup`.
+    pub async fn verify_setup(&mut self, timeout: Duration) -> Result<(), AudioError> {
+        let ev = tokio::time::timeout(timeout, self.next_event())
+            .await
+            .map_err(|_| {
+                AudioError::Realtime(
+                    "timed out waiting for Gemini Live setupComplete handshake".to_owned(),
+                )
+            })??;
+        match ev {
+            RealtimeEvent::SessionReady { .. } => Ok(()),
+            RealtimeEvent::Error { message } => Err(AudioError::Realtime(message)),
+            RealtimeEvent::Closed => Err(AudioError::Realtime(
+                "Gemini Live WebSocket closed before setupComplete".to_owned(),
+            )),
+            other => {
+                self.pending_events.push_front(other);
+                Ok(())
+            }
+        }
     }
 
     /// Splits this transport into a write half and a cancellation-safe read half.
@@ -1174,7 +1278,18 @@ impl OpenAiRealtimeTransport {
                     })?;
                     continue;
                 }
-                Message::Close(_) => return Ok(RealtimeEvent::Closed),
+                Message::Close(frame) => {
+                    if let Some(cf) = frame {
+                        let code: u16 = cf.code.into();
+                        let reason = sanitize_ws_error(cf.reason.as_str());
+                        if code != 1000 && code != 1001 {
+                            return Ok(RealtimeEvent::Error {
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
+                            });
+                        }
+                    }
+                    return Ok(RealtimeEvent::Closed);
+                }
                 Message::Pong(_) | Message::Frame(_) => continue,
             };
 

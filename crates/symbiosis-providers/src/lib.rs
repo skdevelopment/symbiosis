@@ -586,6 +586,7 @@ impl CliBridgeSandboxSpec {
             binary: "claude".to_owned(),
             args: vec![
                 "-p".to_owned(),
+                "--verbose".to_owned(),
                 "--input-format".to_owned(),
                 "stream-json".to_owned(),
                 "--output-format".to_owned(),

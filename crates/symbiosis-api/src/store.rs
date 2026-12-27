@@ -121,9 +121,13 @@ struct InnerState {
     voice: VoiceState,
     voice_mode: VoiceMode,
     voice_input_mode: VoiceInputMode,
+    voice_state: String,
+    voice_error: Option<String>,
+    talkback_enabled: bool,
     voice_readiness: VoiceReadinessSnapshot,
     last_partial_transcript: Option<String>,
     last_final_transcript: Option<String>,
+    last_assistant_reply: Option<String>,
     theme: ThemeSpec,
     island: DynamicIslandState,
     spend: SessionSpend,
@@ -227,6 +231,7 @@ impl BrokerRuntimeState {
         };
         let voice_mode = loaded_config.voice.mode;
         let voice_input_mode = loaded_config.voice.input_mode;
+        let talkback_enabled = loaded_config.voice.talkback_enabled;
         let safety_policy = loaded_config.safety.clone();
         let (selected_brain, active_provider_name) =
             infer_initial_brain(&loaded_config, &providers);
@@ -249,9 +254,13 @@ impl BrokerRuntimeState {
                 voice: VoiceState::default(),
                 voice_mode,
                 voice_input_mode,
+                voice_state: "idle".to_owned(),
+                voice_error: None,
+                talkback_enabled,
                 voice_readiness: VoiceReadinessSnapshot::default(),
                 last_partial_transcript: None,
                 last_final_transcript: None,
+                last_assistant_reply: None,
                 theme: loaded_theme,
                 island,
                 spend: SessionSpend::default(),
@@ -802,6 +811,7 @@ impl BrokerRuntimeState {
             guard.safety_policy = config.safety.clone();
             guard.voice_mode = config.voice.mode;
             guard.voice_input_mode = config.voice.input_mode;
+            guard.talkback_enabled = config.voice.talkback_enabled;
             if let Some(ref brain) = config.selected_brain {
                 guard.selected_brain.clone_from(brain);
             }
@@ -1380,6 +1390,72 @@ impl BrokerRuntimeState {
         });
     }
 
+    /// Returns whether spoken talk-back confirmations are enabled.
+    pub fn talkback_enabled(&self) -> bool {
+        self.read_state().talkback_enabled
+    }
+
+    /// Broadcasts a live voice pipeline state transition (`listening`, `hearing`, `thinking`,
+    /// `acting`, `speaking`, `idle`, `error`) over `/v1/events`.
+    pub fn publish_voice_state(&self, state: &str, detail: Option<&str>) {
+        let ts = now_ms();
+        let (island, detail_owned) = {
+            let mut guard = self.write_state();
+            state.clone_into(&mut guard.voice_state);
+            if state != "error" {
+                guard.voice_error = None;
+            }
+            if let Some(d) = detail
+                && !d.trim().is_empty()
+            {
+                d.trim().clone_into(&mut guard.island.status_text);
+            }
+            (
+                guard.island.clone(),
+                detail
+                    .map(|d| d.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+            )
+        };
+        self.publish(BrokerStreamEvent::VoiceState {
+            state: state.to_owned(),
+            detail: detail_owned,
+            error: None,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: ts,
+        });
+    }
+
+    /// Surfaces an actionable voice / WebSocket error immediately on `/v1/voice/status` and SSE.
+    pub fn publish_voice_error(&self, message: &str) {
+        let clean = message.trim().to_owned();
+        if clean.is_empty() {
+            return;
+        }
+        let ts = now_ms();
+        let island = {
+            let mut guard = self.write_state();
+            "error".clone_into(&mut guard.voice_state);
+            guard.voice_error = Some(clean.clone());
+            guard.voice_readiness.stt_hint.clone_from(&clean);
+            guard.island.status_text = format!("Voice error: {clean}");
+            guard.island.clone()
+        };
+        self.publish(BrokerStreamEvent::VoiceState {
+            state: "error".to_owned(),
+            detail: Some(clean.clone()),
+            error: Some(clean),
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::IslandUpdated {
+            island,
+            timestamp_ms: ts,
+        });
+    }
+
     /// Broadcasts a live partial speech transcript ("Heard: ...") over `/v1/events`.
     pub fn publish_partial_transcript(&self, text: &str) {
         let clean = text.trim().to_owned();
@@ -1390,13 +1466,21 @@ impl BrokerRuntimeState {
         let island = {
             let mut guard = self.write_state();
             guard.last_partial_transcript = Some(clean.clone());
+            "hearing".clone_into(&mut guard.voice_state);
+            guard.voice_error = None;
             guard.island.voice_active = true;
-            guard.island.status_text = format!("Heard: {clean}");
+            guard.island.status_text = format!("Hearing: {clean}");
             guard.island.clone()
         };
         self.publish(BrokerStreamEvent::Transcript {
-            text: clean,
+            text: clean.clone(),
             is_final: false,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::VoiceState {
+            state: "hearing".to_owned(),
+            detail: Some(format!("Hearing: {clean}")),
+            error: None,
             timestamp_ms: ts,
         });
         self.publish(BrokerStreamEvent::IslandUpdated {
@@ -1415,12 +1499,20 @@ impl BrokerRuntimeState {
         let ts = now_ms();
         let island = {
             let mut guard = self.write_state();
-            guard.island.status_text = format!("Symbiosis: {clean}");
+            guard.last_assistant_reply = Some(clean.clone());
+            "speaking".clone_into(&mut guard.voice_state);
+            guard.island.status_text = format!("Speaking: {clean}");
             guard.island.clone()
         };
         self.publish(BrokerStreamEvent::AssistantTranscript {
-            text: clean,
+            text: clean.clone(),
             is_final,
+            timestamp_ms: ts,
+        });
+        self.publish(BrokerStreamEvent::VoiceState {
+            state: "speaking".to_owned(),
+            detail: Some(format!("Speaking: {clean}")),
+            error: None,
             timestamp_ms: ts,
         });
         self.publish(BrokerStreamEvent::IslandUpdated {
@@ -1439,8 +1531,12 @@ impl BrokerRuntimeState {
             pipeline: guard.voice.pipeline.clone(),
             voice_guard_armed: guard.voice.voice_guard_armed,
             waveform_bars: guard.voice.waveform_bars.clone(),
+            voice_state: guard.voice_state.clone(),
+            voice_error: guard.voice_error.clone(),
+            talkback_enabled: guard.talkback_enabled,
             last_partial_transcript: guard.last_partial_transcript.clone(),
             last_final_transcript: guard.last_final_transcript.clone(),
+            last_assistant_reply: guard.last_assistant_reply.clone(),
             mic_detected: guard.voice_readiness.mic_detected,
             mic_device: guard.voice_readiness.mic_device.clone(),
             mic_status: guard.voice_readiness.mic_status.clone(),
@@ -1494,6 +1590,10 @@ impl BrokerRuntimeState {
                 guard.voice_input_mode = im;
                 guard.user_config.voice.input_mode = im;
             }
+            if let Some(tb) = req.talkback_enabled {
+                guard.talkback_enabled = tb;
+                guard.user_config.voice.talkback_enabled = tb;
+            }
             guard.user_config.clone()
         };
 
@@ -1527,27 +1627,33 @@ impl BrokerRuntimeState {
     /// Starts or stops live voice listening synchronously (state & broadcast only).
     pub fn set_voice_listening(&self, listening: bool) -> VoiceStatusResponse {
         let ts = now_ms();
-        let (bars, island) = {
+        let (bars, island, state_label) = {
             let mut guard = self.write_state();
             guard.voice.listening = listening;
-            let bars = if listening {
-                vec![
-                    18, 34, 56, 74, 62, 46, 68, 80, 64, 48, 70, 54, 38, 50, 32, 20,
-                ]
-            } else {
-                vec![8; 16]
-            };
+            // Start with quiet baseline; live PipeWire/cpal WaveformMeter frames drive the bars!
+            let bars = vec![4; 16];
             guard.voice.waveform_bars.clone_from(&bars);
             guard.island.voice_active = listening;
             guard.island.waveform_bars.clone_from(&bars);
-            guard.island.status_text = if listening {
-                "Listening · Speak Anytime".to_owned()
+            if listening {
+                if guard.voice_state != "error" {
+                    "listening".clone_into(&mut guard.voice_state);
+                    guard.voice_error = None;
+                }
+                "Listening — speak now".clone_into(&mut guard.island.status_text);
             } else {
-                "Mic Muted · Idle".to_owned()
-            };
-            (bars, guard.island.clone())
+                "idle".clone_into(&mut guard.voice_state);
+                "Mic Muted · Idle".clone_into(&mut guard.island.status_text);
+            }
+            (bars, guard.island.clone(), guard.voice_state.clone())
         };
 
+        self.publish(BrokerStreamEvent::VoiceState {
+            state: state_label,
+            detail: Some(island.status_text.clone()),
+            error: self.read_state().voice_error.clone(),
+            timestamp_ms: ts,
+        });
         self.publish(BrokerStreamEvent::Waveform {
             levels: bars,
             voice_active: listening,
@@ -1563,12 +1669,21 @@ impl BrokerRuntimeState {
     }
 
     /// Starts live voice capture via [`LiveExecutionHook::on_voice_start`] (`POST /v1/voice/start`).
+    ///
+    /// Automatically resumes cleanly from `Mode::Preempted` when the user explicitly starts
+    /// listening again.
     pub async fn start_voice_listening(
         &self,
         mode_patch: Option<UpdateVoiceModeRequest>,
     ) -> VoiceStatusResponse {
+        if self.mode() == Mode::Preempted {
+            let restored = self.read_state().safety_policy.mode.to_runtime_mode();
+            self.set_mode(restored);
+        }
         if let Some(patch) = mode_patch
-            && (patch.voice_mode.is_some() || patch.input_mode.is_some())
+            && (patch.voice_mode.is_some()
+                || patch.input_mode.is_some()
+                || patch.talkback_enabled.is_some())
         {
             let _ = self.update_voice_mode(patch);
         }
@@ -2481,8 +2596,9 @@ impl BrokerRuntimeState {
             let mut guard = self.write_state();
             guard.mode = Mode::Preempted;
             guard.voice.listening = false;
-            let muted_bars = vec![8, 8, 8, 8, 8, 8, 8, 8];
+            let muted_bars = vec![4; 16];
             guard.voice.waveform_bars.clone_from(&muted_bars);
+            "idle".clone_into(&mut guard.voice_state);
             guard.island.mode = Mode::Preempted;
             guard.island.voice_active = false;
             guard.island.waveform_bars = muted_bars;

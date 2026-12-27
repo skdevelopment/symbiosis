@@ -98,6 +98,14 @@ impl PreemptionMonitor for WindowsDesktopDriver {
     async fn poll_preemption(&self) -> Option<PreemptionSignal> {
         self.input.poll_preemption()
     }
+
+    fn set_preemption_armed(&self, armed: bool) {
+        self.input.set_preemption_armed(armed);
+    }
+
+    fn reset_preemption_baseline(&self) {
+        self.input.reset_preemption_baseline();
+    }
 }
 
 impl DesktopDriver for WindowsDesktopDriver {

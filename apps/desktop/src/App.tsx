@@ -143,12 +143,16 @@ export function App() {
   const [voiceState, setVoiceState] = useState<VoiceBridgeState>({
     listening: false,
     voice_mode: "local_whisper",
-    trigger_mode: "push_to_talk",
+    trigger_mode: "hands_free_vad",
+    voice_state: "idle",
+    voice_error: null,
+    talkback_enabled: true,
     status: "Click mic or press Alt+Space to talk",
     last_transcript: null,
+    last_assistant_reply: null,
   });
   const [waveformBars, setWaveformBars] = useState<number[]>([
-    12, 16, 18, 14, 16, 20, 18, 14, 16, 18, 16, 14, 16, 18, 14, 12,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
   ]);
   const [statusText, setStatusText] = useState("Click mic or press Alt+Space to talk");
   const [theme, setTheme] = useState<ThemeSpec>(() => presetById("obsidian_glass"));
@@ -430,10 +434,12 @@ export function App() {
           } else if (evt.stream_event === "transcript") {
             setVoiceState((prev) => ({
               ...prev,
+              voice_state: evt.is_final ? "thinking" : "hearing",
+              voice_error: null,
               last_transcript: evt.text,
-              status: `Heard: ${evt.text}`,
+              status: evt.is_final ? `Heard: ${evt.text}` : `Hearing: ${evt.text}`,
             }));
-            setStatusText(`Heard: ${evt.text}`);
+            setStatusText(evt.is_final ? `Heard: ${evt.text}` : `Hearing: ${evt.text}`);
             pushStreamEvent(
               evt.is_final ? "voice" : "hearing",
               `${evt.is_final ? "Heard" : "Hearing"}: "${evt.text}"`,
@@ -443,8 +449,27 @@ export function App() {
               void brokerClient.fetchReplay().then(setReplay);
             }
           } else if (evt.stream_event === "assistant_transcript") {
-            setStatusText(`Symbiosis: ${evt.text}`);
-            pushStreamEvent("assistant", `Symbiosis: "${evt.text}"`, "neutral");
+            setVoiceState((prev) => ({
+              ...prev,
+              voice_state: "speaking",
+              last_assistant_reply: evt.text,
+              status: `Speaking: ${evt.text}`,
+            }));
+            setStatusText(`Speaking: ${evt.text}`);
+            pushStreamEvent("assistant", `Symbiosis: "${evt.text}"`, "accent");
+          } else if (evt.stream_event === "voice_state") {
+            setVoiceState((prev) => ({
+              ...prev,
+              voice_state: evt.state,
+              voice_error: evt.error ?? (evt.state === "error" ? prev.voice_error : null),
+              status: evt.detail ?? prev.status,
+            }));
+            if (evt.detail) {
+              setStatusText(evt.detail);
+            }
+            if (evt.state === "error" && evt.error) {
+              pushStreamEvent("voice", `Voice error: ${evt.error}`, "danger");
+            }
           } else if (evt.stream_event === "island_updated") {
             setMode(evt.island.mode);
             setSurface(evt.island.surface);
@@ -632,11 +657,21 @@ export function App() {
 
   const handleSetVoiceMode = async (
     engine: VoiceEngineMode,
-    triggerMode?: VoiceTriggerMode
+    triggerMode?: VoiceTriggerMode,
+    talkbackEnabled?: boolean
   ) => {
-    const next = await brokerClient.setVoiceMode(engine, triggerMode);
+    const next = await brokerClient.setVoiceMode(engine, triggerMode, talkbackEnabled);
     setVoiceState(next);
-    pushStreamEvent("voice", `Voice set to ${engine} (${next.trigger_mode})`, "accent");
+    pushStreamEvent(
+      "voice",
+      `Voice set to ${engine} (${next.trigger_mode}, talk-back ${next.talkback_enabled !== false ? "on" : "muted"})`,
+      "accent"
+    );
+  };
+
+  const handleToggleTalkback = async () => {
+    const nextEnabled = voiceState.talkback_enabled === false;
+    await handleSetVoiceMode(voiceState.voice_mode, voiceState.trigger_mode, nextEnabled);
   };
 
   const handleSaveProviders = async (update: UpdateProvidersRequest) => {
@@ -917,6 +952,9 @@ export function App() {
           onStartVoice={handleStartVoice}
           onStopVoice={handleStopVoice}
           voiceMode={voiceState.voice_mode}
+          voicePipelineState={voiceState.voice_state}
+          voiceError={voiceState.voice_error}
+          lastAssistantReply={voiceState.last_assistant_reply}
           onVoiceModeChange={(nextEngine) => void handleSetVoiceMode(nextEngine)}
           surface={surface}
           waveformBars={waveformBars}
@@ -1096,6 +1134,7 @@ export function App() {
             onToggleVoice={handleToggleVoice}
             voiceState={voiceState}
             onSetVoiceMode={handleSetVoiceMode}
+            onToggleTalkback={handleToggleTalkback}
             onTestMicrophone={handleTestMicrophone}
             onListVoiceDevices={handleListVoiceDevices}
             onSubmitVoiceTranscript={handleSubmitVoiceTranscript}
@@ -1141,6 +1180,9 @@ export function App() {
               onStartVoice={handleStartVoice}
               onStopVoice={handleStopVoice}
               voiceMode={voiceState.voice_mode}
+              voicePipelineState={voiceState.voice_state}
+              voiceError={voiceState.voice_error}
+              lastAssistantReply={voiceState.last_assistant_reply}
               onVoiceModeChange={(nextEngine) => void handleSetVoiceMode(nextEngine)}
               surface={surface}
               waveformBars={waveformBars}
@@ -1165,7 +1207,12 @@ export function App() {
                 voiceListening={voiceState.listening}
                 onToggleVoice={handleToggleVoice}
                 voiceMode={voiceState.voice_mode}
+                voicePipelineState={voiceState.voice_state}
+                voiceError={voiceState.voice_error}
                 lastTranscript={voiceState.last_transcript}
+                lastAssistantReply={voiceState.last_assistant_reply}
+                talkbackEnabled={voiceState.talkback_enabled !== false}
+                onToggleTalkback={() => void handleToggleTalkback()}
                 waveformBars={waveformBars}
                 statusText={statusText}
                 liveBroker={liveBroker}

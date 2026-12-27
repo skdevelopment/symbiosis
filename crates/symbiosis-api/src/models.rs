@@ -82,9 +82,7 @@ impl Default for VoiceState {
             listening: false,
             pipeline: "PipeWire/cpal + AEC3 + SpeechBandVAD + Local CPU Whisper".to_owned(),
             voice_guard_armed: true,
-            waveform_bars: vec![
-                16, 28, 44, 62, 50, 38, 66, 74, 58, 42, 60, 48, 34, 46, 28, 18,
-            ],
+            waveform_bars: vec![4; 16],
         }
     }
 }
@@ -410,6 +408,15 @@ pub enum BrokerStreamEvent {
         is_final: bool,
         timestamp_ms: u64,
     },
+    VoiceState {
+        /// Pipeline state: `"idle"`, `"listening"`, `"hearing"`, `"thinking"`, `"acting"`, `"speaking"`, `"error"`.
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        timestamp_ms: u64,
+    },
     SafetyPolicyUpdated {
         safety: SafetyPolicyConfig,
         mode: Mode,
@@ -544,6 +551,14 @@ impl Default for VoiceReadinessSnapshot {
     }
 }
 
+fn default_voice_state_str() -> String {
+    "idle".to_owned()
+}
+
+fn default_talkback_true() -> bool {
+    true
+}
+
 /// Response returned by `GET /v1/voice/status`, `PUT /v1/voice/mode`, `POST /v1/voice/start`, and `POST /v1/voice/stop`.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,10 +569,18 @@ pub struct VoiceStatusResponse {
     pub pipeline: String,
     pub voice_guard_armed: bool,
     pub waveform_bars: Vec<u8>,
+    #[serde(default = "default_voice_state_str")]
+    pub voice_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_error: Option<String>,
+    #[serde(default = "default_talkback_true")]
+    pub talkback_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_partial_transcript: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_final_transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_assistant_reply: Option<String>,
     #[serde(default)]
     pub mic_detected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,6 +600,8 @@ pub struct UpdateVoiceModeRequest {
     pub voice_mode: Option<VoiceMode>,
     #[serde(default, alias = "trigger_mode")]
     pub input_mode: Option<VoiceInputMode>,
+    #[serde(default)]
+    pub talkback_enabled: Option<bool>,
 }
 
 /// Request payload for `POST /v1/voice/transcript`.

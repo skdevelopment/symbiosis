@@ -238,17 +238,37 @@ function adaptBrokerVoiceStatus(raw: Record<string, unknown>): VoiceBridgeState 
         : typeof raw.last_transcript === "string"
           ? raw.last_transcript
           : null;
+  const voiceStateRaw = String(raw.voice_state ?? (listening ? "listening" : "idle"));
+  const voiceState =
+    voiceStateRaw === "listening" ||
+    voiceStateRaw === "hearing" ||
+    voiceStateRaw === "thinking" ||
+    voiceStateRaw === "acting" ||
+    voiceStateRaw === "speaking" ||
+    voiceStateRaw === "error"
+      ? voiceStateRaw
+      : "idle";
+  const voiceError = typeof raw.voice_error === "string" ? raw.voice_error : null;
+  const talkbackEnabled =
+    typeof raw.talkback_enabled === "boolean" ? raw.talkback_enabled : true;
+  const lastAssistantReply =
+    typeof raw.last_assistant_reply === "string" ? raw.last_assistant_reply : null;
   return {
     listening,
     voice_mode: voiceMode,
     trigger_mode: triggerMode,
-    status:
-      micStatus && micStatus.length > 0
+    voice_state: voiceState,
+    voice_error: voiceError,
+    talkback_enabled: talkbackEnabled,
+    status: voiceError
+      ? `Voice error: ${voiceError}`
+      : micStatus && micStatus.length > 0
         ? micStatus
         : listening
-          ? "Listening..."
+          ? "Listening — speak now"
           : "Click mic or press Alt+Space to talk",
     last_transcript: lastTranscript,
+    last_assistant_reply: lastAssistantReply,
     mic_detected: typeof raw.mic_detected === "boolean" ? raw.mic_detected : undefined,
     mic_device: typeof raw.mic_device === "string" ? raw.mic_device : null,
     mic_status: micStatus,
@@ -342,9 +362,13 @@ function createDefaultVoiceState(): VoiceBridgeState {
   return {
     listening: false,
     voice_mode: "local_whisper",
-    trigger_mode: "push_to_talk",
+    trigger_mode: "hands_free_vad",
+    voice_state: "idle",
+    voice_error: null,
+    talkback_enabled: true,
     status: "Click mic or press Alt+Space to talk",
     last_transcript: null,
+    last_assistant_reply: null,
   };
 }
 
@@ -1320,7 +1344,7 @@ export class BrokerClient {
       rms_dbfs: -96.0,
       peak_dbfs: -96.0,
       peak_level_pct: 0,
-      waveform_bars: [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+      waveform_bars: [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
       signal_detected: false,
       message:
         "No live symbiosis-broker connected. Run `symbiosis up` so native Rust audio capture can test your microphone.",
@@ -1399,12 +1423,14 @@ export class BrokerClient {
 
   public async setVoiceMode(
     voiceMode: VoiceEngineMode,
-    triggerMode?: VoiceTriggerMode
+    triggerMode?: VoiceTriggerMode,
+    talkbackEnabled?: boolean
   ): Promise<VoiceBridgeState> {
     if (isTauriRuntime()) {
       return invoke<VoiceBridgeState>("set_voice_mode", {
         voiceMode,
         triggerMode: triggerMode ?? null,
+        talkbackEnabled: talkbackEnabled ?? null,
       });
     }
     if (this.connection) {
@@ -1413,6 +1439,7 @@ export class BrokerClient {
         body: JSON.stringify({
           voice_mode: voiceMode,
           input_mode: triggerMode ?? this.preview.voice.trigger_mode,
+          talkback_enabled: talkbackEnabled ?? this.preview.voice.talkback_enabled ?? true,
         }),
       });
       this.preview.voice = adaptBrokerVoiceStatus(raw);
@@ -1422,6 +1449,7 @@ export class BrokerClient {
       ...this.preview.voice,
       voice_mode: voiceMode,
       trigger_mode: triggerMode ?? this.preview.voice.trigger_mode,
+      talkback_enabled: talkbackEnabled ?? this.preview.voice.talkback_enabled ?? true,
     };
     return this.preview.voice;
   }
@@ -1811,7 +1839,7 @@ export class BrokerClient {
       });
     }
 
-    const muted = [8, 8, 8, 8, 8, 8, 8, 8];
+    const muted = [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
     this.preview.status = {
       ...this.preview.status,
       mode: "preempted",

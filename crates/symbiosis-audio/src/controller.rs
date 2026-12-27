@@ -92,6 +92,8 @@ pub enum VoiceEvent {
     EmergencyStopTriggered { source: String },
     /// Assistant output audio delta streamed from a cloud full-duplex Live WebSocket.
     AssistantAudioDelta { pcm16_le: Vec<u8>, sample_rate: u32 },
+    /// Actionable voice / cloud WebSocket error surfaced immediately to UI & `/v1/voice/status`.
+    Error { message: String },
     /// Active voice mode hot-swapped cleanly at runtime.
     ModeChanged { mode: VoiceMode },
 }
@@ -170,6 +172,7 @@ enum CloudOutbound {
     Audio(Vec<f32>),
     ActivityStart,
     ActivityEnd,
+    ClientText(String),
     CommitAudio { create_response: bool },
     ClearAudio,
 }
@@ -375,6 +378,20 @@ impl LiveVoiceController {
         decision
     }
 
+    /// Sends a short text prompt into an active `Gemini Live` session so the model can speak
+    /// a concise confirmation back to the user.
+    pub fn send_cloud_prompt(&self, text: impl Into<String>) -> bool {
+        if let Some(ref cloud) = self.active_cloud
+            && cloud.mode == VoiceMode::GeminiLive
+        {
+            return cloud
+                .outbound_tx
+                .try_send(CloudOutbound::ClientText(text.into()))
+                .is_ok();
+        }
+        false
+    }
+
     /// Starts listening in the currently configured mode (connecting cloud WebSocket if
     /// configured for [`VoiceMode::GeminiLive`] or [`VoiceMode::OpenAiRealtime`]).
     pub async fn start_listening(&mut self) -> Result<(), AudioError> {
@@ -436,7 +453,8 @@ impl LiveVoiceController {
                 let cfg = self.config.gemini_live.clone().ok_or_else(|| {
                     AudioError::InvalidConfig("GeminiLive config missing".to_owned())
                 })?;
-                let transport = GeminiLiveTransport::connect(cfg.clone()).await?;
+                let mut transport = GeminiLiveTransport::connect(cfg.clone()).await?;
+                transport.verify_setup(Duration::from_secs(5)).await?;
                 self.active_cloud = Some(self.spawn_gemini_pump(transport, cfg));
                 self.mode = VoiceMode::GeminiLive;
                 if emit_mode_event {
@@ -554,6 +572,51 @@ impl LiveVoiceController {
     /// Processes one `20 ms` mono [`Pcm16Frame`] without speaker playback AEC reference.
     pub async fn process_frame(&mut self, frame: &Pcm16Frame) -> Result<(), AudioError> {
         self.process_frame_with_reference(frame, None).await
+    }
+
+    /// Processes one `20 ms` mono [`Pcm16Frame`] while optionally suppressing STT / cloud
+    /// audio upload (e.g., while [`crate::AudioSpeaker::is_playback_active`] is `true` so
+    /// Symbiosis cannot hear its own speaker output and loop into executing its own voice).
+    ///
+    /// Out-of-band `TripleClapDetector` emergency stop and waveform metering remain active!
+    pub async fn process_frame_with_suppression(
+        &mut self,
+        frame: &Pcm16Frame,
+        suppress_stt_upload: bool,
+    ) -> Result<(), AudioError> {
+        if !suppress_stt_upload {
+            return self.process_frame_with_reference(frame, None).await;
+        }
+        if frame.samples.is_empty() {
+            return Ok(());
+        }
+        let raw_pcm = frame.to_f32();
+        if let Some(stop_ev) = self
+            .triple_clap
+            .process_frame_20ms(&raw_pcm, frame.timestamp_us)
+        {
+            let _ = self.speculative.retract().await;
+            self.active_speculative_gen = None;
+            self.reset_utterance_buffers();
+            self.speaking.store(false, Ordering::Release);
+            self.ptt_pressed = false;
+            self.emit(VoiceEvent::EmergencyStopTriggered {
+                source: format!(
+                    "triple_clap(peak={:.1}dBFS,conf={:.2})",
+                    stop_ev.peak_dbfs, stop_ev.confidence
+                ),
+            });
+            self.transition_state(VoiceControllerState::Idle);
+            return Ok(());
+        }
+        if let Some(wf) = self.waveform.push_f32(&raw_pcm) {
+            self.emit(VoiceEvent::Waveform {
+                bars: wf.bars,
+                rms_db: wf.rms_db,
+                speech_active: false,
+            });
+        }
+        Ok(())
     }
 
     /// Processes one `20 ms` mono [`Pcm16Frame`] with an optional speaker playback reference frame
@@ -866,6 +929,7 @@ impl LiveVoiceController {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn spawn_gemini_pump(
         &self,
         transport: GeminiLiveTransport,
@@ -901,10 +965,14 @@ impl LiveVoiceController {
                                 writer.send_activity_start().await
                             }
                             CloudOutbound::ActivityEnd => writer.send_activity_end().await,
+                            CloudOutbound::ClientText(text) => writer.send_client_text(&text).await,
                             CloudOutbound::CommitAudio { .. } | CloudOutbound::ClearAudio => Ok(()),
                         };
                         if let Err(err) = send_res {
                             tracing::warn!(error = %err, "gemini live send error");
+                            let _ = events_tx.send(VoiceEvent::Error {
+                                message: format!("Gemini Live send error: {err}"),
+                            });
                             let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Error));
                             break;
                         }
@@ -950,6 +1018,12 @@ impl LiveVoiceController {
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "gemini live inbound error");
+                                let _ = events_tx.send(VoiceEvent::Error {
+                                    message: format!("Gemini Live connection error: {err}"),
+                                });
+                                let _ = events_tx.send(VoiceEvent::StateChanged(
+                                    VoiceControllerState::Error,
+                                ));
                                 break;
                             }
                         }
@@ -997,10 +1071,15 @@ impl LiveVoiceController {
                                 writer.commit_audio(create_response).await
                             }
                             CloudOutbound::ClearAudio => writer.clear_audio_buffer().await,
-                            CloudOutbound::ActivityStart | CloudOutbound::ActivityEnd => Ok(()),
+                            CloudOutbound::ActivityStart
+                            | CloudOutbound::ActivityEnd
+                            | CloudOutbound::ClientText(_) => Ok(()),
                         };
                         if let Err(err) = send_res {
                             tracing::warn!(error = %err, "openai realtime send error");
+                            let _ = events_tx.send(VoiceEvent::Error {
+                                message: format!("OpenAI Realtime send error: {err}"),
+                            });
                             let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Error));
                             break;
                         }
@@ -1153,7 +1232,7 @@ impl CloudPumpState {
                         if !final_text.trim().is_empty() {
                             let _ = events_tx.send(VoiceEvent::FinalTranscript {
                                 generation: self.active_gen,
-                                text: final_text,
+                                text: final_text.trim().to_owned(),
                                 latency_ms,
                             });
                         }
@@ -1163,12 +1242,33 @@ impl CloudPumpState {
                         if flush_on_turn_complete {
                             self.user_turn_text.push_str(&text);
                         }
-                        let _ = events_tx.send(VoiceEvent::PartialTranscript {
-                            generation: self.active_gen,
-                            text,
-                        });
+                        let preview = if flush_on_turn_complete {
+                            self.user_turn_text.trim().to_owned()
+                        } else {
+                            text
+                        };
+                        if !preview.is_empty() {
+                            let _ = events_tx.send(VoiceEvent::PartialTranscript {
+                                generation: self.active_gen,
+                                text: preview,
+                            });
+                        }
                     }
                 } else {
+                    // If Gemini Live starts replying after streaming user `inputTranscription`
+                    // without an explicit `finished: true`, flush the user's command immediately
+                    // so desktop execution starts in parallel with Gemini's spoken acknowledgement!
+                    if flush_on_turn_complete && !self.user_turn_text.trim().is_empty() {
+                        let final_text = std::mem::take(&mut self.user_turn_text);
+                        let latency_ms = u64::try_from(self.turn_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        let _ = events_tx.send(VoiceEvent::FinalTranscript {
+                            generation: self.active_gen,
+                            text: final_text.trim().to_owned(),
+                            latency_ms,
+                        });
+                        self.active_gen = self.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                    }
                     let _ = events_tx.send(VoiceEvent::AssistantTranscript {
                         generation: self.active_gen,
                         text,
@@ -1180,6 +1280,17 @@ impl CloudPumpState {
                 pcm16_le,
                 sample_rate,
             }) => {
+                if flush_on_turn_complete && !self.user_turn_text.trim().is_empty() {
+                    let final_text = std::mem::take(&mut self.user_turn_text);
+                    let latency_ms =
+                        u64::try_from(self.turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let _ = events_tx.send(VoiceEvent::FinalTranscript {
+                        generation: self.active_gen,
+                        text: final_text.trim().to_owned(),
+                        latency_ms,
+                    });
+                    self.active_gen = self.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                }
                 if !speaking.swap(true, Ordering::AcqRel) {
                     let _ =
                         events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Speaking));
@@ -1222,7 +1333,9 @@ impl CloudPumpState {
             }
             Ok(RealtimeEvent::Error { message }) => {
                 tracing::warn!(message = %message, "realtime transport error event");
+                let _ = events_tx.send(VoiceEvent::Error { message });
                 let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Error));
+                return PumpAction::Stop;
             }
             Ok(RealtimeEvent::Closed) | Err(_) => return PumpAction::Stop,
             Ok(RealtimeEvent::ToolCallDelta { .. } | RealtimeEvent::ToolCall { .. }) => {}

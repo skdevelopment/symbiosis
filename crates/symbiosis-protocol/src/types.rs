@@ -329,6 +329,7 @@ pub struct TargetRef {
 pub enum ActionKind {
     Observe,
     FocusWindow,
+    LaunchApp,
     Click,
     DoubleClick,
     RightClick,

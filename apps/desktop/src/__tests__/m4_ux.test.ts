@@ -679,4 +679,39 @@ describe("VoicePanel Engine Switcher, Trigger Modes & Dynamic Island Talk UX", (
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("defaults to hands_free_vad with talk-back enabled, zero dummy transcripts, and parses voice_state SSE", async () => {
+    const client = new BrokerClient();
+    const initialVoice = await client.getVoiceStatus();
+    expect(initialVoice.trigger_mode).toBe("hands_free_vad");
+    expect(initialVoice.talkback_enabled).toBe(true);
+    expect(initialVoice.last_transcript).toBeNull();
+    expect(initialVoice.status).not.toContain("Scroll down and open the next tab");
+
+    const muted = await client.setVoiceMode("gemini_live", "hands_free_vad", false);
+    expect(muted.voice_mode).toBe("gemini_live");
+    expect(muted.talkback_enabled).toBe(false);
+
+    const sse = parseSseBuffer(
+      'data: {"stream_event":"voice_state","state":"hearing","detail":"Hearing: open Thunderbird","timestamp_ms":100}\n\n' +
+        'data: {"stream_event":"assistant_transcript","text":"Opening Thunderbird.","is_final":true,"timestamp_ms":120}\n\n' +
+        'data: {"stream_event":"voice_state","state":"error","detail":"WS 1008","error":"Gemini Live WebSocket closed (1008)","timestamp_ms":140}\n\n'
+    );
+    expect(sse.events).toHaveLength(3);
+    expect(sse.events[0]).toMatchObject({
+      stream_event: "voice_state",
+      state: "hearing",
+      detail: "Hearing: open Thunderbird",
+    });
+    expect(sse.events[1]).toMatchObject({
+      stream_event: "assistant_transcript",
+      text: "Opening Thunderbird.",
+      is_final: true,
+    });
+    expect(sse.events[2]).toMatchObject({
+      stream_event: "voice_state",
+      state: "error",
+      error: "Gemini Live WebSocket closed (1008)",
+    });
+  });
 });

@@ -145,6 +145,7 @@ mod tests {
                 secret_store_key: Some("voice.gemini_live.api_key".to_owned()),
                 triple_clap_stop: true,
                 voice_guard_enabled: true,
+                talkback_enabled: true,
             },
             cli_bridge: CliBridgeSettings {
                 enabled: true,

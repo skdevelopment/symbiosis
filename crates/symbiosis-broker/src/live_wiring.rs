@@ -829,11 +829,19 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_orchestrated_turn(
         &self,
         input: TurnInput,
         label: &str,
     ) -> Option<SessionCommandResponse> {
+        let utterance_for_reply = input.utterance.clone();
+        let is_voice_turn = input.is_voice;
+        self.runtime.publish_voice_state(
+            "acting",
+            Some(&format!("Running: \"{utterance_for_reply}\"")),
+        );
+
         let mut orch = self.orchestrator.lock().await;
         // Sync latest runtime mode & safety policy onto persistent orchestrator.
         orch.set_mode(self.runtime.mode());
@@ -858,42 +866,80 @@ impl<D: DesktopDriver + 'static> BrokerLiveExecutionHook<D> {
             .replay
             .last()
             .map_or_else(|| format!("{label}-turn"), |r| r.action_id.clone());
-        let (risk_tier, allowed, requires_human_approval, executed, verdict) = match &report.outcome
-        {
-            TurnOutcome::Completed
-            | TurnOutcome::InstantCompleted { .. }
-            | TurnOutcome::RecipeReplayed { .. } => (
-                RiskTier::Standard,
-                true,
-                false,
-                true,
-                format!("Executed {label} command via live Orchestrator"),
-            ),
-            TurnOutcome::AwaitingApproval { .. } => (
-                RiskTier::Consequential,
-                true,
-                true,
-                false,
-                "Held for isolated symbiosis-approval popup".to_owned(),
-            ),
-            TurnOutcome::Blocked { reason } => {
-                (RiskTier::HardForbidden, false, false, false, reason.clone())
+        let (risk_tier, allowed, requires_human_approval, executed, verdict, spoken_reply) =
+            match &report.outcome {
+                TurnOutcome::Completed
+                | TurnOutcome::InstantCompleted { .. }
+                | TurnOutcome::RecipeReplayed { .. } => {
+                    let reply = build_spoken_confirmation(&utterance_for_reply, &report.outcome);
+                    (
+                        RiskTier::Standard,
+                        true,
+                        false,
+                        true,
+                        format!("Executed {label} command via live Orchestrator"),
+                        Some(reply),
+                    )
+                }
+                TurnOutcome::AwaitingApproval { .. } => (
+                    RiskTier::Consequential,
+                    true,
+                    true,
+                    false,
+                    "Held for isolated symbiosis-approval popup".to_owned(),
+                    Some("Waiting for your approval.".to_owned()),
+                ),
+                TurnOutcome::Blocked { reason } => (
+                    RiskTier::HardForbidden,
+                    false,
+                    false,
+                    false,
+                    reason.clone(),
+                    Some("Blocked by safety.".to_owned()),
+                ),
+                TurnOutcome::Preempted { reason, .. } => (
+                    RiskTier::Standard,
+                    false,
+                    false,
+                    false,
+                    format!("Preempted: {reason}"),
+                    Some("Stopped.".to_owned()),
+                ),
+                TurnOutcome::Failed { reason } => (
+                    RiskTier::Standard,
+                    true,
+                    false,
+                    report.steps_executed > 0,
+                    format!("Failed: {reason}"),
+                    Some("I could not complete that command.".to_owned()),
+                ),
+                other => (
+                    RiskTier::Standard,
+                    true,
+                    false,
+                    report.steps_executed > 0,
+                    format!("Turn settled: {other:?}"),
+                    None,
+                ),
+            };
+
+        // Speak a concise confirmation back to the user for typed commands (and for voice
+        // commands when Gemini Live isn't already actively speaking the acknowledgement!).
+        if let Some(reply) = spoken_reply {
+            let gemini_already_speaking =
+                is_voice_turn && self.voice_bridge.speaker().is_playback_active();
+            if gemini_already_speaking {
+                self.runtime.publish_assistant_transcript(&reply, true);
+            } else {
+                self.voice_bridge.speak_reply_in_background(reply);
             }
-            TurnOutcome::Preempted { reason, .. } => (
-                RiskTier::Standard,
-                false,
-                false,
-                false,
-                format!("Preempted: {reason}"),
-            ),
-            other => (
-                RiskTier::Standard,
-                true,
-                false,
-                report.steps_executed > 0,
-                format!("Turn settled: {other:?}"),
-            ),
-        };
+        } else if self.runtime.voice_status().listening {
+            self.runtime
+                .publish_voice_state("listening", Some("Listening — speak now"));
+        } else {
+            self.runtime.publish_voice_state("idle", None);
+        }
+
         Some(SessionCommandResponse {
             action_id,
             risk_tier,
@@ -1011,12 +1057,14 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
     ) -> Option<SessionCommandResponse> {
         let mut input = TurnInput::text(&req.text);
         input.surface = req.surface;
+        input.auto_resume_from_preempted = true;
         self.run_orchestrated_turn(input, "text").await
     }
 
     async fn on_execute_voice_command(&self, text: &str) -> Option<SessionCommandResponse> {
-        self.run_orchestrated_turn(TurnInput::voice(text), "voice")
-            .await
+        let mut input = TurnInput::voice(text);
+        input.auto_resume_from_preempted = true;
+        self.run_orchestrated_turn(input, "voice").await
     }
 
     async fn on_voice_start(
@@ -1064,7 +1112,7 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
     }
 
     async fn on_emergency_stop(&self) {
-        let _ = self.voice_bridge.stop().await;
+        self.voice_bridge.emergency_stop_audio().await;
         let _ = self.driver.release_all_owned_inputs().await;
     }
 
@@ -1074,6 +1122,56 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
             mgr.shutdown().await;
         }
     }
+}
+
+fn build_spoken_confirmation(utterance: &str, outcome: &TurnOutcome) -> String {
+    let trimmed = utterance.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let TurnOutcome::InstantCompleted { rule } = outcome {
+        if rule == "open.app" || rule == "open.url" {
+            let target = trimmed
+                .strip_prefix("open ")
+                .or_else(|| trimmed.strip_prefix("Open "))
+                .or_else(|| trimmed.strip_prefix("launch "))
+                .or_else(|| trimmed.strip_prefix("Launch "))
+                .unwrap_or(trimmed)
+                .trim();
+            if !target.is_empty() {
+                return format!("Opening {target}.");
+            }
+        }
+        if rule == "window.focus" {
+            let target = trimmed
+                .strip_prefix("focus ")
+                .or_else(|| trimmed.strip_prefix("Focus "))
+                .or_else(|| trimmed.strip_prefix("switch to "))
+                .or_else(|| trimmed.strip_prefix("Switch to "))
+                .unwrap_or(trimmed)
+                .trim();
+            if !target.is_empty() {
+                return format!("Switching to {target}.");
+            }
+        }
+        if rule.starts_with("scroll.") {
+            return "Scrolled.".to_owned();
+        }
+        if rule == "lifecycle.pause" {
+            return "Paused.".to_owned();
+        }
+        if rule == "lifecycle.resume" {
+            return "Resumed.".to_owned();
+        }
+    }
+    if lower.starts_with("open ") || lower.starts_with("launch ") {
+        let target = trimmed
+            .split_once(' ')
+            .map_or(trimmed, |(_, rest)| rest)
+            .trim();
+        if !target.is_empty() {
+            return format!("Opening {target}.");
+        }
+    }
+    "Done.".to_owned()
 }
 
 #[allow(clippy::cast_possible_truncation)]
