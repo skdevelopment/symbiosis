@@ -128,6 +128,11 @@ pub trait CaptureDriver: Send + Sync {
 #[async_trait]
 pub trait A11yDriver: Send + Sync {
     async fn focused_controls(&self) -> Result<Vec<ControlNode>, OsError>;
+
+    /// Lists human-readable non-vault open window labels across workspaces (best-effort).
+    async fn list_open_windows(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[async_trait]
@@ -204,6 +209,10 @@ impl CaptureDriver for NativeDesktopDriver {
 impl A11yDriver for NativeDesktopDriver {
     async fn focused_controls(&self) -> Result<Vec<ControlNode>, OsError> {
         self.inner.focused_controls().await
+    }
+
+    async fn list_open_windows(&self) -> Vec<String> {
+        self.inner.list_open_windows().await
     }
 }
 

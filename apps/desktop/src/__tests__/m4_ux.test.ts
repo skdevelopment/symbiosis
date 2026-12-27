@@ -279,6 +279,7 @@ describe("ProvidersPanel Existing Accounts & Masked OS Keychain Secrets", () => 
     const client = new BrokerClient();
     const initial = await client.listProviderAccounts();
     expect(initial.accounts.map((a) => a.id)).toEqual([
+      "gemini_live",
       "antigravity",
       "codex",
       "acp",

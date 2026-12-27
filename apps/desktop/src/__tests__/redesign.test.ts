@@ -262,4 +262,23 @@ describe("Owner-Approved Redesign: Base UI Stack, Themes, Fonts, Styles & Liquid
       })
     ).toBe(true);
   });
+
+  it("exposes Gemini Live (Fastest — Live Screen + Voice) brain and renders live multi-step progress", async () => {
+    const client = new BrokerClient();
+    const accounts = await client.listProviderAccounts();
+    const geminiLive = accounts.accounts.find((a) => a.id === "gemini_live");
+    expect(geminiLive).toBeTruthy();
+    expect(geminiLive?.name).toContain("Gemini Live");
+
+    const switched = await client.selectProviderAccount("gemini_live");
+    expect(switched.active_account_id).toBe("gemini_live");
+    expect(switched.accounts.find((a) => a.id === "gemini_live")?.active).toBe(true);
+
+    expect(
+      deriveIslandTalkStatus({
+        activity: "acting",
+        statusText: "Step 2: Opening new tab…",
+      })
+    ).toBe("Step 2: Opening new tab…");
+  });
 });

@@ -52,6 +52,7 @@ export interface SmallModeViewProps {
   voicePipelineState?: VoicePipelineState;
   voiceError?: string | null;
   liveHearingText?: string | null;
+  liveStepText?: string | null;
   isSpeaking: boolean;
   speakReplies: boolean;
   onSpeakRepliesChange: (next: boolean) => void;
@@ -79,6 +80,7 @@ export function SmallModeView({
   voicePipelineState = "idle",
   voiceError = null,
   liveHearingText = null,
+  liveStepText = null,
   isSpeaking,
   speakReplies,
   onSpeakRepliesChange,
@@ -367,6 +369,14 @@ export function SmallModeView({
                 </Button>
               )}
             </div>
+
+            {/* Live Multi-Step Execution Progress */}
+            {liveStepText && (
+              <div className="flex w-full items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-foreground">
+                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span className="truncate font-medium">{liveStepText}</span>
+              </div>
+            )}
 
             {/* Live You / Symbiosis Conversation Bubble (Strictly Real Transcripts/Replies) */}
             <div className="w-full rounded-lg border border-border/70 bg-background/55 p-2.5">

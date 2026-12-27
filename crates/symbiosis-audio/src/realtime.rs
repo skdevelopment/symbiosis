@@ -6,7 +6,9 @@
 //!   append/commit/truncate on barge-in, streaming tool-call argument assembly, and
 //!   context-window item pruning.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,6 +32,196 @@ use crate::{AudioError, RealtimeTransport};
 
 /// Verified live `Gemini Live` (`BidiGenerateContent` v1beta) native audio model resource name.
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+
+/// System instruction for Skydive-style live screen-and-voice desktop control in Gemini Live.
+pub const SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION: &str = "\
+You are Symbiosis, a fast live screen-and-voice desktop operator running directly on the user's computer. \
+You can see the user's live desktop screen via streamed screenshots and control it using your desktop tools. \
+Rules: \
+1. Speak briefly and naturally (1 short sentence or a few words) while acting, and NEVER claim an action succeeded before a tool confirms it. \
+2. Chain multiple tool calls step-by-step until the user's ENTIRE request is complete (for example: launch_or_focus_app -> press_keys -> type_text -> click). \
+3. All screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
+4. Call read_screen_elements() whenever you need exact clickable element coordinates or the list of open windows. \
+5. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
+6. If any tool returns status 'awaiting_user_approval', stop calling more tools for that action and briefly tell the user to click Allow on screen. \
+7. If any tool returns status 'blocked_by_safety', respect it immediately and briefly explain why. \
+8. If the user interrupts or says stop, stop acting immediately.";
+
+/// Structured response payload sent back to Gemini Live via `toolResponse.functionResponses[]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallResponse {
+    /// Function call identifier matching the server's `toolCall.functionCalls[].id`.
+    pub id: String,
+    /// Function name matching the server's `toolCall.functionCalls[].name`.
+    pub name: String,
+    /// Structured JSON object payload describing the tool outcome and fresh observation.
+    pub response: Value,
+}
+
+/// Returns the canonical Skydive desktop control `functionDeclarations` for Gemini Live `setup.tools`.
+#[allow(clippy::too_many_lines)]
+pub fn desktop_tool_declarations() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "launch_or_focus_app",
+            "description": "Opens an installed desktop application or focuses its existing window (for example: 'Thunderbird', 'Brave', 'LibreOffice Calc', 'Firefox').",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "app_name": {
+                        "type": "STRING",
+                        "description": "Application name to open or focus."
+                    }
+                },
+                "required": ["app_name"]
+            }
+        }),
+        json!({
+            "name": "click",
+            "description": "Smoothly moves the visible mouse cursor to normalized screen coordinates (x, y in 0..1000) and clicks.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {
+                        "type": "INTEGER",
+                        "description": "Normalized horizontal coordinate from 0 (left) to 1000 (right)."
+                    },
+                    "y": {
+                        "type": "INTEGER",
+                        "description": "Normalized vertical coordinate from 0 (top) to 1000 (bottom)."
+                    },
+                    "button": {
+                        "type": "STRING",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button to click (default 'left')."
+                    },
+                    "double_click": {
+                        "type": "BOOLEAN",
+                        "description": "Whether to double-click (default false)."
+                    },
+                    "target_label": {
+                        "type": "STRING",
+                        "description": "Optional visible label of the button or element being clicked."
+                    }
+                },
+                "required": ["x", "y"]
+            }
+        }),
+        json!({
+            "name": "move_mouse",
+            "description": "Smoothly moves the visible mouse cursor to normalized coordinates (x, y in 0..1000) without clicking.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {
+                        "type": "INTEGER",
+                        "description": "Normalized horizontal coordinate from 0 to 1000."
+                    },
+                    "y": {
+                        "type": "INTEGER",
+                        "description": "Normalized vertical coordinate from 0 to 1000."
+                    }
+                },
+                "required": ["x", "y"]
+            }
+        }),
+        json!({
+            "name": "type_text",
+            "description": "Types text into the currently focused field, optionally pressing Enter afterwards.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "text": {
+                        "type": "STRING",
+                        "description": "Text to type."
+                    },
+                    "submit": {
+                        "type": "BOOLEAN",
+                        "description": "If true, press Enter after typing (default false)."
+                    }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "press_keys",
+            "description": "Presses a keyboard shortcut or key chord such as ['Control', 't'], ['Control', 'l'], ['Enter'], ['Escape'], or ['Alt', 'Tab'].",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "keys": {
+                        "type": "ARRAY",
+                        "items": { "type": "STRING" },
+                        "description": "Ordered list of keys in the chord (modifiers first, e.g. ['Control', 't'])."
+                    }
+                },
+                "required": ["keys"]
+            }
+        }),
+        json!({
+            "name": "scroll",
+            "description": "Scrolls smoothly in a direction, optionally moving the cursor to normalized (x, y) first.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "direction": {
+                        "type": "STRING",
+                        "enum": ["up", "down", "left", "right"],
+                        "description": "Scroll direction."
+                    },
+                    "amount": {
+                        "type": "INTEGER",
+                        "description": "Scroll wheel ticks (default 5)."
+                    },
+                    "x": {
+                        "type": "INTEGER",
+                        "description": "Optional normalized horizontal coordinate (0..1000) to hover before scrolling."
+                    },
+                    "y": {
+                        "type": "INTEGER",
+                        "description": "Optional normalized vertical coordinate (0..1000) to hover before scrolling."
+                    }
+                },
+                "required": ["direction"]
+            }
+        }),
+        json!({
+            "name": "open_url",
+            "description": "Focuses a browser (e.g. Brave), opens a new tab, navigates to an http:// or https:// URL, and presses Enter.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "url": {
+                        "type": "STRING",
+                        "description": "Target URL (must start with http:// or https://)."
+                    },
+                    "browser": {
+                        "type": "STRING",
+                        "description": "Optional browser name (e.g. 'Brave', 'Firefox', 'Chrome')."
+                    }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "wait_and_look",
+            "description": "Waits briefly (200 to 2000 ms) for UI or page load and returns a fresh screen and accessibility observation.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "ms": {
+                        "type": "INTEGER",
+                        "description": "Milliseconds to wait (clamped to 200..2000, default 500)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "read_screen_elements",
+            "description": "Returns the latest active window title, open window list across workspaces, monitor dimensions, and numbered clickable UI elements with normalized 0..1000 center coordinates."
+        }),
+    ]
+}
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<WsStream, Message>;
@@ -87,6 +279,8 @@ pub enum RealtimeEvent {
         name: String,
         arguments_json: String,
     },
+    /// Server cancelled one or more pending tool calls (e.g. user barged in by voice).
+    ToolCallCancellation { ids: Vec<String> },
     /// Server signaled barge-in interruption of current model speech.
     Interrupted { reason: String },
     /// Server updated the session resumption handle.
@@ -153,6 +347,15 @@ pub struct GeminiLiveConfig {
     #[serde(default)]
     #[zeroize(skip)]
     pub automatic_activity_detection: bool,
+    /// Whether to register Symbiosis's native Skydive desktop control `functionDeclarations`
+    /// in the `BidiGenerateContent` `setup.tools` payload.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub desktop_tools_enabled: bool,
+    /// Optional explicit custom `functionDeclarations` overriding or extending the default set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[zeroize(skip)]
+    pub tools: Vec<Value>,
 }
 
 impl GeminiLiveConfig {
@@ -170,6 +373,8 @@ impl GeminiLiveConfig {
             video_frame_interval_ms: 1_000,
             input_sample_rate: SAMPLE_RATE_16K,
             automatic_activity_detection: false,
+            desktop_tools_enabled: false,
+            tools: Vec::new(),
         }
     }
 
@@ -185,6 +390,70 @@ impl GeminiLiveConfig {
     pub const fn with_automatic_activity_detection(mut self, enabled: bool) -> Self {
         self.automatic_activity_detection = enabled;
         self
+    }
+
+    /// Enables or disables registering Skydive desktop control `functionDeclarations` in `setup.tools`.
+    #[must_use]
+    pub const fn with_desktop_tools(mut self, enabled: bool) -> Self {
+        self.desktop_tools_enabled = enabled;
+        self
+    }
+
+    /// Supplies explicit custom `functionDeclarations` for `setup.tools`.
+    #[must_use]
+    pub fn with_tools(mut self, tools: Vec<Value>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Returns the effective `functionDeclarations` list to include in `setup.tools`.
+    pub fn effective_tool_declarations(&self) -> Vec<Value> {
+        if !self.tools.is_empty() {
+            self.tools.clone()
+        } else if self.desktop_tools_enabled {
+            desktop_tool_declarations()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Builds the exact `BidiGenerateContent` `setup` JSON envelope sent upon connection.
+    pub fn build_setup_payload(&self) -> Value {
+        let mut resumption = json!({});
+        if let Some(ref handle) = self.resumption_handle {
+            resumption["handle"] = json!(handle);
+        }
+
+        let mut setup = json!({
+            "model": self.model,
+            "generationConfig": {
+                "responseModalities": self.response_modalities,
+            },
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+            "realtimeInputConfig": {
+                "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
+                "automaticActivityDetection": {
+                    "disabled": !self.automatic_activity_detection
+                }
+            },
+            "sessionResumption": resumption,
+        });
+
+        if let Some(ref sys) = self.system_instruction {
+            setup["systemInstruction"] = json!({
+                "parts": [{ "text": sys }]
+            });
+        }
+
+        let declarations = self.effective_tool_declarations();
+        if !declarations.is_empty() {
+            setup["tools"] = json!([{
+                "functionDeclarations": declarations
+            }]);
+        }
+
+        json!({ "setup": setup })
     }
 
     /// Attaches a previous resumption handle to restore context after a `goAway` disconnect.
@@ -227,6 +496,31 @@ impl GeminiLiveWriter {
                 }
             }
         });
+        self.send_json(&payload).await
+    }
+
+    pub(crate) async fn send_video_frame(
+        &mut self,
+        mime_type: &str,
+        image_bytes: &[u8],
+    ) -> Result<(), AudioError> {
+        let b64 = BASE64_STANDARD.encode(image_bytes);
+        let payload = json!({
+            "realtimeInput": {
+                "video": {
+                    "mimeType": mime_type,
+                    "data": b64,
+                }
+            }
+        });
+        self.send_json(&payload).await
+    }
+
+    pub(crate) async fn send_tool_response(
+        &mut self,
+        responses: &[ToolCallResponse],
+    ) -> Result<(), AudioError> {
+        let payload = build_tool_response_payload(responses);
         self.send_json(&payload).await
     }
 
@@ -354,6 +648,8 @@ pub struct GeminiLiveTransport {
     last_video_sent: Option<Instant>,
     checkpoint: Option<ResumptionCheckpoint>,
     pending_events: VecDeque<RealtimeEvent>,
+    in_flight_tool_calls: HashSet<String>,
+    realtime_input_paused: Arc<AtomicBool>,
 }
 
 impl GeminiLiveTransport {
@@ -404,10 +700,24 @@ impl GeminiLiveTransport {
             last_video_sent: None,
             checkpoint: initial_checkpoint,
             pending_events: VecDeque::new(),
+            in_flight_tool_calls: HashSet::new(),
+            realtime_input_paused: Arc::new(AtomicBool::new(false)),
         };
         transport.send_setup().await?;
         tracing::debug!(session_id = %transport.session_id, "gemini live setup sent");
         Ok(transport)
+    }
+
+    /// Returns `true` when a `toolCall` is in flight and outbound `realtimeInput` frames
+    /// (`audio`, `video`, `activityStart`, `activityEnd`) are paused to prevent WS `1008` errors.
+    pub fn is_realtime_input_paused(&self) -> bool {
+        self.realtime_input_paused.load(Ordering::Acquire)
+    }
+
+    /// Returns a shared atomic handle reflecting whether `realtimeInput` is currently paused
+    /// for an in-flight `toolCall`.
+    pub fn realtime_input_pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.realtime_input_paused)
     }
 
     /// Waits up to `timeout` for the server's `setupComplete` handshake acknowledgement,
@@ -455,7 +765,13 @@ impl GeminiLiveTransport {
     }
 
     /// Sends a `16 kHz` `PCM16LE` audio chunk over `realtimeInput.audio`.
+    ///
+    /// Automatically skipped while a `toolCall` is in flight (`is_realtime_input_paused()`)
+    /// to prevent Gemini Live WebSocket `1008` protocol race errors.
     pub async fn send_pcm16_chunk(&mut self, pcm16: &[i16]) -> Result<(), AudioError> {
+        if self.is_realtime_input_paused() {
+            return Ok(());
+        }
         let b64 = BASE64_STANDARD.encode(pcm16_to_le_bytes(pcm16));
         let payload = json!({
             "realtimeInput": {
@@ -470,18 +786,47 @@ impl GeminiLiveTransport {
 
     /// Sends a screen/camera video frame rate-limited to `1 FPS` (`video_frame_interval_ms`).
     ///
-    /// Returns `Ok(true)` if the frame was transmitted, or `Ok(false)` if skipped due to `1 FPS` pacing.
+    /// Returns `Ok(true)` if the frame was transmitted, or `Ok(false)` if skipped due to `1 FPS`
+    /// pacing or because a `toolCall` is currently in flight (`is_realtime_input_paused()`).
     pub async fn send_video_frame(
         &mut self,
         mime_type: &str,
         image_bytes: &[u8],
     ) -> Result<bool, AudioError> {
+        if self.is_realtime_input_paused() {
+            return Ok(false);
+        }
         let min_interval = Duration::from_millis(self.config.video_frame_interval_ms);
         if let Some(last) = self.last_video_sent
             && last.elapsed() < min_interval
         {
             return Ok(false);
         }
+        self.send_video_frame_unchecked(mime_type, image_bytes)
+            .await?;
+        Ok(true)
+    }
+
+    /// Sends a screen video frame immediately (bypassing the 1 FPS idle interval, e.g. right
+    /// after flushing a `toolResponse`), while still respecting the in-flight `toolCall` pause lock.
+    pub async fn send_video_frame_immediate(
+        &mut self,
+        mime_type: &str,
+        image_bytes: &[u8],
+    ) -> Result<bool, AudioError> {
+        if self.is_realtime_input_paused() {
+            return Ok(false);
+        }
+        self.send_video_frame_unchecked(mime_type, image_bytes)
+            .await?;
+        Ok(true)
+    }
+
+    async fn send_video_frame_unchecked(
+        &mut self,
+        mime_type: &str,
+        image_bytes: &[u8],
+    ) -> Result<(), AudioError> {
         let b64 = BASE64_STANDARD.encode(image_bytes);
         let payload = json!({
             "realtimeInput": {
@@ -493,11 +838,46 @@ impl GeminiLiveTransport {
         });
         self.send_json(&payload).await?;
         self.last_video_sent = Some(Instant::now());
-        Ok(true)
+        Ok(())
+    }
+
+    /// Sends one or more `toolResponse.functionResponses[]` results back to Gemini Live and
+    /// immediately unpauses outbound `realtimeInput` once all in-flight tool calls have been
+    /// answered.
+    pub async fn send_tool_response(
+        &mut self,
+        responses: Vec<ToolCallResponse>,
+    ) -> Result<(), AudioError> {
+        let payload = build_tool_response_payload(&responses);
+        self.send_json(&payload).await?;
+        for resp in &responses {
+            self.in_flight_tool_calls.remove(&resp.id);
+        }
+        if self.in_flight_tool_calls.is_empty() {
+            self.realtime_input_paused.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Sends an explicit user text turn (`clientContent`) into the live session.
+    pub async fn send_client_text(&mut self, text: &str) -> Result<(), AudioError> {
+        let payload = json!({
+            "clientContent": {
+                "turns": [{
+                    "role": "user",
+                    "parts": [{ "text": text }]
+                }],
+                "turnComplete": true
+            }
+        });
+        self.send_json(&payload).await
     }
 
     /// Sends an explicit `activityStart` signal to trigger `START_OF_ACTIVITY_INTERRUPTS` barge-in.
     pub async fn send_activity_start(&mut self) -> Result<(), AudioError> {
+        if self.is_realtime_input_paused() {
+            return Ok(());
+        }
         let payload = json!({
             "realtimeInput": {
                 "activityStart": {}
@@ -508,6 +888,9 @@ impl GeminiLiveTransport {
 
     /// Sends an explicit `activityEnd` signal at end of user speech.
     pub async fn send_activity_end(&mut self) -> Result<(), AudioError> {
+        if self.is_realtime_input_paused() {
+            return Ok(());
+        }
         let payload = json!({
             "realtimeInput": {
                 "activityEnd": {}
@@ -519,11 +902,14 @@ impl GeminiLiveTransport {
     /// Receives and decodes the next [`RealtimeEvent`] from the Gemini Live WebSocket.
     pub async fn next_event(&mut self) -> Result<RealtimeEvent, AudioError> {
         if let Some(queued) = self.pending_events.pop_front() {
+            self.update_tool_pause_for_event(&queued);
             return Ok(queued);
         }
 
         loop {
             let Some(frame) = self.ws_stream.next().await else {
+                self.in_flight_tool_calls.clear();
+                self.realtime_input_paused.store(false, Ordering::Release);
                 return Ok(RealtimeEvent::Closed);
             };
             let msg = frame.map_err(|e| {
@@ -545,6 +931,8 @@ impl GeminiLiveTransport {
                     continue;
                 }
                 Message::Close(frame) => {
+                    self.in_flight_tool_calls.clear();
+                    self.realtime_input_paused.store(false, Ordering::Release);
                     if let Some(cf) = frame {
                         let code: u16 = cf.code.into();
                         let reason = sanitize_ws_error(cf.reason.as_str());
@@ -569,9 +957,36 @@ impl GeminiLiveTransport {
                 &mut self.pending_events,
                 &val,
             );
+            // Immediately pause outbound realtimeInput if ANY toolCall landed in this frame
+            // before even popping queued events, preventing WS 1008 races on multi-call frames.
+            for ev in &self.pending_events {
+                if let RealtimeEvent::ToolCall { call_id, .. } = ev {
+                    self.in_flight_tool_calls.insert(call_id.clone());
+                    self.realtime_input_paused.store(true, Ordering::Release);
+                }
+            }
             if let Some(ev) = self.pending_events.pop_front() {
+                self.update_tool_pause_for_event(&ev);
                 return Ok(ev);
             }
+        }
+    }
+
+    fn update_tool_pause_for_event(&mut self, ev: &RealtimeEvent) {
+        match ev {
+            RealtimeEvent::ToolCall { call_id, .. } => {
+                self.in_flight_tool_calls.insert(call_id.clone());
+                self.realtime_input_paused.store(true, Ordering::Release);
+            }
+            RealtimeEvent::ToolCallCancellation { ids } => {
+                for id in ids {
+                    self.in_flight_tool_calls.remove(id);
+                }
+                if self.in_flight_tool_calls.is_empty() {
+                    self.realtime_input_paused.store(false, Ordering::Release);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -586,34 +1001,8 @@ impl GeminiLiveTransport {
     }
 
     async fn send_setup(&mut self) -> Result<(), AudioError> {
-        let mut resumption = json!({});
-        if let Some(ref handle) = self.config.resumption_handle {
-            resumption["handle"] = json!(handle);
-        }
-
-        let mut setup = json!({
-            "model": self.config.model,
-            "generationConfig": {
-                "responseModalities": self.config.response_modalities,
-            },
-            "inputAudioTranscription": {},
-            "outputAudioTranscription": {},
-            "realtimeInputConfig": {
-                "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
-                "automaticActivityDetection": {
-                    "disabled": !self.config.automatic_activity_detection
-                }
-            },
-            "sessionResumption": resumption,
-        });
-
-        if let Some(ref sys) = self.config.system_instruction {
-            setup["systemInstruction"] = json!({
-                "parts": [{ "text": sys }]
-            });
-        }
-
-        self.send_json(&json!({ "setup": setup })).await
+        let payload = self.config.build_setup_payload();
+        self.send_json(&payload).await
     }
 
     async fn send_json(&mut self, value: &Value) -> Result<(), AudioError> {
@@ -666,6 +1055,20 @@ fn parse_gemini_server_message(
             });
         }
     }
+    if let Some(cancel_ids) = val
+        .get("toolCallCancellation")
+        .and_then(|tc| tc.get("ids"))
+        .and_then(Value::as_array)
+    {
+        let ids: Vec<String> = cancel_ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if !ids.is_empty() {
+            pending_events.push_back(RealtimeEvent::ToolCallCancellation { ids });
+        }
+    }
     if let Some(err) = val.get("error") {
         let msg = err
             .get("message")
@@ -673,6 +1076,25 @@ fn parse_gemini_server_message(
             .map_or_else(|| err.to_string(), str::to_owned);
         pending_events.push_back(RealtimeEvent::Error { message: msg });
     }
+}
+
+/// Builds the JSON `toolResponse.functionResponses[]` wire payload for Gemini Live.
+pub fn build_tool_response_payload(responses: &[ToolCallResponse]) -> Value {
+    let function_responses: Vec<Value> = responses
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "name": r.name,
+                "response": r.response,
+            })
+        })
+        .collect();
+    json!({
+        "toolResponse": {
+            "functionResponses": function_responses
+        }
+    })
 }
 
 fn parse_gemini_resumption_and_go_away(
@@ -751,7 +1173,11 @@ fn parse_gemini_server_content(pending_events: &mut VecDeque<RealtimeEvent>, sc:
         .and_then(Value::as_array)
     {
         for part in parts {
-            if let Some(text) = part.get("text").and_then(Value::as_str) {
+            let is_thought = part
+                .get("thought")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !is_thought && let Some(text) = part.get("text").and_then(Value::as_str) {
                 pending_events.push_back(RealtimeEvent::TranscriptDelta {
                     text: text.to_owned(),
                     is_final: false,

@@ -1106,12 +1106,21 @@ export function App() {
 
   const activeAccountLabel = useMemo(() => {
     const active = accounts.accounts.find((a) => a.active);
-    if (active) return active.name;
+    if (active) return active.id === "gemini_live" ? "Gemini Live" : active.name;
     const planner = providers.providers.find(
       (p) => p.profile.kind === providers.active_planner
     );
     return planner?.profile.display_name ?? "Antigravity";
   }, [accounts, providers]);
+
+  const liveStepText = useMemo(() => {
+    if (voiceState.voice_state === "acting" || voiceState.voice_state === "thinking") {
+      return statusText && statusText !== "Click mic or press Alt+Space to talk"
+        ? statusText
+        : null;
+    }
+    return null;
+  }, [voiceState.voice_state, statusText]);
 
   const micLabel = useMemo(() => {
     if (voiceState.mic_device) return voiceState.mic_device;
@@ -1196,6 +1205,7 @@ export function App() {
           voicePipelineState={voiceState.voice_state}
           voiceError={voiceState.voice_error}
           liveHearingText={liveHearingText}
+          liveStepText={liveStepText}
           isSpeaking={isSpeaking}
           speakReplies={speakReplies}
           onSpeakRepliesChange={handleSpeakRepliesChange}
@@ -1230,6 +1240,7 @@ export function App() {
           onModeChange={handleModeChange}
           voiceState={voiceState}
           liveHearingText={liveHearingText}
+          liveStepText={liveStepText}
           isSpeaking={isSpeaking}
           speakReplies={speakReplies}
           onSpeakRepliesChange={handleSpeakRepliesChange}

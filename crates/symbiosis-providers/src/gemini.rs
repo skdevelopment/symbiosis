@@ -343,3 +343,277 @@ fn flush_gemini_done(
         text,
     )));
 }
+
+/// Default fast multimodal vision-action model for Skydive closed-loop typed commands.
+pub const DEFAULT_GEMINI_FAST_VISION_MODEL: &str = "gemini-3.5-flash-lite";
+
+/// Single function call emitted by [`GeminiFastVisionClient::generate_step`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastVisionToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+/// Decoded single round response from [`GeminiFastVisionClient::generate_step`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastVisionStepResponse {
+    pub tool_calls: Vec<FastVisionToolCall>,
+    pub text: Option<String>,
+    pub model_content: Value,
+    pub usage: TokenUsage,
+}
+
+/// Pooled zero-SDK HTTP client for fast closed-loop Gemini 2.5 Flash multimodal function calling
+/// (`thinkingBudget: 0`, native `tools[].functionDeclarations`, `x-goog-api-key` header).
+#[derive(Clone)]
+pub struct GeminiFastVisionClient {
+    transport: HttpTransport,
+    api_key: ProviderSecret,
+    model: String,
+}
+
+impl fmt::Debug for GeminiFastVisionClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiFastVisionClient")
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GeminiFastVisionClient {
+    /// Creates a fast vision-action client targeting `base_url` (e.g.
+    /// `"https://generativelanguage.googleapis.com"`).
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: ProviderSecret,
+        model: impl Into<String>,
+    ) -> Result<Self, ProviderError> {
+        let cfg = HttpTransportConfig::default();
+        let base: String = base_url.into();
+        let transport = HttpTransport::with_config(&base, &cfg)?;
+        Ok(Self {
+            transport,
+            api_key,
+            model: model.into(),
+        })
+    }
+
+    /// Pre-warms the underlying HTTPS/TLS connection pool.
+    pub async fn warm_connection(&self) -> Result<(), ProviderError> {
+        self.transport.warm_connection().await
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Builds a Gemini `contents` user turn containing text and an optional masked JPEG screenshot.
+    pub fn build_user_turn(text: &str, jpeg_bytes: Option<&[u8]>) -> Value {
+        let mut parts = vec![json!({ "text": text })];
+        if let Some(jpeg) = jpeg_bytes
+            && !jpeg.is_empty()
+        {
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": BASE64.encode(jpeg),
+                }
+            }));
+        }
+        json!({
+            "role": "user",
+            "parts": parts
+        })
+    }
+
+    /// Builds a Gemini `contents` function-response turn pairing tool responses with an optional
+    /// fresh post-action masked JPEG screenshot so the next step sees the updated screen immediately.
+    pub fn build_function_response_turn(
+        responses: &[(String, Value)],
+        post_jpeg_bytes: Option<&[u8]>,
+    ) -> Value {
+        let mut parts: Vec<Value> = responses
+            .iter()
+            .map(|(name, resp)| {
+                json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": resp
+                    }
+                })
+            })
+            .collect();
+        if let Some(jpeg) = post_jpeg_bytes
+            && !jpeg.is_empty()
+        {
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": BASE64.encode(jpeg),
+                }
+            }));
+        }
+        json!({
+            "role": "user",
+            "parts": parts
+        })
+    }
+
+    /// Executes one fast closed-loop `generateContent` turn with minimal/zero thinking and
+    /// native `functionDeclarations`.
+    pub async fn generate_step(
+        &self,
+        system_instruction: &str,
+        tools: &[Value],
+        contents: &[Value],
+    ) -> Result<FastVisionStepResponse, ProviderError> {
+        match self
+            .generate_step_with_model(&self.model, system_instruction, tools, contents)
+            .await
+        {
+            Err(ProviderError::HttpStatus { status: 404, .. })
+                if self.model != "gemini-flash-latest" =>
+            {
+                let fallback = if self.model == DEFAULT_GEMINI_FAST_VISION_MODEL {
+                    "gemini-flash-latest"
+                } else {
+                    DEFAULT_GEMINI_FAST_VISION_MODEL
+                };
+                tracing::warn!(
+                    model = %self.model,
+                    fallback,
+                    "Gemini fast-vision model returned HTTP 404; retrying with fallback model"
+                );
+                self.generate_step_with_model(fallback, system_instruction, tools, contents)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    async fn generate_step_with_model(
+        &self,
+        model: &str,
+        system_instruction: &str,
+        tools: &[Value],
+        contents: &[Value],
+    ) -> Result<FastVisionStepResponse, ProviderError> {
+        let path = format!("/v1beta/models/{model}:generateContent");
+        let mut generation_config = json!({
+            "temperature": 0.1
+        });
+        // Disable/minimize internal thinking tokens on Flash models for sub-second (~0.4-0.8s) steps.
+        if model.contains("2.5") && model.contains("flash") {
+            generation_config["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+        } else if model.contains("flash") {
+            generation_config["thinkingConfig"] = json!({ "thinkingLevel": "MINIMAL" });
+        }
+        let body = json!({
+            "systemInstruction": {
+                "parts": [{ "text": system_instruction }]
+            },
+            "tools": [{
+                "functionDeclarations": tools
+            }],
+            "contents": contents,
+            "generationConfig": generation_config
+        });
+        let headers = [("x-goog-api-key", self.api_key.expose())];
+        let raw = self.transport.post_json(&path, &headers, &body).await?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| {
+            ProviderError::InvalidResponse(format!("gemini fast-vision invalid JSON: {e}"))
+        })?;
+        parse_fast_vision_response(&val)
+    }
+}
+
+fn parse_fast_vision_response(val: &Value) -> Result<FastVisionStepResponse, ProviderError> {
+    if let Some(err_obj) = val.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| err_obj.to_string(), str::to_owned);
+        let status = err_obj
+            .get("code")
+            .and_then(Value::as_u64)
+            .and_then(|c| u16::try_from(c).ok());
+        return Err(match status {
+            Some(code) => ProviderError::HttpStatus {
+                status: code,
+                message: msg,
+            },
+            None => ProviderError::Transport(format!("gemini fast-vision error: {msg}")),
+        });
+    }
+
+    let model_content = val
+        .pointer("/candidates/0/content")
+        .cloned()
+        .unwrap_or_else(|| json!({ "role": "model", "parts": [] }));
+
+    let mut tool_calls = Vec::new();
+    let mut text_parts = Vec::new();
+    if let Some(parts) = model_content.get("parts").and_then(Value::as_array) {
+        for (idx, part) in parts.iter().enumerate() {
+            if let Some(fc) = part.get("functionCall") {
+                let name = fc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let id = fc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("fv-{idx}"), str::to_owned);
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                tool_calls.push(FastVisionToolCall { id, name, args });
+            } else if let Some(t) = part.get("text").and_then(Value::as_str)
+                && !part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    text_parts.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    let usage = val
+        .get("usageMetadata")
+        .map_or_else(TokenUsage::default, |u| TokenUsage {
+            input_tokens: u
+                .get("promptTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: u
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cached_input_tokens: u
+                .get("cachedContentTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            reasoning_tokens: u
+                .get("thoughtsTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        });
+
+    let text = if text_parts.is_empty() {
+        None
+    } else {
+        Some(text_parts.join(" "))
+    };
+
+    Ok(FastVisionStepResponse {
+        tool_calls,
+        text,
+        model_content,
+        usage,
+    })
+}

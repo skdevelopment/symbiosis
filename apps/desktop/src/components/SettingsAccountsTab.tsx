@@ -60,11 +60,17 @@ export function SettingsAccountsTab({
   const [savingLocal, setSavingLocal] = useState(false);
 
   const displayName = (id: ProviderAccountKind, fallback: string) => {
+    if (id === "gemini_live") return "Gemini Live (Fastest — Live Screen + Voice)";
     if (id === "acp") return "OpenCode / ACP";
     if (id === "codex") return "Codex / ChatGPT";
     if (id === "claude") return "Claude";
     return fallback;
   };
+
+  const geminiKeyConfigured = Boolean(
+    providers.providers.find((p) => p.profile.kind === "gemini")?.api_key_configured ||
+      savedSecrets["gemini"]
+  );
 
   return (
     <div className="flex flex-col gap-5">
@@ -101,12 +107,27 @@ export function SettingsAccountsTab({
         <CardContent className="gap-3">
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {accounts.accounts.map((acc) => {
-              const canUse = canActivateAccount(acc, claudeTos || acc.tos_accepted);
+              const effectiveAcc =
+                acc.id === "gemini_live" && geminiKeyConfigured && !acc.detected
+                  ? { ...acc, detected: true }
+                  : acc;
+              const canUse = canActivateAccount(
+                effectiveAcc,
+                claudeTos || effectiveAcc.tos_accepted
+              );
+              const subtitle =
+                effectiveAcc.id === "gemini_live"
+                  ? effectiveAcc.detected
+                    ? "Live screen + voice (~0.4s/step)"
+                    : "Save a Gemini API key below to enable"
+                  : effectiveAcc.detected
+                    ? "Detected on this device"
+                    : "Not installed";
               return (
                 <div
-                  key={acc.id}
+                  key={effectiveAcc.id}
                   className={`flex flex-col justify-between gap-3 rounded-lg border p-3 transition ${
-                    acc.active
+                    effectiveAcc.active
                       ? "border-primary bg-accent/50 ring-1 ring-primary/30"
                       : "border-border/70"
                   }`}
@@ -116,44 +137,60 @@ export function SettingsAccountsTab({
                       <Sparkles className="h-4 w-4 text-primary shrink-0" />
                       <div className="min-w-0">
                         <div className="text-xs font-semibold truncate">
-                          {displayName(acc.id, acc.name)}
+                          {displayName(effectiveAcc.id, effectiveAcc.name)}
                         </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {acc.detected ? "Detected on this device" : "Not installed"}
-                        </div>
+                        <div className="text-[11px] text-muted-foreground">{subtitle}</div>
                       </div>
                     </div>
 
-                    <Badge variant={acc.active ? "default" : acc.detected ? "secondary" : "outline"}>
-                      {acc.active ? "Active" : acc.detected ? "Ready" : "Unavailable"}
+                    <Badge
+                      variant={
+                        effectiveAcc.active
+                          ? "default"
+                          : effectiveAcc.detected
+                            ? "secondary"
+                            : "outline"
+                      }
+                    >
+                      {effectiveAcc.active
+                        ? "Active"
+                        : effectiveAcc.detected
+                          ? effectiveAcc.id === "gemini_live"
+                            ? "Fastest"
+                            : "Ready"
+                          : "Unavailable"}
                     </Badge>
                   </div>
 
-                  {acc.requires_tos_opt_in && acc.detected && !acc.tos_accepted && (
-                    <label className="flex items-center justify-between gap-2 rounded-md bg-muted/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
-                      <span>Confirm Anthropic ToS opt-in</span>
-                      <Switch
-                        size="sm"
-                        checked={claudeTos}
-                        onCheckedChange={setClaudeTos}
-                        aria-label="Confirm Claude ToS"
-                      />
-                    </label>
-                  )}
+                  {effectiveAcc.requires_tos_opt_in &&
+                    effectiveAcc.detected &&
+                    !effectiveAcc.tos_accepted && (
+                      <label className="flex items-center justify-between gap-2 rounded-md bg-muted/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                        <span>Confirm Anthropic ToS opt-in</span>
+                        <Switch
+                          size="sm"
+                          checked={claudeTos}
+                          onCheckedChange={setClaudeTos}
+                          aria-label="Confirm Claude ToS"
+                        />
+                      </label>
+                    )}
 
                   <div className="flex justify-end">
                     <Button
                       type="button"
                       size="xs"
-                      variant={acc.active ? "secondary" : "default"}
-                      disabled={!canUse || acc.active || busyAccount === acc.id}
+                      variant={effectiveAcc.active ? "secondary" : "default"}
+                      disabled={!canUse || effectiveAcc.active || busyAccount === effectiveAcc.id}
                       onClick={async () => {
-                        setBusyAccount(acc.id);
+                        setBusyAccount(effectiveAcc.id);
                         setAccountError(null);
                         try {
                           await onSelectAccount(
-                            acc.id,
-                            acc.requires_tos_opt_in ? claudeTos || acc.tos_accepted : undefined
+                            effectiveAcc.id,
+                            effectiveAcc.requires_tos_opt_in
+                              ? claudeTos || effectiveAcc.tos_accepted
+                              : undefined
                           );
                         } catch (err) {
                           setAccountError(err instanceof Error ? err.message : String(err));
@@ -163,12 +200,12 @@ export function SettingsAccountsTab({
                       }}
                       className="gap-1"
                     >
-                      {acc.active ? (
+                      {effectiveAcc.active ? (
                         <>
                           <Check className="h-3 w-3" />
                           In Use
                         </>
-                      ) : busyAccount === acc.id ? (
+                      ) : busyAccount === effectiveAcc.id ? (
                         "Switching…"
                       ) : (
                         "Use"

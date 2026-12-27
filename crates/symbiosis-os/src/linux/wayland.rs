@@ -3580,6 +3580,71 @@ impl A11yDriver for WaylandDesktopDriver {
         }
         self.atspi.focused_controls().await
     }
+
+    async fn list_open_windows(&self) -> Vec<String> {
+        let compositor = self.compositor;
+        tokio::task::spawn_blocking(move || list_wayland_open_windows(compositor))
+            .await
+            .unwrap_or_default()
+    }
+}
+
+fn list_wayland_open_windows(compositor: WaylandCompositor) -> Vec<String> {
+    let mut windows = Vec::new();
+    if compositor == WaylandCompositor::Hyprland
+        && let Some(raw) = hyprland_ipc_request("j/clients")
+        && let Ok(clients) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    {
+        for c in clients {
+            let mapped = c
+                .get("mapped")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let hidden = c
+                .get("hidden")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !mapped || hidden {
+                continue;
+            }
+            let class = c
+                .get("class")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let title = c
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if is_excluded_vault_window(class, title) {
+                continue;
+            }
+            let ws_name = c
+                .get("workspace")
+                .and_then(|w| w.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let label = if !class.is_empty() && !title.is_empty() {
+                if ws_name.is_empty() {
+                    format!("{class}: {title}")
+                } else {
+                    format!("[ws {ws_name}] {class}: {title}")
+                }
+            } else if !class.is_empty() {
+                class.to_owned()
+            } else if !title.is_empty() {
+                title.to_owned()
+            } else {
+                continue;
+            };
+            windows.push(label);
+            if windows.len() >= 32 {
+                break;
+            }
+        }
+    }
+    windows
 }
 
 #[async_trait]

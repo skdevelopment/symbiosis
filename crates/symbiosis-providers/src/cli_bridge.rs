@@ -1377,9 +1377,7 @@ async fn drive_bridge_stdout(
         });
         drop(guard);
         let mut resp = finalize_response_from_text(first_action, &full_text);
-        if parser.saw_done() {
-            resp.needs_more_context = false;
-        }
+        resp.needs_more_context = !parser.saw_done();
         let _ = tx.send(Ok(PlannerStreamEvent::Done(resp))).await;
         return;
     }
@@ -1419,9 +1417,7 @@ async fn drive_bridge_stdout(
 
     let _ = collect_stderr(stderr_handle).await;
     let mut resp = finalize_response_from_text(first_action, &full_text);
-    if parser.saw_done() {
-        resp.needs_more_context = false;
-    }
+    resp.needs_more_context = !parser.saw_done();
     let _ = tx.send(Ok(PlannerStreamEvent::Done(resp))).await;
 }
 

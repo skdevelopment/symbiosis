@@ -2175,6 +2175,19 @@ impl<D: DesktopDriver> Orchestrator<D> {
                             StepOutcome::Executed => {
                                 steps_executed += 1;
                                 step_num += 1;
+                                let step_detail = format!(
+                                    "Step {steps_executed}: {:?} ({})",
+                                    grounded_action.kind,
+                                    grounded_action
+                                        .target
+                                        .as_ref()
+                                        .and_then(|t| t.label.as_deref())
+                                        .or(grounded_action.payload.as_deref())
+                                        .unwrap_or(&frame.active_app_name)
+                                );
+                                completed_recipe_context.push(step_detail.clone());
+                                self.runtime
+                                    .publish_voice_state("acting", Some(&step_detail));
                                 if let Some(rs) = RecipeStep::from_executed(
                                     &grounded_action,
                                     matched_ctrl.as_ref(),

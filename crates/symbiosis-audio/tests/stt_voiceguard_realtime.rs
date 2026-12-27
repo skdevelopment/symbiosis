@@ -24,10 +24,10 @@ use symbiosis_audio::{
     BufferedAudioChunk, DEFAULT_MAX_BUFFER_DURATION_MS, FRAME_SAMPLES_16K, FRAME_SAMPLES_24K,
     GeminiLiveConfig, GeminiLiveTransport, LoopbackWhisperConfig, LoopbackWhisperStt,
     OVERLAP_DUCK_GAIN, OpenAiRealtimeConfig, OpenAiRealtimeTransport, RealtimeEvent,
-    RealtimeTransport, SAMPLE_RATE_16K, SherpaModelKind, SherpaWorkerConfig, SherpaWorkerStt,
-    SpeculativeStt, SttEngine, TranscriptChunk, VerifiedModelArchive, VoiceGuard,
-    WhisperArtefactFilter, compute_bytes_sha256, compute_dynamic_audio_ctx,
-    verify_model_archive_sha256,
+    RealtimeTransport, SAMPLE_RATE_16K, SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION, SherpaModelKind,
+    SherpaWorkerConfig, SherpaWorkerStt, SpeculativeStt, SttEngine, ToolCallResponse,
+    TranscriptChunk, VerifiedModelArchive, VoiceGuard, WhisperArtefactFilter, compute_bytes_sha256,
+    compute_dynamic_audio_ctx, desktop_tool_declarations, verify_model_archive_sha256,
 };
 
 struct DelayedMockStt {
@@ -792,4 +792,237 @@ async fn openai_realtime_transport_loopback_ws_24k_barge_in_tools_and_pruning() 
 
     let _ = client.close().await;
     server.await.expect("openai mock server completed");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lock() {
+    // 1. Verify setup payload serialization includes all 9 Skydive desktop functionDeclarations.
+    let declarations = desktop_tool_declarations();
+    let names: Vec<&str> = declarations
+        .iter()
+        .filter_map(|d| d.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "launch_or_focus_app",
+            "click",
+            "move_mouse",
+            "type_text",
+            "press_keys",
+            "scroll",
+            "open_url",
+            "wait_and_look",
+            "read_screen_elements",
+        ]
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock skydive gemini ws");
+    let addr = listener.local_addr().expect("mock addr");
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_async(stream).await.expect("ws handshake");
+
+        // Expect setup message with tools[].functionDeclarations
+        let setup_msg = ws.next().await.expect("setup").expect("ok");
+        let setup_json: Value =
+            serde_json::from_str(&setup_msg.into_text().expect("text")).expect("json");
+        let fn_decls = setup_json
+            .pointer("/setup/tools/0/functionDeclarations")
+            .and_then(Value::as_array)
+            .expect("setup.tools[0].functionDeclarations present");
+        assert_eq!(fn_decls.len(), 9);
+        ws.send(Message::Text(
+            json!({ "setupComplete": {} }).to_string().into(),
+        ))
+        .await
+        .expect("send setupComplete");
+
+        // Expect initial realtimeInput.video frame
+        let vid_msg = ws.next().await.expect("video").expect("ok");
+        let vid_json: Value =
+            serde_json::from_str(&vid_msg.into_text().expect("text")).expect("json");
+        assert_eq!(
+            vid_json
+                .pointer("/realtimeInput/video/mimeType")
+                .and_then(Value::as_str),
+            Some("image/jpeg")
+        );
+
+        // Emit a toolCall -> client MUST pause all realtimeInput until toolResponse arrives!
+        ws.send(Message::Text(
+            json!({
+                "toolCall": {
+                    "functionCalls": [{
+                        "id": "call_open_brave_1",
+                        "name": "launch_or_focus_app",
+                        "args": { "app_name": "Brave" }
+                    }]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send toolCall");
+
+        // Next frame from client MUST be toolResponse (NOT realtimeInput audio/video)!
+        let resp_msg = ws.next().await.expect("toolResponse").expect("ok");
+        let resp_json: Value =
+            serde_json::from_str(&resp_msg.into_text().expect("text")).expect("json");
+        assert!(
+            resp_json.get("realtimeInput").is_none(),
+            "WS 1008 violation: received realtimeInput while toolCall was in flight!"
+        );
+        assert_eq!(
+            resp_json
+                .pointer("/toolResponse/functionResponses/0/id")
+                .and_then(Value::as_str),
+            Some("call_open_brave_1")
+        );
+        assert_eq!(
+            resp_json
+                .pointer("/toolResponse/functionResponses/0/response/ok")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Next frame after toolResponse is the resumed post-action realtimeInput.video frame
+        let post_vid = ws.next().await.expect("post video").expect("ok");
+        let post_vid_json: Value =
+            serde_json::from_str(&post_vid.into_text().expect("text")).expect("json");
+        assert_eq!(
+            post_vid_json
+                .pointer("/realtimeInput/video/mimeType")
+                .and_then(Value::as_str),
+            Some("image/jpeg")
+        );
+
+        // Emit another toolCall followed immediately by toolCallCancellation
+        ws.send(Message::Text(
+            json!({
+                "toolCall": {
+                    "functionCalls": [{
+                        "id": "call_cancel_2",
+                        "name": "click",
+                        "args": { "x": 500, "y": 500 }
+                    }]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send second toolCall");
+        ws.send(Message::Text(
+            json!({
+                "toolCallCancellation": {
+                    "ids": ["call_cancel_2"]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send toolCallCancellation");
+    });
+
+    let cfg = GeminiLiveConfig::new(
+        format!("ws://{addr}"),
+        "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    )
+    .with_system_instruction(SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION)
+    .with_desktop_tools(true)
+    .with_video_frame_interval_ms(100);
+
+    let mut client = GeminiLiveTransport::connect(cfg)
+        .await
+        .expect("connect skydive gemini");
+    client
+        .verify_setup(Duration::from_secs(3))
+        .await
+        .expect("setupComplete");
+
+    assert!(!client.is_realtime_input_paused());
+    assert!(
+        client
+            .send_video_frame("image/jpeg", b"\xff\xd8\xff\xe0jpeg1")
+            .await
+            .expect("send initial jpeg")
+    );
+
+    // Receive toolCall -> realtimeInput pause lock MUST engage immediately!
+    let ev = client.next_event().await.expect("toolCall event");
+    assert_eq!(
+        ev,
+        RealtimeEvent::ToolCall {
+            call_id: "call_open_brave_1".to_owned(),
+            name: "launch_or_focus_app".to_owned(),
+            arguments_json: "{\"app_name\":\"Brave\"}".to_owned(),
+        }
+    );
+    assert!(
+        client.is_realtime_input_paused(),
+        "realtimeInput MUST be paused while toolCall is in flight"
+    );
+
+    // Attempting to send audio/video/activity while paused MUST silently skip (zero WS frames)!
+    client
+        .send_pcm16_chunk(&vec![42_i16; FRAME_SAMPLES_16K])
+        .await
+        .expect("paused audio skipped");
+    assert!(
+        !client
+            .send_video_frame_immediate("image/jpeg", b"\xff\xd8\xff\xe0blocked")
+            .await
+            .expect("paused video skipped")
+    );
+    client
+        .send_activity_start()
+        .await
+        .expect("paused activityStart skipped");
+
+    // Flush toolResponse -> pause lock releases -> immediate post-action frame transmits cleanly!
+    client
+        .send_tool_response(vec![ToolCallResponse {
+            id: "call_open_brave_1".to_owned(),
+            name: "launch_or_focus_app".to_owned(),
+            response: json!({ "ok": true, "active_window": "Brave" }),
+        }])
+        .await
+        .expect("send toolResponse");
+    assert!(
+        !client.is_realtime_input_paused(),
+        "realtimeInput MUST resume immediately after toolResponse"
+    );
+    assert!(
+        client
+            .send_video_frame_immediate("image/jpeg", b"\xff\xd8\xff\xe0jpeg2")
+            .await
+            .expect("send post-action jpeg")
+    );
+
+    // Receive second toolCall then cancellation -> pause engages then cleanly releases!
+    let ev2 = client.next_event().await.expect("toolCall 2");
+    assert!(matches!(ev2, RealtimeEvent::ToolCall { .. }));
+    assert!(client.is_realtime_input_paused());
+
+    let ev3 = client.next_event().await.expect("toolCallCancellation");
+    assert_eq!(
+        ev3,
+        RealtimeEvent::ToolCallCancellation {
+            ids: vec!["call_cancel_2".to_owned()],
+        }
+    );
+    assert!(
+        !client.is_realtime_input_paused(),
+        "toolCallCancellation MUST release realtimeInput pause lock"
+    );
+
+    let _ = client.close().await;
+    server.await.expect("mock skydive server completed");
 }

@@ -90,7 +90,7 @@ export interface MicTestResponse {
   error?: string | null;
 }
 
-export type ProviderAccountKind = "antigravity" | "codex" | "acp" | "claude";
+export type ProviderAccountKind = "gemini_live" | "antigravity" | "codex" | "acp" | "claude";
 
 export interface DetectedProviderAccount {
   id: ProviderAccountKind;
