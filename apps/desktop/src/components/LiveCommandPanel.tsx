@@ -8,6 +8,8 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { normalizeWaveform16, useMicAnalyser } from "../lib/useMicAnalyser";
 import type {
@@ -15,6 +17,7 @@ import type {
   ReplayStep,
   SessionCommandResponse,
   VoiceEngineMode,
+  VoicePipelineState,
 } from "../types";
 
 export interface StreamFeedItem {
@@ -31,7 +34,12 @@ interface LiveCommandPanelProps {
   voiceListening: boolean;
   onToggleVoice: () => void;
   voiceMode?: VoiceEngineMode;
+  voicePipelineState?: VoicePipelineState;
+  voiceError?: string | null;
   lastTranscript?: string | null;
+  lastAssistantReply?: string | null;
+  talkbackEnabled?: boolean;
+  onToggleTalkback?: () => void;
   waveformBars: number[];
   statusText: string;
   liveBroker: boolean;
@@ -111,7 +119,12 @@ export function LiveCommandPanel({
   voiceListening,
   onToggleVoice,
   voiceMode = "local_whisper",
+  voicePipelineState = "idle",
+  voiceError = null,
   lastTranscript,
+  lastAssistantReply = null,
+  talkbackEnabled = true,
+  onToggleTalkback,
   waveformBars,
   statusText,
   liveBroker,
@@ -271,33 +284,78 @@ export function LiveCommandPanel({
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
                 style={{
-                  backgroundColor: "rgba(var(--lg-accent-rgb), 0.14)",
-                  color: "var(--lg-accent-ink)",
+                  backgroundColor:
+                    voicePipelineState === "error"
+                      ? "rgba(244, 63, 94, 0.18)"
+                      : voicePipelineState === "speaking"
+                        ? "rgba(52, 211, 153, 0.18)"
+                        : "rgba(var(--lg-accent-rgb), 0.14)",
+                  color:
+                    voicePipelineState === "error"
+                      ? "#FB7185"
+                      : voicePipelineState === "speaking"
+                        ? "#34D399"
+                        : "var(--lg-accent-ink)",
                 }}
               >
                 <Radio className="h-2.5 w-2.5" />
-                {voiceEngineLabel} · {liveBroker ? "Live Broker" : "Preview"}
+                {voiceEngineLabel} ·{" "}
+                {voicePipelineState === "hearing"
+                  ? "Hearing You"
+                  : voicePipelineState === "speaking"
+                    ? "Speaking"
+                    : voicePipelineState === "acting" || voicePipelineState === "thinking"
+                      ? "Acting"
+                      : voicePipelineState === "error"
+                        ? "Voice Error"
+                        : liveBroker
+                          ? "Live Broker"
+                          : "Preview"}
               </span>
             </div>
 
             <p className={`text-xs truncate ${muted}`}>
-              {lastTranscript
-                ? `Heard: "${lastTranscript}"`
-                : activeListening
-                  ? `Listening${mic.deviceLabel ? ` on ${mic.deviceLabel}` : ""} — just speak naturally (Alt+Space anywhere)`
-                  : statusText || "Click Start Listening or press Alt+Space to talk, or type below"}
+              {voiceError
+                ? `Voice error: ${voiceError}`
+                : voicePipelineState === "speaking" && lastAssistantReply
+                  ? `Speaking: "${lastAssistantReply}"`
+                  : lastTranscript
+                    ? `Heard: "${lastTranscript}"${lastAssistantReply ? ` · Symbiosis: "${lastAssistantReply}"` : ""}`
+                    : activeListening
+                      ? `Listening${mic.deviceLabel ? ` on ${mic.deviceLabel}` : ""} — speak now (Alt+Space anywhere)`
+                      : statusText || "Click Start Listening or press Alt+Space to talk, or type below"}
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onEmergencyStop}
-          className="flex items-center gap-1.5 rounded-full bg-rose-500/20 px-3.5 py-2 text-xs font-semibold text-rose-400 hover:bg-rose-500/30 transition shrink-0"
-        >
-          <PauseCircle className="h-3.5 w-3.5" />
-          Stop (Esc×2)
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {onToggleTalkback && (
+            <button
+              type="button"
+              onClick={onToggleTalkback}
+              aria-label={talkbackEnabled ? "Mute spoken replies" : "Unmute spoken replies"}
+              title={talkbackEnabled ? "Spoken replies on (click to mute)" : "Spoken replies muted (click to unmute)"}
+              className="flex items-center gap-1 rounded-full border border-current/15 px-3 py-2 text-xs font-medium transition hover:border-[var(--lg-accent)]"
+              style={talkbackEnabled ? { color: "var(--lg-accent-ink)" } : undefined}
+            >
+              {talkbackEnabled ? (
+                <Volume2 className="h-3.5 w-3.5" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 opacity-70" />
+              )}
+              <span className="hidden sm:inline">{talkbackEnabled ? "Voice On" : "Muted"}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onEmergencyStop}
+            className="flex items-center gap-1.5 rounded-full bg-rose-500/20 px-3.5 py-2 text-xs font-semibold text-rose-400 hover:bg-rose-500/30 transition shrink-0"
+          >
+            <PauseCircle className="h-3.5 w-3.5" />
+            Stop (Esc×2)
+          </button>
+        </div>
       </div>
 
       {/* Mode Quick Switcher */}

@@ -1468,7 +1468,7 @@ mod tests {
             }
         }
         assert_eq!(actions.len(), 5);
-        assert_eq!(actions[0].kind, ActionKind::FocusWindow);
+        assert_eq!(actions[0].kind, ActionKind::LaunchApp);
         assert_eq!(
             actions[0].target.as_ref().map(|t| t.app_name.as_str()),
             Some("Firefox")

@@ -304,10 +304,13 @@ impl ScopeGuard {
                     .iter()
                     .any(|a| app_norm == *a || contains_word_phrase(&app_norm, a));
 
-            // Restrict transition surfaces strictly to Observe / FocusWindow (never allowing
-            // TypeText, KeyChord, Click, or Scroll into desktop launchers like rofi/spotlight).
+            // Restrict transition surfaces strictly to Observe / FocusWindow / LaunchApp (never
+            // allowing TypeText, KeyChord, Click, or Scroll into desktop launchers like rofi/spotlight).
             let is_transition_surface = is_desktop_shell_or_compositor(&app_norm)
-                && matches!(action.kind, ActionKind::Observe | ActionKind::FocusWindow)
+                && matches!(
+                    action.kind,
+                    ActionKind::Observe | ActionKind::FocusWindow | ActionKind::LaunchApp
+                )
                 && target.domain.is_none();
 
             if !is_allowed_app && !is_transition_surface {

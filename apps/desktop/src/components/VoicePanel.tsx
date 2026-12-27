@@ -10,6 +10,7 @@ import {
   Send,
   Sparkles,
   Volume2,
+  VolumeX,
   Waves,
 } from "lucide-react";
 import { normalizeWaveform16 } from "../lib/useMicAnalyser";
@@ -109,7 +110,12 @@ interface VoicePanelProps {
   voiceState: VoiceBridgeState;
   waveformBars: number[];
   liveBroker?: boolean;
-  onSetVoiceMode: (engine: VoiceEngineMode, triggerMode?: VoiceTriggerMode) => Promise<void>;
+  onSetVoiceMode: (
+    engine: VoiceEngineMode,
+    triggerMode?: VoiceTriggerMode,
+    talkbackEnabled?: boolean
+  ) => Promise<void>;
+  onToggleTalkback?: () => Promise<void>;
   onToggleListening: () => Promise<void>;
   onTestMicrophone?: (device?: string, durationMs?: number) => Promise<MicTestResponse>;
   onListVoiceDevices?: () => Promise<VoiceDevicesResponse>;
@@ -122,6 +128,7 @@ export function VoicePanel({
   waveformBars,
   liveBroker = false,
   onSetVoiceMode,
+  onToggleTalkback,
   onToggleListening,
   onTestMicrophone,
   onListVoiceDevices,
@@ -133,7 +140,7 @@ export function VoicePanel({
   const [testingMic, setTestingMic] = useState(false);
   const [togglingVoice, setTogglingVoice] = useState(false);
   const [micTestResult, setMicTestResult] = useState<MicTestResponse | null>(null);
-  const [testPhrase, setTestPhrase] = useState("Scroll down and open the next tab");
+  const [testPhrase, setTestPhrase] = useState("");
   const [sendingPhrase, setSendingPhrase] = useState(false);
   const [notice, setNotice] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -261,7 +268,7 @@ export function VoicePanel({
         rms_dbfs: -96,
         peak_dbfs: -96,
         peak_level_pct: 0,
-        waveform_bars: [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+        waveform_bars: [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
         signal_detected: false,
         message: msg,
         error: msg,
@@ -407,6 +414,15 @@ export function VoicePanel({
           })}
         </div>
 
+        {voiceState.voice_error && (
+          <div role="alert" className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${errBadgeCls}`}>
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              <strong>Voice Connection Error:</strong> {voiceState.voice_error}
+            </span>
+          </div>
+        )}
+
         {voiceState.stt_hint && (
           <div
             className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${
@@ -423,6 +439,62 @@ export function VoicePanel({
             </span>
           </div>
         )}
+
+        {/* Spoken Talk-Back Toggle */}
+        <div className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${cardBg}`}>
+          <div className="space-y-0.5">
+            <div className="font-semibold flex items-center gap-1.5">
+              {voiceState.talkback_enabled !== false ? (
+                <Volume2 className="h-3.5 w-3.5" style={{ color: "var(--lg-accent-ink)" }} />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 opacity-70" />
+              )}
+              Spoken Talk-Back &amp; Audio Chimes
+            </div>
+            <p className={muted}>
+              {voiceState.last_assistant_reply
+                ? `Last reply: "${voiceState.last_assistant_reply}"`
+                : "Speaks concise confirmations and plays subtle listening chimes through your speakers (with echo suppression)."}
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-pressed={voiceState.talkback_enabled !== false}
+            onClick={() => {
+              if (onToggleTalkback) {
+                void onToggleTalkback();
+              } else {
+                void onSetVoiceMode(
+                  voiceState.voice_mode,
+                  voiceState.trigger_mode,
+                  voiceState.talkback_enabled === false
+                );
+              }
+            }}
+            className="flex items-center gap-1.5 rounded-xl border border-current/15 px-3 py-1.5 text-xs font-semibold transition hover:border-[var(--lg-accent)]"
+            style={
+              voiceState.talkback_enabled !== false
+                ? {
+                    borderColor: "rgba(var(--lg-accent-rgb), 0.45)",
+                    backgroundColor: "rgba(var(--lg-accent-rgb), 0.16)",
+                    color: "var(--lg-accent-ink)",
+                  }
+                : undefined
+            }
+          >
+            {voiceState.talkback_enabled !== false ? (
+              <>
+                <Volume2 className="h-3.5 w-3.5" />
+                Talk-Back On
+              </>
+            ) : (
+              <>
+                <VolumeX className="h-3.5 w-3.5" />
+                Muted
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Push-to-Talk vs Hands-Free VAD */}
@@ -639,7 +711,7 @@ export function VoicePanel({
             type="text"
             value={testPhrase}
             onChange={(e) => setTestPhrase(e.target.value)}
-            placeholder="Test a spoken command phrase..."
+            placeholder="Type a spoken command phrase to test (e.g. 'open Thunderbird')..."
             className={`flex-1 rounded-xl border px-3 py-2 text-xs outline-none ${inputCls}`}
           />
           <button

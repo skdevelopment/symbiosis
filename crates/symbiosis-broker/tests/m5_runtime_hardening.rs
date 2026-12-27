@@ -535,3 +535,46 @@ async fn grounding_hash_ordinal_recipe_empty_app_drift_and_triple_clap_release_i
     assert_eq!(runtime.mode(), Mode::Preempted);
     assert!(driver.released_count() > released_before);
 }
+
+#[tokio::test]
+async fn explicit_command_resumes_from_preempted_and_executes_launch_app_open_thunderbird() {
+    let driver = Arc::new(FakeDesktop::new("win-studio", "Symbiosis Studio"));
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::Preempted,
+        &driver.capabilities(),
+        None,
+    ));
+    let decider: Arc<dyn Decider> = Arc::new(CompositeDecider::new(LocalDecider::new()));
+    let hook = Arc::new(BrokerLiveExecutionHook::with_optional_secret_store(
+        Arc::clone(&driver),
+        Arc::clone(&runtime),
+        None,
+        None,
+        decider,
+    ));
+    runtime.set_execution_hook(hook);
+
+    assert_eq!(runtime.mode(), Mode::Preempted);
+
+    // Explicit user command "open Thunderbird" MUST resume cleanly out of Mode::Preempted
+    // and execute ActionKind::LaunchApp targeting Thunderbird!
+    let resp = runtime
+        .submit_command_live(&SessionCommandRequest {
+            text: "open Thunderbird".to_owned(),
+            target_app: Some("Desktop".to_owned()),
+            surface: None,
+        })
+        .await;
+    assert!(
+        resp.allowed && resp.executed,
+        "open Thunderbird should resume from Preempted and execute; got {resp:?}"
+    );
+    assert_ne!(runtime.mode(), Mode::Preempted);
+    let executed = driver.executed_actions();
+    assert_eq!(executed.len(), 1);
+    assert_eq!(executed[0].kind, ActionKind::LaunchApp);
+    assert_eq!(
+        executed[0].target.as_ref().map(|t| t.app_name.as_str()),
+        Some("Thunderbird")
+    );
+}

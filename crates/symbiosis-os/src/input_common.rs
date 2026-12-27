@@ -13,12 +13,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use symbiosis_protocol::Point;
 use tokio::sync::Notify;
 
-use crate::{OsError, PreemptionSignal};
+use crate::{MotionRing, OsError, PreemptionSignal};
 
 /// 32-bit magic tag (`"SYMB"`) stamped into synthetic OS input events (`CGEvent` user data,
 /// Win32 `SendInput` `dwExtraInfo`) so passive preemption monitors ignore Symbiosis-injected input.
@@ -456,6 +457,199 @@ impl PriorityReleaseChannel {
             () = tokio::time::sleep(duration) => Ok(()),
         }
     }
+}
+
+/// Default grace window (ms) after arming preemption for a new turn so clicking the Studio
+/// "Run" button or releasing a submit key cannot immediately self-preempt.
+pub const DEFAULT_PREEMPTION_GRACE_MS: u64 = 250;
+
+/// Shared cross-OS physical preemption gate protecting against false-positive mouse takeover.
+///
+/// Safety & UX invariants:
+/// 1. Starts **disarmed** (idle) — moving the mouse while Symbiosis is idle NEVER triggers
+///    or latches a stale `PhysicalMouseTakeover` preemption.
+/// 2. When armed for an active execution turn, clears any stale signal/samples, snapshots a
+///    fresh cursor baseline (ignoring prior coordinates or `(0, 0)`), and absorbs sub-threshold
+///    sensor jitter (`<= 4 px`) plus a short UI-submit grace window (`DEFAULT_PREEMPTION_GRACE_MS`).
+/// 3. During active execution, any real intentional physical mouse grab (`>= 64 px` within
+///    `250 ms`) or physical `Esc x2` immediately latches preemption and fires
+///    `PriorityReleaseChannel::trigger_release()`.
+#[derive(Debug)]
+pub struct PreemptionGate {
+    armed: AtomicBool,
+    grace_until_ms: AtomicU64,
+    needs_fresh_baseline: AtomicBool,
+    motion_ring: Mutex<MotionRing>,
+    double_escape: Mutex<DoubleEscapeDetector>,
+    pending: Mutex<Option<PreemptionSignal>>,
+}
+
+impl Default for PreemptionGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreemptionGate {
+    pub fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            grace_until_ms: AtomicU64::new(0),
+            needs_fresh_baseline: AtomicBool::new(true),
+            motion_ring: Mutex::new(MotionRing::with_deadzone(16, 250, 64, 4)),
+            double_escape: Mutex::new(DoubleEscapeDetector::default()),
+            pending: Mutex::new(None),
+        }
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    /// Arms or disarms physical preemption monitoring using the default UI-submit grace window.
+    pub fn set_armed(&self, armed: bool) {
+        let grace = if armed {
+            DEFAULT_PREEMPTION_GRACE_MS
+        } else {
+            0
+        };
+        self.set_armed_with_grace(armed, grace, gate_unix_now_ms());
+    }
+
+    /// Arms or disarms physical preemption monitoring with an explicit grace window and timestamp.
+    pub fn set_armed_with_grace(&self, armed: bool, grace_ms: u64, now_ms: u64) {
+        if armed {
+            self.motion_ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.double_escape
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset();
+            *self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.needs_fresh_baseline.store(true, Ordering::Release);
+            self.grace_until_ms
+                .store(now_ms.saturating_add(grace_ms), Ordering::Release);
+            self.armed.store(true, Ordering::Release);
+        } else {
+            self.armed.store(false, Ordering::Release);
+            self.grace_until_ms.store(0, Ordering::Release);
+            self.needs_fresh_baseline.store(true, Ordering::Release);
+            self.motion_ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.double_escape
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset();
+        }
+    }
+
+    /// Clears any pending preemption signal and forces a fresh cursor baseline on next sample.
+    pub fn reset_baseline(&self) {
+        self.motion_ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.double_escape
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset();
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.needs_fresh_baseline.store(true, Ordering::Release);
+    }
+
+    /// Anchors an immediate live cursor coordinate as the starting baseline for this turn.
+    pub fn anchor_baseline(&self, point: Point, now_ms: u64) {
+        self.motion_ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .anchor_baseline(point, now_ms);
+        self.needs_fresh_baseline.store(false, Ordering::Release);
+    }
+
+    /// Processes a physical (non-synthetic) pointer coordinate sample.
+    ///
+    /// Returns `Some(PreemptionSignal)` ONLY when armed, past the submit grace window,
+    /// anchored to a fresh baseline, and cumulative non-jitter displacement exceeds threshold.
+    pub fn on_physical_pointer(
+        &self,
+        point: Point,
+        now_ms: u64,
+        latency_us: u64,
+    ) -> Option<PreemptionSignal> {
+        if !self.armed.load(Ordering::Acquire) {
+            return None;
+        }
+        if now_ms < self.grace_until_ms.load(Ordering::Acquire) {
+            self.anchor_baseline(point, now_ms);
+            return None;
+        }
+        if self.needs_fresh_baseline.swap(false, Ordering::AcqRel) {
+            self.anchor_baseline(point, now_ms);
+            return None;
+        }
+        let mut ring = self
+            .motion_ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(displacement_px) = ring.record_physical(point, now_ms) {
+            let sig = PreemptionSignal::PhysicalMouseTakeover {
+                displacement_px,
+                latency_us,
+            };
+            *self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig.clone());
+            return Some(sig);
+        }
+        None
+    }
+
+    /// Processes a physical Escape key press.
+    ///
+    /// Only fires when armed so normal Escape keystrokes while Symbiosis is idle never
+    /// latch a stale preemption onto the next user command.
+    pub fn on_physical_escape(&self, now: Instant) -> Option<PreemptionSignal> {
+        if !self.armed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut det = self
+            .double_escape
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sig) = det.record_escape_at(now) {
+            *self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig.clone());
+            return Some(sig);
+        }
+        None
+    }
+
+    /// Pops and returns any latched [`PreemptionSignal`].
+    pub fn poll(&self) -> Option<PreemptionSignal> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+fn gate_unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Physical `Esc x2` preemption detector.
@@ -1249,6 +1443,84 @@ mod tests {
             ledger.snapshot(),
             Vec::new(),
             "RAII guard must release all held modifiers on error"
+        );
+    }
+
+    #[test]
+    fn preemption_gate_prevents_false_positives_while_preserving_real_takeover() {
+        let gate = PreemptionGate::new();
+
+        // 1. While idle (unarmed), huge mouse movements and Esc x2 MUST NOT latch preemption!
+        assert!(!gate.is_armed());
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 10, y: 10 }, 1_000, 1_000),
+            None
+        );
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 800, y: 600 }, 1_020, 1_000),
+            None
+        );
+        let now_inst = Instant::now();
+        assert_eq!(gate.on_physical_escape(now_inst), None);
+        assert_eq!(
+            gate.on_physical_escape(now_inst + Duration::from_millis(80)),
+            None
+        );
+        assert_eq!(gate.poll(), None);
+
+        // 2. Arming with grace window absorbs UI-submit lift/move & anchors fresh baseline.
+        gate.set_armed_with_grace(true, 250, 2_000);
+        assert!(gate.is_armed());
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 500, y: 500 }, 2_050, 1_000),
+            None
+        );
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 600, y: 550 }, 2_200, 1_000),
+            None,
+            "motion during submit grace window must re-anchor rather than self-preempt"
+        );
+
+        // 3. Past grace window: sub-threshold sensor jitter (<= 4 px) NEVER triggers preemption.
+        for step in 0..8 {
+            let pt = Point {
+                x: 600 + if step % 2 == 0 { 2 } else { 0 },
+                y: 550 + i32::from(step % 2 == 0),
+            };
+            assert_eq!(
+                gate.on_physical_pointer(pt, 2_300 + step * 10, 1_000),
+                None,
+                "micro sensor jitter must not trigger mouse takeover"
+            );
+        }
+
+        // 4. Real intentional physical mouse takeover (>= 64 px within 250 ms) STILL preempts immediately!
+        let sig = gate
+            .on_physical_pointer(Point { x: 680, y: 570 }, 2_390, 1_000)
+            .expect("real physical mouse takeover must trigger immediately");
+        assert!(matches!(
+            sig,
+            PreemptionSignal::PhysicalMouseTakeover {
+                displacement_px,
+                ..
+            } if displacement_px >= 64
+        ));
+        assert_eq!(gate.poll(), Some(sig));
+
+        // 5. Real physical Esc x2 while armed ALSO triggers immediately!
+        gate.reset_baseline();
+        let t0 = Instant::now();
+        assert_eq!(gate.on_physical_escape(t0), None);
+        let esc = gate
+            .on_physical_escape(t0 + Duration::from_millis(120))
+            .expect("Esc x2 while armed must trigger");
+        assert!(matches!(esc, PreemptionSignal::DoubleEscape { .. }));
+
+        // 6. Disarming returns to idle so subsequent mouse movement is ignored again.
+        gate.set_armed(false);
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 1200, y: 900 }, 3_000, 1_000),
+            None
         );
     }
 }

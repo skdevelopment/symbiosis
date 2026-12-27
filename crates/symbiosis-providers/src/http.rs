@@ -920,7 +920,7 @@ impl ActionStreamParser {
                     label = Some(unquote(lbl));
                 }
             } else if !inner.is_empty() {
-                if kind == ActionKind::FocusWindow {
+                if matches!(kind, ActionKind::FocusWindow | ActionKind::LaunchApp) {
                     app_name = Some(unquote(inner));
                 } else {
                     payload = Some(unquote(inner));
@@ -940,7 +940,7 @@ impl ActionStreamParser {
                 if let Some(lbl) = tokens.get(2) {
                     label = Some(unquote(lbl));
                 }
-            } else if kind == ActionKind::FocusWindow
+            } else if matches!(kind, ActionKind::FocusWindow | ActionKind::LaunchApp)
                 && tokens.len() == 1
                 && !tokens[0].contains('=')
             {
@@ -957,7 +957,9 @@ impl ActionStreamParser {
                             "text" | "payload" | "keys" | "key" | "cmd" => payload = Some(clean_v),
                             _ => {}
                         }
-                    } else if kind == ActionKind::FocusWindow && app_name.is_none() {
+                    } else if matches!(kind, ActionKind::FocusWindow | ActionKind::LaunchApp)
+                        && app_name.is_none()
+                    {
                         app_name = Some(unquote(&token));
                     } else if payload.is_none() {
                         payload = Some(unquote(&token));
@@ -1010,7 +1012,8 @@ impl ActionStreamParser {
 fn parse_action_kind(raw: &str) -> Option<ActionKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "observe" => Some(ActionKind::Observe),
-        "focus" | "focus_window" | "open_app" | "open" => Some(ActionKind::FocusWindow),
+        "focus" | "focus_window" => Some(ActionKind::FocusWindow),
+        "launch" | "launch_app" | "open_app" | "open" => Some(ActionKind::LaunchApp),
         "click" => Some(ActionKind::Click),
         "double_click" | "dblclick" => Some(ActionKind::DoubleClick),
         "right_click" | "rclick" => Some(ActionKind::RightClick),

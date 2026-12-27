@@ -34,8 +34,10 @@ fn cli_doctor_json_emits_valid_host_config_secret_and_ollama_diagnostics() {
 
 #[test]
 fn cli_run_fake_desktop_json_returns_outcome_and_14_stage_latency_ledger() {
+    let tmp_cfg = std::env::temp_dir().join(format!("symbiosis-cli-run-{}.toml", Uuid::new_v4()));
     let output = symbiosis_bin()
-        .args(["run", "scroll down", "--fake-desktop", "--json"])
+        .args(["run", "scroll down", "--fake-desktop", "--json", "--config"])
+        .arg(&tmp_cfg)
         .output()
         .expect("run symbiosis run --fake-desktop --json");
     assert!(
@@ -59,7 +61,9 @@ fn cli_run_fake_desktop_json_returns_outcome_and_14_stage_latency_ledger() {
             "--mode",
             "dry-run",
             "--json",
+            "--config",
         ])
+        .arg(&tmp_cfg)
         .output()
         .expect("dry-run");
     assert!(dry_out.status.success());
@@ -74,12 +78,15 @@ fn cli_run_fake_desktop_json_returns_outcome_and_14_stage_latency_ledger() {
             "--mode",
             "guide",
             "--json",
+            "--config",
         ])
+        .arg(&tmp_cfg)
         .output()
         .expect("guide");
     assert!(guide_out.status.success());
     let guide_json: Value = serde_json::from_slice(&guide_out.stdout).expect("guide json");
     assert_eq!(guide_json["outcome"]["outcome"], "guided");
+    let _ = std::fs::remove_file(&tmp_cfg);
 }
 
 #[test]

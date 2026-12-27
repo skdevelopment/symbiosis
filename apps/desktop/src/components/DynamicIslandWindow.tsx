@@ -16,6 +16,7 @@ import type {
   OperatingMode,
   SessionCommandResponse,
   VoiceEngineMode,
+  VoicePipelineState,
 } from "../types";
 
 export interface DynamicIslandWindowProps {
@@ -26,6 +27,9 @@ export interface DynamicIslandWindowProps {
   onStartVoice?: () => void;
   onStopVoice?: () => void;
   voiceMode?: VoiceEngineMode;
+  voicePipelineState?: VoicePipelineState;
+  voiceError?: string | null;
+  lastAssistantReply?: string | null;
   onVoiceModeChange?: (next: VoiceEngineMode) => void;
   surface: ExecutionSurface;
   waveformBars: number[];
@@ -188,6 +192,9 @@ export function DynamicIslandWindow({
   onStartVoice,
   onStopVoice,
   voiceMode = "local_whisper",
+  voicePipelineState = "idle",
+  voiceError = null,
+  lastAssistantReply = null,
   onVoiceModeChange,
   surface: _surface,
   waveformBars,
@@ -234,11 +241,17 @@ export function DynamicIslandWindow({
   const badge = activityPresentation(activity);
   const liveStatusLine = submitError
     ? `Error: ${submitError}`
-    : deriveIslandTalkStatus({
-        activity,
-        lastTranscript,
-        statusText,
-      });
+    : voiceError
+      ? `Voice error: ${voiceError}`
+      : voicePipelineState === "speaking" && lastAssistantReply
+        ? `Speaking: ${lastAssistantReply}`
+        : voicePipelineState === "hearing" && lastTranscript
+          ? `Hearing: ${lastTranscript}`
+          : deriveIslandTalkStatus({
+              activity,
+              lastTranscript,
+              statusText,
+            });
 
   const brokerBars16 = normalizeWaveform16(waveformBars);
   const bars16 =

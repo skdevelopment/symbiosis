@@ -200,12 +200,12 @@ impl InstantMatcher {
             });
         }
 
-        // 9. Open app or URL
+        // 9. Open app or URL (focuses existing window if open, otherwise safely launches app/URL)
         if let Some((rule, target, payload)) =
             match_open_app_or_url(&normalized, active_window_id, active_app)
         {
             let action = self.build_action(
-                ActionKind::FocusWindow,
+                ActionKind::LaunchApp,
                 Some(target),
                 Some(payload),
                 vec!["instant_tier0".to_owned(), "open".to_owned()],

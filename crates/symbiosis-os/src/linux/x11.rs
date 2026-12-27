@@ -33,14 +33,14 @@ use x11rb::rust_connection::RustConnection;
 use crate::drivers::linux::x11::capabilities as x11_capabilities;
 use crate::imaging::{LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg, should_exclude_window};
 use crate::input_common::{
-    DoubleEscapeDetector, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
+    HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput, PreemptionGate,
     PriorityReleaseChannel, logical_key_to_x11_keysym, parse_key_chord, parse_scroll_payload,
     unicode_to_x11_keysym,
 };
 use crate::linux::atspi::AtSpiDriver;
 use crate::{
-    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, MotionRing,
-    OsCapabilities, OsError, PreemptionMonitor, PreemptionSignal, password_blackout_rects,
+    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
+    PreemptionMonitor, PreemptionSignal, password_blackout_rects,
 };
 
 /// X11 `KeyPress` / `KeyRelease` / `ButtonPress` / `ButtonRelease` / `MotionNotify` event opcodes.
@@ -739,7 +739,7 @@ pub struct X11DesktopDriver {
     atspi: AtSpiDriver,
     epoch: AtomicU64,
     last_grid: Mutex<Option<LumaGrid>>,
-    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
+    preemption_gate: Arc<PreemptionGate>,
     stop_flag: Arc<AtomicBool>,
     xi2_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -801,7 +801,7 @@ impl X11DesktopDriver {
 
         let last_synthetic_cursor = Arc::new(Mutex::new(None));
         let last_synthetic_escape = Arc::new(Mutex::new(None));
-        let pending_preemption = Arc::new(Mutex::new(None));
+        let preemption_gate = Arc::new(PreemptionGate::new());
         let release_channel = Arc::new(PriorityReleaseChannel::new());
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -809,7 +809,7 @@ impl X11DesktopDriver {
             display_name.map(str::to_owned),
             Arc::clone(&last_synthetic_cursor),
             Arc::clone(&last_synthetic_escape),
-            Arc::clone(&pending_preemption),
+            Arc::clone(&preemption_gate),
             Arc::clone(&release_channel),
             Arc::clone(&stop_flag),
         );
@@ -840,7 +840,7 @@ impl X11DesktopDriver {
             atspi: AtSpiDriver::new(),
             epoch: AtomicU64::new(0),
             last_grid: Mutex::new(None),
-            pending_preemption,
+            preemption_gate,
             stop_flag,
             xi2_thread: Mutex::new(xi2_thread),
         })
@@ -1099,6 +1099,27 @@ impl InputDriver for X11DesktopDriver {
                     .await
                     .map_err(|e| OsError::Driver(format!("X11 focus task panicked: {e}")))?
             }
+            ActionKind::LaunchApp => {
+                let target = crate::app_launch::extract_safe_launch_target(&action_cloned)?;
+                let focus_ok = if matches!(target, crate::app_launch::SafeLaunchTarget::App(_)) {
+                    let c = Arc::clone(&core);
+                    let a = action_cloned.clone();
+                    tokio::task::spawn_blocking(move || c.focus_window(&a))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                } else {
+                    false
+                };
+                if focus_ok {
+                    Ok(())
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        crate::app_launch::launch_linux_target(&target)
+                    })
+                    .await
+                    .map_err(|e| OsError::Driver(format!("X11 LaunchApp task panicked: {e}")))?
+                }
+            }
             ActionKind::Observe => Ok(()),
             other => Err(OsError::Unsupported(format!(
                 "action kind {other:?} is not an X11 input operation"
@@ -1135,10 +1156,15 @@ impl InputDriver for X11DesktopDriver {
 #[async_trait]
 impl PreemptionMonitor for X11DesktopDriver {
     async fn poll_preemption(&self) -> Option<PreemptionSignal> {
-        self.pending_preemption
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.preemption_gate.poll()
+    }
+
+    fn set_preemption_armed(&self, armed: bool) {
+        self.preemption_gate.set_armed(armed);
+    }
+
+    fn reset_preemption_baseline(&self) {
+        self.preemption_gate.reset_baseline();
     }
 }
 
@@ -1148,13 +1174,13 @@ impl DesktopDriver for X11DesktopDriver {
     }
 }
 
-/// Spawns an `XInput2` raw-input listener thread detecting physical pointer takeover (`MotionRing`)
+/// Spawns an `XInput2` raw-input listener thread detecting physical pointer takeover (`PreemptionGate`)
 /// and physical double-Escape (`Esc x2`) in `<5 ms` while filtering synthetic `XTest` events.
 fn spawn_xi2_preemption_thread(
     display_name: Option<String>,
     last_synthetic_cursor: Arc<Mutex<Option<(Point, Instant)>>>,
     last_synthetic_escape: Arc<Mutex<Option<Instant>>>,
-    pending_preemption: Arc<Mutex<Option<PreemptionSignal>>>,
+    preemption_gate: Arc<PreemptionGate>,
     release_channel: Arc<PriorityReleaseChannel>,
     stop_flag: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -1181,12 +1207,12 @@ fn spawn_xi2_preemption_thread(
                 return;
             }
 
-            let mut motion_ring = MotionRing::new(16, 200, 48);
-            let mut esc_detector = DoubleEscapeDetector::default();
-
             while !stop_flag.load(Ordering::Relaxed) {
                 match conn.poll_for_event() {
                     Ok(Some(Event::XinputRawMotion(_))) => {
+                        if !preemption_gate.is_armed() {
+                            continue;
+                        }
                         if let Ok(cookie) = xproto::query_pointer(&conn, root)
                             && let Ok(ptr) = cookie.reply()
                         {
@@ -1199,38 +1225,29 @@ fn spawn_xi2_preemption_thread(
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.is_some_and(|(s_pt, ts)| {
-                                    ts.elapsed() < Duration::from_millis(80)
-                                        && s_pt.x.abs_diff(pt.x) <= 4
-                                        && s_pt.y.abs_diff(pt.y) <= 4
+                                    ts.elapsed() < Duration::from_millis(120)
+                                        && s_pt.x.abs_diff(pt.x) <= 6
+                                        && s_pt.y.abs_diff(pt.y) <= 6
                                 })
                             };
                             if !is_synthetic
-                                && let Some(displacement_px) =
-                                    motion_ring.record_physical(pt, unix_now_ms())
+                                && preemption_gate
+                                    .on_physical_pointer(pt, unix_now_ms(), 1_500)
+                                    .is_some()
                             {
-                                *pending_preemption
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(PreemptionSignal::PhysicalMouseTakeover {
-                                        displacement_px,
-                                        latency_us: 1_500,
-                                    });
                                 release_channel.trigger_release();
                             }
                         }
                     }
                     Ok(Some(Event::XinputRawKeyPress(ev))) => {
-                        if ev.detail == X11_KEYCODE_ESCAPE {
+                        if ev.detail == X11_KEYCODE_ESCAPE && preemption_gate.is_armed() {
                             let is_synthetic_esc = last_synthetic_escape
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .is_some_and(|ts| ts.elapsed() < Duration::from_millis(120));
                             if !is_synthetic_esc
-                                && let Some(sig) = esc_detector.record_escape_at(Instant::now())
+                                && preemption_gate.on_physical_escape(Instant::now()).is_some()
                             {
-                                *pending_preemption
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig);
                                 release_channel.trigger_release();
                             }
                         }

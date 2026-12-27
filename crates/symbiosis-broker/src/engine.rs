@@ -216,6 +216,7 @@ impl Default for OrchestratorConfig {
 }
 
 /// Input to a single [`Orchestrator::run_turn`] execution.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct TurnInput {
     pub utterance: String,
@@ -236,6 +237,9 @@ pub struct TurnInput {
     pub dry_run: bool,
     /// Highlight targets on HUD (`Mode::Assist` / `--guide`) without sending OS inputs.
     pub guide_only: bool,
+    /// When `true` (used by explicit user-initiated Studio/API commands), automatically
+    /// resumes out of `Mode::Preempted` back to the configured safety profile mode before acting.
+    pub auto_resume_from_preempted: bool,
     /// Optional deterministic timestamp in ms (defaults to system clock).
     pub now_ms: Option<u64>,
 }
@@ -1067,6 +1071,26 @@ impl<D: DesktopDriver> Orchestrator<D> {
         }
 
         // === STAGE 3: Hardware Preemption Check (`MotionRing` / `Esc×2` / Driver) ===
+        // Explicit user-initiated turns (e.g. typing a new command in Studio) cleanly resume
+        // out of Mode::Preempted unless the user asked to stop.
+        if input.auto_resume_from_preempted && self.config.mode == Mode::Preempted {
+            let trimmed_lower = input.utterance.trim().to_ascii_lowercase();
+            let is_stop_word = matches!(
+                trimmed_lower.as_str(),
+                "stop" | "halt" | "abort" | "cancel" | "freeze" | "emergency stop"
+            );
+            if !is_stop_word {
+                let restored_mode = self.config.safety_policy.mode.to_runtime_mode();
+                self.set_mode(restored_mode);
+                self.driver.reset_preemption_baseline();
+            }
+        }
+
+        // Arm physical hardware preemption ONLY for the duration of this active turn so
+        // idle mouse motion before/after commands never causes false-positive takeovers.
+        let _preempt_arm_guard = PreemptionArmGuard::arm(Arc::clone(&self.driver));
+        self.motion_ring.clear();
+
         let t_preempt = Instant::now();
         if let Some((reason, lat_us)) = self.check_preemption(&input.physical_mouse_samples).await {
             ledger.preemption_check_us += elapsed_us(t_preempt);
@@ -1698,6 +1722,7 @@ impl<D: DesktopDriver> Orchestrator<D> {
                     "key_chord".to_owned(),
                     "scroll".to_owned(),
                     "focus_window".to_owned(),
+                    "launch_app".to_owned(),
                     "send".to_owned(),
                     "delete".to_owned(),
                     "pay".to_owned(),
@@ -3267,6 +3292,25 @@ enum StepOutcome {
     },
     Blocked(String),
     Failed(String),
+}
+
+/// RAII guard that arms physical preemption monitoring on a [`DesktopDriver`] for the exact
+/// lifetime of an active execution turn and guarantees disarming on drop (even on early return).
+struct PreemptionArmGuard<D: DesktopDriver> {
+    driver: Arc<D>,
+}
+
+impl<D: DesktopDriver> PreemptionArmGuard<D> {
+    fn arm(driver: Arc<D>) -> Self {
+        driver.set_preemption_armed(true);
+        Self { driver }
+    }
+}
+
+impl<D: DesktopDriver> Drop for PreemptionArmGuard<D> {
+    fn drop(&mut self) {
+        self.driver.set_preemption_armed(false);
+    }
 }
 
 struct ArcDecider(Arc<dyn Decider>);

@@ -61,7 +61,12 @@ interface StudioConsoleProps {
   voiceListening: boolean;
   onToggleVoice: () => void;
   voiceState: VoiceBridgeState;
-  onSetVoiceMode: (engine: VoiceEngineMode, triggerMode?: VoiceTriggerMode) => Promise<void>;
+  onSetVoiceMode: (
+    engine: VoiceEngineMode,
+    triggerMode?: VoiceTriggerMode,
+    talkbackEnabled?: boolean
+  ) => Promise<void>;
+  onToggleTalkback?: () => Promise<void>;
   onTestMicrophone: (device?: string, durationMs?: number) => Promise<MicTestResponse>;
   onListVoiceDevices: () => Promise<VoiceDevicesResponse>;
   onSubmitVoiceTranscript: (transcript: string) => Promise<void>;
@@ -120,6 +125,7 @@ export function StudioConsole({
   onToggleVoice,
   voiceState,
   onSetVoiceMode,
+  onToggleTalkback,
   onTestMicrophone,
   onListVoiceDevices,
   onSubmitVoiceTranscript,
@@ -371,7 +377,12 @@ export function StudioConsole({
               voiceListening={voiceListening}
               onToggleVoice={onToggleVoice}
               voiceMode={voiceState.voice_mode}
+              voicePipelineState={voiceState.voice_state}
+              voiceError={voiceState.voice_error}
               lastTranscript={voiceState.last_transcript}
+              lastAssistantReply={voiceState.last_assistant_reply}
+              talkbackEnabled={voiceState.talkback_enabled !== false}
+              onToggleTalkback={onToggleTalkback ? () => void onToggleTalkback() : undefined}
               waveformBars={waveformBars}
               statusText={statusText}
               liveBroker={themeSyncedLive}
@@ -504,6 +515,7 @@ export function StudioConsole({
             waveformBars={waveformBars}
             liveBroker={themeSyncedLive}
             onSetVoiceMode={onSetVoiceMode}
+            onToggleTalkback={onToggleTalkback}
             onToggleListening={async () => onToggleVoice()}
             onTestMicrophone={onTestMicrophone}
             onListVoiceDevices={onListVoiceDevices}

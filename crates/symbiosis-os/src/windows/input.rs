@@ -44,20 +44,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::input_common::{
-    DoubleEscapeDetector, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
+    HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput, PreemptionGate,
     PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG_USIZE, parse_key_chord, parse_scroll_payload,
 };
 use crate::windows::capture::query_process_exe_name;
-use crate::{MotionRing, OsError, PreemptionSignal};
+use crate::{OsError, PreemptionSignal};
 
 const WIN_LLKHF_INJECTED: u32 = 0x0000_0010;
 const WIN_LLMHF_INJECTED: u32 = 0x0000_0001;
 const WHEEL_DELTA: i32 = 120;
 
 struct HookSharedState {
-    motion_ring: Mutex<MotionRing>,
-    double_escape: Mutex<DoubleEscapeDetector>,
-    pending: Mutex<Option<PreemptionSignal>>,
+    preemption_gate: Arc<PreemptionGate>,
     release_channel: Arc<PriorityReleaseChannel>,
 }
 
@@ -78,24 +76,17 @@ unsafe extern "system" fn low_level_mouse_proc(
             if is_physical
                 && let Ok(guard) = HOOK_STATE.read()
                 && let Some(state) = guard.as_ref()
+                && state.preemption_gate.is_armed()
             {
                 let pt = Point {
                     x: ms.pt.x,
                     y: ms.pt.y,
                 };
-                let mut ring = state
-                    .motion_ring
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(displacement_px) = ring.record_physical(pt, unix_now_ms()) {
-                    *state
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(PreemptionSignal::PhysicalMouseTakeover {
-                            displacement_px,
-                            latency_us: 1_000,
-                        });
+                if state
+                    .preemption_gate
+                    .on_physical_pointer(pt, unix_now_ms(), 1_000)
+                    .is_some()
+                {
                     state.release_channel.trigger_release();
                 }
             }
@@ -120,18 +111,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 && kb.vkCode == u32::from(VK_ESCAPE.0)
                 && let Ok(guard) = HOOK_STATE.read()
                 && let Some(state) = guard.as_ref()
+                && state
+                    .preemption_gate
+                    .on_physical_escape(Instant::now())
+                    .is_some()
             {
-                let mut det = state
-                    .double_escape
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(sig) = det.record_escape_at(Instant::now()) {
-                    *state
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sig);
-                    state.release_channel.trigger_release();
-                }
+                state.release_channel.trigger_release();
             }
         }
     }));
@@ -472,10 +457,9 @@ impl WindowsInput {
     pub fn new() -> Self {
         let ledger = Arc::new(HeldInputLedger::with_default_journal());
         let release_channel = Arc::new(PriorityReleaseChannel::new());
+        let preemption_gate = Arc::new(PreemptionGate::new());
         let hook_state = Arc::new(HookSharedState {
-            motion_ring: Mutex::new(MotionRing::new(16, 200, 48)),
-            double_escape: Mutex::new(DoubleEscapeDetector::default()),
-            pending: Mutex::new(None),
+            preemption_gate,
             release_channel: Arc::clone(&release_channel),
         });
         {
@@ -502,11 +486,15 @@ impl WindowsInput {
     }
 
     pub fn poll_preemption(&self) -> Option<PreemptionSignal> {
-        self.hook_state
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.hook_state.preemption_gate.poll()
+    }
+
+    pub fn set_preemption_armed(&self, armed: bool) {
+        self.hook_state.preemption_gate.set_armed(armed);
+    }
+
+    pub fn reset_preemption_baseline(&self) {
+        self.hook_state.preemption_gate.reset_baseline();
     }
 
     pub async fn move_cursor(&self, point: Point) -> Result<(), OsError> {
@@ -638,6 +626,20 @@ impl WindowsInput {
                 })
                 .await
                 .map_err(|e| OsError::Driver(format!("Windows focus task panicked: {e}")))?
+            }
+            ActionKind::LaunchApp => {
+                let target = crate::app_launch::extract_safe_launch_target(action)?;
+                let action_cloned = action.clone();
+                tokio::task::spawn_blocking(move || {
+                    if matches!(target, crate::app_launch::SafeLaunchTarget::App(_))
+                        && WindowsInputCore::focus_window_sync(&action_cloned).is_ok()
+                    {
+                        return Ok(());
+                    }
+                    crate::app_launch::launch_windows_target(&target)
+                })
+                .await
+                .map_err(|e| OsError::Driver(format!("Windows LaunchApp task panicked: {e}")))?
             }
             ActionKind::Observe => Ok(()),
             other => Err(OsError::Unsupported(format!(
