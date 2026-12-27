@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use symbiosis_api::{
     BrokerRuntimeState, MicTestResponse, VoiceDevicesResponse, VoiceInputDeviceView,
@@ -20,12 +20,14 @@ use symbiosis_audio::{
     VoiceControllerState, VoiceEvent, VoiceMode as AudioVoiceMode, list_input_devices_async,
     run_bounded_mic_test, speak_text_reply,
 };
-use symbiosis_os::{DesktopDriver, SecretStore, is_excluded_vault_window};
+use symbiosis_os::{DesktopDriver, SecretStore};
 use symbiosis_protocol::Mode;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::live_tools::DesktopToolExecutor;
+use crate::live_tools::{
+    DesktopToolExecutor, DesktopToolStatus, ToolCancellationRegistry, capture_desktop_observation,
+};
 
 const GEMINI_LIVE_SYSTEM_INSTRUCTION: &str = "You are Symbiosis, a fast, helpful hands-free desktop assistant. \
 Acknowledge the user's desktop command concisely in 2 to 6 natural spoken words (for example: 'Opening Thunderbird.' or 'Scrolling down.'). \
@@ -394,7 +396,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         let speaker = Arc::clone(&self.speaker);
         let tool_executor = Arc::clone(&self.tool_executor);
         let initial_gemini_tools = controller.gemini_desktop_tools_active();
+        let initial_non_blocking = controller.gemini_non_blocking_tools_active();
         let gemini_tools_active = Arc::new(AtomicBool::new(initial_gemini_tools));
+        let gemini_non_blocking = Arc::new(AtomicBool::new(initial_non_blocking));
         let tool_call_paused = controller.tool_call_pause_flag();
         let forwarder_cmd_tx = cmd_tx.clone();
         let streamer_cmd_tx = cmd_tx.clone();
@@ -402,7 +406,10 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         let streamer_paused = Arc::clone(&tool_call_paused);
         let streamer_driver = Arc::clone(&driver);
         let streamer_runtime = Arc::clone(&runtime);
+        let streamer_executor = Arc::clone(&tool_executor);
         let mut streamer_shutdown = shutdown_rx.clone();
+        let last_video_push = Arc::new(Mutex::new(None::<Instant>));
+        let streamer_last_push = Arc::clone(&last_video_push);
 
         let task = tokio::spawn(async move {
             // 1 FPS change-detecting masked JPEG live screen streamer for Skydive Gemini Live.
@@ -426,20 +433,22 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                             {
                                 continue;
                             }
-                            let Ok(frame) = streamer_driver.capture_frame().await else {
+                            let Ok(obs) = capture_desktop_observation(streamer_driver.as_ref(), true).await else {
                                 continue;
                             };
-                            if is_excluded_vault_window(&frame.active_app_name, &frame.active_window_id) {
+                            if obs.excluded_vault_active {
                                 continue;
                             }
-                            if last_pixel_hash.as_deref() == Some(frame.signature.pixel_hash.as_str()) {
+                            streamer_executor.seed_observation(obs.clone()).await;
+                            if last_pixel_hash.as_deref() == Some(obs.frame.signature.pixel_hash.as_str()) {
                                 continue;
                             }
-                            if let Ok(Some(jpeg)) = streamer_driver.capture_masked_jpeg().await
+                            if let Some(jpeg) = obs.masked_jpeg
                                 && !jpeg.is_empty()
                                 && !streamer_paused.load(Ordering::Acquire)
                             {
-                                last_pixel_hash = Some(frame.signature.pixel_hash);
+                                last_pixel_hash = Some(obs.frame.signature.pixel_hash);
+                                *streamer_last_push.lock().await = Some(Instant::now());
                                 let _ = streamer_cmd_tx.try_send(VoiceTaskCmd::SendVideoFrame(jpeg));
                             }
                         }
@@ -452,18 +461,24 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
             let event_driver = Arc::clone(&driver);
             let event_speaker = Arc::clone(&speaker);
             let event_tools_active = Arc::clone(&gemini_tools_active);
+            let event_non_blocking = Arc::clone(&gemini_non_blocking);
+            let event_paused = Arc::clone(&tool_call_paused);
+            let event_last_push = Arc::clone(&last_video_push);
             let event_tool_executor = Arc::clone(&tool_executor);
             let mut event_shutdown = shutdown_rx.clone();
 
             let event_forwarder = tokio::spawn(async move {
-                // Single-active-turn cancellable worker handles so multi-step turns and native
-                // Gemini Live tool calls NEVER block waveform frames or starve emergency stops!
+                // Single-active-turn cancellable worker handles + thread-safe ToolCancellationRegistry
+                // so cancelled Gemini Live tool calls NEVER execute and NEVER emit stale responses!
                 let mut active_turn: Option<JoinHandle<()>> = None;
-                let mut active_tool_task: Option<JoinHandle<()>> = None;
+                let cancel_registry = Arc::new(ToolCancellationRegistry::new());
                 let (tool_q_tx, mut tool_q_rx) =
-                    mpsc::unbounded_channel::<(String, String, serde_json::Value)>();
+                    mpsc::unbounded_channel::<(String, String, serde_json::Value, u64)>();
                 let tool_worker_exec = Arc::clone(&event_tool_executor);
                 let tool_worker_cmd_tx = forwarder_cmd_tx.clone();
+                let tool_worker_cancel = Arc::clone(&cancel_registry);
+                let tool_worker_runtime = Arc::clone(&event_runtime);
+                let tool_worker_non_blocking = Arc::clone(&event_non_blocking);
                 let mut tool_worker_shutdown = event_shutdown.clone();
 
                 // Sequential tool queue runner (preserves exact ordering for multi-call frames).
@@ -476,11 +491,34 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                     break;
                                 }
                             }
-                            Some((call_id, name, args)) = tool_q_rx.recv() => {
+                            Some((call_id, name, args, enqueued_epoch)) = tool_q_rx.recv() => {
+                                if tool_worker_cancel.is_cancelled(&call_id, enqueued_epoch) {
+                                    tool_worker_runtime.log_session(
+                                        "INFO",
+                                        "live_tool.skipped",
+                                        &format!("id={call_id} tool={name} reason=cancelled"),
+                                    );
+                                    continue;
+                                }
                                 let outcome = tool_worker_exec
-                                    .execute_tool_call(&call_id, &name, &args)
+                                    .execute_tool_call_checked(
+                                        &call_id,
+                                        &name,
+                                        &args,
+                                        Some(tool_worker_cancel.as_ref()),
+                                        enqueued_epoch,
+                                    )
                                     .await;
-                                let (resp, post_frame_jpeg) = outcome.into_gemini_tool_response();
+                                if outcome.status == DesktopToolStatus::Cancelled
+                                    || tool_worker_cancel.is_cancelled(&call_id, enqueued_epoch)
+                                {
+                                    // Do NOT send a stale toolResponse for cancelled call IDs!
+                                    continue;
+                                }
+                                let use_scheduling =
+                                    tool_worker_non_blocking.load(Ordering::Acquire);
+                                let (resp, post_frame_jpeg) =
+                                    outcome.into_gemini_tool_response_with_scheduling(use_scheduling);
                                 let _ = tool_worker_cmd_tx
                                     .send(VoiceTaskCmd::SendToolResponse {
                                         responses: vec![resp],
@@ -497,11 +535,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         biased;
                         _ = event_shutdown.changed() => {
                             if *event_shutdown.borrow() {
+                                cancel_registry.cancel_all_pending();
                                 if let Some(turn) = active_turn.take() {
                                     turn.abort();
-                                }
-                                if let Some(tt) = active_tool_task.take() {
-                                    tt.abort();
                                 }
                                 break;
                             }
@@ -509,11 +545,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         recv = voice_events.recv() => {
                             match recv {
                                 Ok(VoiceEvent::EmergencyStopTriggered { source }) => {
+                                    cancel_registry.cancel_all_pending();
                                     if let Some(turn) = active_turn.take() {
                                         turn.abort();
-                                    }
-                                    if let Some(tt) = active_tool_task.take() {
-                                        tt.abort();
                                     }
                                     event_speaker.flush_and_stop();
                                     if event_runtime.talkback_enabled() {
@@ -535,17 +569,24 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                     let args: serde_json::Value =
                                         serde_json::from_str(&arguments_json)
                                             .unwrap_or_else(|_| serde_json::json!({}));
+                                    let epoch = cancel_registry.current_epoch();
                                     event_runtime.log_session(
                                         "INFO",
                                         "gemini_live.tool_call",
                                         &format!("id={call_id} tool={name}"),
                                     );
-                                    let _ = tool_q_tx.send((call_id, name, args));
+                                    if cancel_registry.is_cancelled(&call_id, epoch) {
+                                        event_runtime.log_session(
+                                            "INFO",
+                                            "live_tool.skipped",
+                                            &format!("id={call_id} tool={name} reason=cancelled"),
+                                        );
+                                    } else {
+                                        let _ = tool_q_tx.send((call_id, name, args, epoch));
+                                    }
                                 }
                                 Ok(VoiceEvent::ToolCallCancelled { ids }) => {
-                                    if let Some(tt) = active_tool_task.take() {
-                                        tt.abort();
-                                    }
+                                    cancel_registry.cancel_ids(&ids);
                                     event_runtime.log_session(
                                         "INFO",
                                         "gemini_live.tool_cancel",
@@ -558,9 +599,7 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                     );
                                 }
                                 Ok(VoiceEvent::BargeInInterrupt { reason }) => {
-                                    if let Some(tt) = active_tool_task.take() {
-                                        tt.abort();
-                                    }
+                                    cancel_registry.cancel_all_pending();
                                     event_speaker.flush_and_stop();
                                     let _ = event_driver.release_all_owned_inputs().await;
                                     event_runtime.log_session(
@@ -572,6 +611,40 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                         "listening",
                                         Some("Listening — speak now"),
                                     );
+                                }
+                                Ok(VoiceEvent::PartialTranscript { text, .. }) => {
+                                    event_runtime.publish_partial_transcript(&text);
+                                    // Proactively push a fresh live screen frame at speech onset
+                                    // so Gemini ALREADY sees the current screen when the user finishes!
+                                    if event_tools_active.load(Ordering::Acquire)
+                                        && !event_paused.load(Ordering::Acquire)
+                                        && event_runtime.mode() != Mode::Preempted
+                                    {
+                                        let should_push = {
+                                            let guard = event_last_push.lock().await;
+                                            guard.is_none_or(|ts| ts.elapsed() > Duration::from_millis(450))
+                                        };
+                                        if should_push {
+                                            *event_last_push.lock().await = Some(Instant::now());
+                                            let drv = Arc::clone(&event_driver);
+                                            let exec = Arc::clone(&event_tool_executor);
+                                            let paused = Arc::clone(&event_paused);
+                                            let tx = forwarder_cmd_tx.clone();
+                                            tokio::spawn(async move {
+                                                if let Ok(obs) = capture_desktop_observation(drv.as_ref(), true).await
+                                                    && !obs.excluded_vault_active
+                                                {
+                                                    exec.seed_observation(obs.clone()).await;
+                                                    if let Some(jpeg) = obs.masked_jpeg
+                                                        && !jpeg.is_empty()
+                                                        && !paused.load(Ordering::Acquire)
+                                                    {
+                                                        let _ = tx.try_send(VoiceTaskCmd::SendVideoFrame(jpeg));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
                                 }
                                 Ok(VoiceEvent::FinalTranscript { text, .. }) => {
                                     let clean = text.trim().to_owned();
@@ -592,11 +665,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                                 | "stop everything"
                                         );
                                         if is_stop {
+                                            cancel_registry.cancel_all_pending();
                                             if let Some(turn) = active_turn.take() {
                                                 turn.abort();
-                                            }
-                                            if let Some(tt) = active_tool_task.take() {
-                                                tt.abort();
                                             }
                                             event_speaker.flush_and_stop();
                                             let _ = event_runtime.emergency_stop();
@@ -695,6 +766,10 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 } else {
                                     gemini_tools_active.store(
                                         mode == AudioVoiceMode::GeminiLive && gemini_tools_enabled,
+                                        Ordering::Release,
+                                    );
+                                    gemini_non_blocking.store(
+                                        controller.gemini_non_blocking_tools_active(),
                                         Ordering::Release,
                                     );
                                     if trigger == ListeningTrigger::PushToTalk {
@@ -947,6 +1022,8 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                 .with_api_key(key)
                 .with_system_instruction(sys_instruction)
                 .with_desktop_tools(desktop_tools)
+                .with_non_blocking_tools(desktop_tools)
+                .with_thinking_budget(Some(128))
                 // Use Gemini's neural server-side VAD in Hands-Free VAD mode for reliable
                 // endpointing across accents/rooms; keep manual activityStart/End for PTT.
                 .with_automatic_activity_detection(input_mode == VoiceInputMode::HandsFreeVad),

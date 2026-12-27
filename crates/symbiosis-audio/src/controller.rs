@@ -365,6 +365,16 @@ impl LiveVoiceController {
                 .is_some_and(|cfg| !cfg.effective_tool_declarations().is_empty())
     }
 
+    /// Returns `true` when the active Gemini Live transport negotiated `NON_BLOCKING` desktop tools.
+    pub fn gemini_non_blocking_tools_active(&self) -> bool {
+        self.gemini_desktop_tools_active()
+            && self
+                .config
+                .gemini_live
+                .as_ref()
+                .is_some_and(|cfg| cfg.non_blocking_tools)
+    }
+
     /// Updates the trigger mode (`PushToTalk` vs `HandsFreeVad`).
     pub fn set_trigger(&mut self, trigger: ListeningTrigger) {
         self.trigger = trigger;
@@ -534,11 +544,27 @@ impl LiveVoiceController {
 
         match resolved_mode {
             VoiceMode::GeminiLive => {
-                let cfg = self.config.gemini_live.clone().ok_or_else(|| {
+                let mut cfg = self.config.gemini_live.clone().ok_or_else(|| {
                     AudioError::InvalidConfig("GeminiLive config missing".to_owned())
                 })?;
                 let mut transport = GeminiLiveTransport::connect(cfg.clone()).await?;
-                transport.verify_setup(Duration::from_secs(5)).await?;
+                if let Err(setup_err) = transport.verify_setup(Duration::from_secs(5)).await {
+                    // Graceful compatibility fallback: if the preview endpoint rejects
+                    // `NON_BLOCKING` or `thinkingConfig`, retry once with standard setup.
+                    if cfg.non_blocking_tools || cfg.thinking_budget.is_some() {
+                        tracing::warn!(
+                            error = %setup_err,
+                            "Gemini Live setup rejected NON_BLOCKING/thinkingConfig; retrying with standard blocking setup"
+                        );
+                        cfg.non_blocking_tools = false;
+                        cfg.thinking_budget = None;
+                        self.config.gemini_live = Some(cfg.clone());
+                        transport = GeminiLiveTransport::connect(cfg.clone()).await?;
+                        transport.verify_setup(Duration::from_secs(5)).await?;
+                    } else {
+                        return Err(setup_err);
+                    }
+                }
                 self.active_cloud = Some(self.spawn_gemini_pump(transport, cfg));
                 self.mode = VoiceMode::GeminiLive;
                 if emit_mode_event {

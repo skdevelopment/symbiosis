@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use symbiosis_api::{BrokerRuntimeState, UpdateSafetyRequest};
 use symbiosis_broker::{
-    DesktopToolExecutor, DesktopToolStatus, FastVisionLoopOutcome, normalized_to_pixel,
+    DesktopToolExecutor, DesktopToolStatus, FastVisionLoopOutcome, ToolCancellationRegistry,
+    desktop_pixel_to_normalized, normalized_to_desktop_pixel, normalized_to_pixel,
     pixel_to_normalized, run_fast_gemini_vision_loop, validate_http_url,
 };
-use symbiosis_os::{DesktopDriver, FakeDesktop, PreemptionSignal};
+use symbiosis_os::{DesktopDriver, FakeDesktop, PreemptionSignal, VisibleWindowBounds};
 use symbiosis_protocol::{
     ActionKind, ApprovalProfile, ControlNode, ControlRole, Mode, Point, Rect,
 };
@@ -124,6 +125,222 @@ fn normalized_0_1000_coordinate_mapping_roundtrips_cleanly() {
     let (xn, yn) = pixel_to_normalized(Point { x: 960, y: 540 }, 1920, 1080);
     assert!((xn - 500).abs() <= 1);
     assert!((yn - 500).abs() <= 1);
+}
+
+#[tokio::test]
+async fn dual_monitor_normalized_click_respects_monitor_origin_and_hidpi_scale() {
+    // Monitor 0 (HDMI-A-1): origin (0, 0), 1920x1080
+    let mon0 = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    assert_eq!(
+        normalized_to_desktop_pixel(500, 500, mon0),
+        Point { x: 960, y: 540 }
+    );
+
+    // Monitor 1 (DP-1 ultrawide): origin (1920, 0), 3440x1440
+    // Clicking (700, 700) MUST land at x = 1920 + 2407 = 4327 (inside Thunderbird [4223..5348]),
+    // NOT x = 2408 (inside orca-ide [1932..3554])!
+    let dp1 = Rect {
+        x: 1920,
+        y: 0,
+        width: 3440,
+        height: 1440,
+    };
+    let thunderbird_pt = normalized_to_desktop_pixel(700, 700, dp1);
+    assert!(
+        (4325..=4330).contains(&thunderbird_pt.x),
+        "DP-1 (700,700) must land inside Thunderbird on DP-1, got {thunderbird_pt:?}"
+    );
+    assert!((1005..=1010).contains(&thunderbird_pt.y));
+
+    // Clicking Orca left sidebar (40, 500) on DP-1 MUST land at x = 1920 + 138 = 2058 (NOT HDMI-A-1!)
+    let sidebar_pt = normalized_to_desktop_pixel(40, 500, dp1);
+    assert!(
+        sidebar_pt.x >= 1932 && sidebar_pt.x <= 2180,
+        "DP-1 (40,500) must land on Orca left sidebar, got {sidebar_pt:?}"
+    );
+
+    // Offset HiDPI Monitor 1 at (3440, 0), logical 2560x1440 (3840x2160 @ scale=1.5)
+    let hidpi_mon1 = Rect {
+        x: 3440,
+        y: 0,
+        width: 2560,
+        height: 1440,
+    };
+    assert_eq!(
+        normalized_to_desktop_pixel(500, 500, hidpi_mon1),
+        Point { x: 4720, y: 720 }
+    );
+    let (rx, ry) = desktop_pixel_to_normalized(Point { x: 4720, y: 720 }, hidpi_mon1);
+    assert!((rx - 500).abs() <= 1 && (ry - 500).abs() <= 1);
+
+    // End-to-end tool execution on FakeDesktop simulating DP-1 + tiled windows
+    let driver = Arc::new(FakeDesktop::new("hypr:0x999", "org.mozilla.Thunderbird"));
+    driver.set_monitor_bounds(dp1);
+    driver.set_visible_windows(vec![
+        VisibleWindowBounds {
+            app_name: "orca-ide".to_owned(),
+            title: "Orca".to_owned(),
+            bounds: Rect {
+                x: 1932,
+                y: 38,
+                width: 1622,
+                height: 1390,
+            },
+            focused: false,
+        },
+        VisibleWindowBounds {
+            app_name: "org.mozilla.Thunderbird".to_owned(),
+            title: "Inbox".to_owned(),
+            bounds: Rect {
+                x: 4223,
+                y: 38,
+                width: 1125,
+                height: 1390,
+            },
+            focused: true,
+        },
+    ]);
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    let click_res = executor
+        .execute_tool_call("call-dp1-click", "click", &json!({ "x": 700, "y": 700 }))
+        .await;
+    assert_eq!(click_res.status, DesktopToolStatus::Executed);
+    assert_eq!(driver.cursor(), thunderbird_pt);
+    assert_eq!(
+        click_res.response_json["monitor_bounds"],
+        json!([1920, 0, 3440, 1440])
+    );
+    let vis = click_res.response_json["visible_windows"]
+        .as_array()
+        .expect("visible_windows in toolResponse");
+    assert_eq!(vis.len(), 2);
+}
+
+#[tokio::test]
+async fn cancelled_tool_call_never_executes() {
+    let driver = Arc::new(FakeDesktop::default());
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+    let cancel_reg = ToolCancellationRegistry::new();
+
+    // 1. Explicit toolCallCancellation ID MUST skip execution completely!
+    let epoch = cancel_reg.current_epoch();
+    cancel_reg.cancel_ids(&["function-call-12475690629443965695"]);
+    let outcome = executor
+        .execute_tool_call_checked(
+            "function-call-12475690629443965695",
+            "open_url",
+            &json!({ "url": "https://example.com" }),
+            Some(&cancel_reg),
+            epoch,
+        )
+        .await;
+    assert_eq!(outcome.status, DesktopToolStatus::Cancelled);
+    assert!(
+        driver.executed_actions().is_empty(),
+        "cancelled tool call MUST NEVER execute"
+    );
+
+    // 2. Barge-in epoch bump MUST skip queued tool calls from earlier epochs!
+    let stale_epoch = cancel_reg.current_epoch();
+    cancel_reg.cancel_all_pending();
+    let stale_outcome = executor
+        .execute_tool_call_checked(
+            "function-call-fresh-id",
+            "click",
+            &json!({ "x": 500, "y": 500 }),
+            Some(&cancel_reg),
+            stale_epoch,
+        )
+        .await;
+    assert_eq!(stale_outcome.status, DesktopToolStatus::Cancelled);
+    assert_eq!(driver.executed_actions().len(), 0);
+}
+
+#[tokio::test]
+async fn batch_actions_executes_sequentially_and_halts_mid_batch_on_approval_or_safety() {
+    let driver = Arc::new(FakeDesktop::default());
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // 1. Safe multi-step batch: click + type_text(submit=true) runs in ONE round-trip!
+    let ok_res = executor
+        .execute_tool_call(
+            "call-batch-ok",
+            "batch_actions",
+            &json!({
+                "steps": [
+                    { "tool": "click", "x": 500, "y": 500 },
+                    { "tool": "type_text", "text": "Yo yo yo", "submit": true }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(ok_res.status, DesktopToolStatus::Executed);
+    assert_eq!(ok_res.response_json["ok"], json!(true));
+    let executed = driver.executed_actions();
+    assert_eq!(executed.len(), 3); // Click, TypeText, KeyChord(Enter)
+    assert_eq!(executed[0].kind, ActionKind::Click);
+    assert_eq!(executed[1].kind, ActionKind::TypeText);
+    assert_eq!(executed[2].kind, ActionKind::KeyChord);
+
+    // 2. Mid-batch risky Pay click MUST halt immediately BEFORE step 1 and NEVER run step 2!
+    let driver2 = Arc::new(FakeDesktop::default());
+    let runtime2 = make_test_runtime(&driver2, ApprovalProfile::HandsFreeAuto);
+    let executor2 = DesktopToolExecutor::new(Arc::clone(&driver2), Arc::clone(&runtime2));
+    let halt_res = executor2
+        .execute_tool_call(
+            "call-batch-pay",
+            "batch_actions",
+            &json!({
+                "steps": [
+                    { "tool": "click", "x": 200, "y": 200 },
+                    { "tool": "click", "x": 700, "y": 800, "target_label": "Place Order" },
+                    { "tool": "type_text", "text": "must never run" }
+                ]
+            }),
+        )
+        .await;
+    assert!(matches!(
+        halt_res.status,
+        DesktopToolStatus::AwaitingApproval { .. }
+    ));
+    assert_eq!(halt_res.response_json["stopped_at_step"], json!(1));
+    assert_eq!(
+        driver2.executed_actions().len(),
+        1,
+        "only step 0 may execute; step 1 (Pay) and step 2 MUST NOT execute"
+    );
+
+    // 3. Mid-batch forbidden shell payload MUST halt with BlockedBySafety!
+    let driver3 = Arc::new(FakeDesktop::default());
+    let runtime3 = make_test_runtime(&driver3, ApprovalProfile::HandsFreeAuto);
+    let executor3 = DesktopToolExecutor::new(Arc::clone(&driver3), Arc::clone(&runtime3));
+    let block_res = executor3
+        .execute_tool_call(
+            "call-batch-block",
+            "batch_actions",
+            &json!({
+                "steps": [
+                    { "tool": "click", "x": 200, "y": 200 },
+                    { "tool": "type_text", "text": "rm -rf /" }
+                ]
+            }),
+        )
+        .await;
+    assert!(matches!(
+        block_res.status,
+        DesktopToolStatus::BlockedBySafety { .. }
+    ));
+    assert_eq!(block_res.response_json["stopped_at_step"], json!(1));
+    assert_eq!(driver3.executed_actions().len(), 1);
 }
 
 #[tokio::test]

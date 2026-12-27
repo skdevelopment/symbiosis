@@ -48,11 +48,11 @@ const MAX_WALK_DEPTH: usize = 8;
 /// Maximum control nodes collected per focus query.
 const MAX_WALK_NODES: usize = 160;
 /// Tight per-app / per-call D-Bus timeout so a hung Electron/GTK client cannot freeze capture.
-const PER_APP_PROBE_TIMEOUT: Duration = Duration::from_millis(45);
+const PER_APP_PROBE_TIMEOUT: Duration = Duration::from_millis(35);
 /// Per-node pipelined property query timeout.
-const PER_NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(30);
-/// Overall active-window walk budget (strictly <= 120 ms cap).
-const WALK_TOTAL_TIMEOUT: Duration = Duration::from_millis(120);
+const PER_NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(20);
+/// Overall active-window walk budget (strictly <= 80 ms cap for snappy live tools).
+const WALK_TOTAL_TIMEOUT: Duration = Duration::from_millis(75);
 
 // Verified AT-SPI2 `AtspiStateType` bit indices from `atspi-constants.h`.
 pub const ATSPI_STATE_ACTIVE: u32 = 1;
@@ -241,7 +241,7 @@ impl AtSpiDriver {
             });
 
         let results = tokio::time::timeout(
-            Duration::from_millis(65),
+            Duration::from_millis(45),
             futures_util::future::join_all(probes),
         )
         .await

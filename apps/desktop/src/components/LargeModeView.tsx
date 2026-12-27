@@ -602,10 +602,13 @@ export function LargeModeView({
                       variant="outline"
                       size="sm"
                       spacing={0}
+                      aria-label="Control Level"
                       value={[controlLevel]}
                       onValueChange={(vals) => {
                         const selected = vals[0] as SimpleControlLevel | undefined;
-                        if (selected) onModeChange(selected);
+                        if (selected && selected !== controlLevel) {
+                          onModeChange(selected);
+                        }
                       }}
                       className="grid w-full grid-cols-3"
                     >

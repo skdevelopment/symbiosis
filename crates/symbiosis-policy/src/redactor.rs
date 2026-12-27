@@ -205,6 +205,14 @@ fn redact_pem_blocks(input: &str) -> (String, usize) {
     (out, count)
 }
 
+fn is_internal_call_id_prefix(prefix: &str) -> bool {
+    let lower = prefix.to_ascii_lowercase();
+    lower.ends_with("function-call-")
+        || lower.ends_with("function_call_")
+        || lower.ends_with("tool-call-")
+        || lower.ends_with("tool_call_")
+}
+
 fn redact_luhn_cards(input: &str) -> (String, usize) {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -239,7 +247,12 @@ fn redact_luhn_cards(input: &str) -> (String, usize) {
             let boundary_ok = !exceeded_max_card_len
                 && (last_digit_end == bytes.len()
                     || !bytes[last_digit_end].is_ascii_alphanumeric());
-            if boundary_ok && is_valid_luhn(&digits) {
+            // Do not corrupt internal Gemini/tool-call identifiers like
+            // `id=function-call-4532015112830366` when an unbroken numeric suffix happens to
+            // satisfy the Luhn mod-10 checksum.
+            let is_unbroken_call_id =
+                (last_digit_end - i) == digits.len() && is_internal_call_id_prefix(&input[..i]);
+            if boundary_ok && !is_unbroken_call_id && is_valid_luhn(&digits) {
                 out.push_str("[REDACTED_CARD]");
                 count += 1;
                 i = last_digit_end;
@@ -431,6 +444,28 @@ mod tests {
         assert_eq!(report.cards_redacted, 1);
         assert!(report.redacted_text.contains("[REDACTED_CARD]"));
         assert!(report.redacted_text.contains("1234-5678-9012-3456"));
+    }
+
+    #[test]
+    fn preserves_function_call_ids_while_still_redacting_real_cards() {
+        let redactor = PrivacyRedactor::new();
+        // `4532015112830366` is a valid 16-digit Luhn number; when attached to `function-call-`
+        // it must NOT trigger a false-positive `[REDACTED_CARD]`, while standalone cards MUST.
+        let log_line = "id=function-call-4532015112830366 tool=click user_card=4532015112830366";
+        let report = redactor.redact(log_line);
+        assert_eq!(report.cards_redacted, 1);
+        assert!(
+            report
+                .redacted_text
+                .contains("id=function-call-4532015112830366"),
+            "function-call ID must remain intact: {}",
+            report.redacted_text
+        );
+        assert!(
+            report.redacted_text.contains("user_card=[REDACTED_CARD]"),
+            "real card must still be redacted: {}",
+            report.redacted_text
+        );
     }
 
     #[test]

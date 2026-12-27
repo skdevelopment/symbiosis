@@ -3700,6 +3700,8 @@ fn synthetic_instant_frame(now_ms: u64, action: &Action) -> CapturedFrame {
         blackout_rects: Vec::new(),
         active_window_id: win_id,
         active_app_name: app_name,
+        monitor_bounds: None,
+        visible_windows: Vec::new(),
     }
 }
 

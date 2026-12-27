@@ -74,6 +74,15 @@ pub struct OsCapabilities {
     pub rejects_plaintext_secret_fallback: bool,
 }
 
+/// Visible non-vault tiled/floating window bounds on the active monitor/workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleWindowBounds {
+    pub app_name: String,
+    pub title: String,
+    pub bounds: Rect,
+    pub focused: bool,
+}
+
 /// Captured frame metadata plus password/vault blackout regions applied before encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedFrame {
@@ -81,6 +90,29 @@ pub struct CapturedFrame {
     pub blackout_rects: Vec<Rect>,
     pub active_window_id: String,
     pub active_app_name: String,
+    /// Logical desktop bounds `(origin_x, origin_y, width, height)` of the captured monitor.
+    ///
+    /// Critical for multi-monitor layouts (e.g., `HDMI-A-1` at `0,0` + `DP-1` at `1920,0`)
+    /// and `HiDPI` scale factors so normalized `0..1000` model coordinates map pixel-exact onto
+    /// the captured monitor rather than `(0, 0)`.
+    #[serde(default)]
+    pub monitor_bounds: Option<Rect>,
+    /// Visible non-vault windows on the active workspace in logical desktop coordinates.
+    #[serde(default)]
+    pub visible_windows: Vec<VisibleWindowBounds>,
+}
+
+impl CapturedFrame {
+    /// Returns the logical desktop bounds `(origin_x, origin_y, width, height)` of the
+    /// captured monitor, falling back to `(0, 0, signature.width, signature.height)`.
+    pub fn effective_monitor_bounds(&self) -> Rect {
+        self.monitor_bounds.unwrap_or(Rect {
+            x: 0,
+            y: 0,
+            width: self.signature.width.max(1),
+            height: self.signature.height.max(1),
+        })
+    }
 }
 
 /// Physical hardware preemption event (<5 ms target).
