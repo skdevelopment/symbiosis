@@ -205,25 +205,25 @@ fn redact_pem_blocks(input: &str) -> (String, usize) {
     (out, count)
 }
 
-fn ends_with_bounded_token(lower: &str, token: &str) -> bool {
-    let Some(rest) = lower.strip_suffix(token) else {
+fn ends_with_bounded_ascii_token(prefix: &[u8], token: &[u8]) -> bool {
+    if prefix.len() < token.len() {
         return false;
-    };
-    rest.is_empty()
-        || !rest
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
+    }
+    let split = prefix.len() - token.len();
+    if !prefix[split..].eq_ignore_ascii_case(token) {
+        return false;
+    }
+    split == 0 || !prefix[split - 1].is_ascii_alphanumeric()
 }
 
 fn is_internal_call_id_prefix(prefix: &str) -> bool {
-    let lower = prefix.to_ascii_lowercase();
-    ends_with_bounded_token(&lower, "function-call-")
-        || ends_with_bounded_token(&lower, "function_call_")
-        || ends_with_bounded_token(&lower, "tool-call-")
-        || ends_with_bounded_token(&lower, "tool_call_")
-        || ends_with_bounded_token(&lower, "call_")
-        || ends_with_bounded_token(&lower, "call-")
+    let bytes = prefix.as_bytes();
+    ends_with_bounded_ascii_token(bytes, b"function-call-")
+        || ends_with_bounded_ascii_token(bytes, b"function_call_")
+        || ends_with_bounded_ascii_token(bytes, b"tool-call-")
+        || ends_with_bounded_ascii_token(bytes, b"tool_call_")
+        || ends_with_bounded_ascii_token(bytes, b"call_")
+        || ends_with_bounded_ascii_token(bytes, b"call-")
 }
 
 fn redact_luhn_cards(input: &str) -> (String, usize) {
