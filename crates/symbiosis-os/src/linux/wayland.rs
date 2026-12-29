@@ -591,11 +591,13 @@ impl Default for DesktopExtents {
 struct CompositorSnapshot {
     active_window_id: Option<String>,
     active_app_name: Option<String>,
+    active_window_title: Option<String>,
     active_window_bounds: Option<Rect>,
     focused_monitor_name: Option<String>,
     focused_monitor_bounds: Option<Rect>,
     excluded_rects: Vec<Rect>,
     visible_windows: Vec<VisibleWindowBounds>,
+    all_visible_windows: Vec<VisibleWindowBounds>,
     open_windows: Vec<String>,
     extents: Option<DesktopExtents>,
 }
@@ -613,8 +615,8 @@ fn hyprland_socket_path() -> Option<PathBuf> {
 fn hyprland_ipc_request(command: &str) -> Option<String> {
     let path = hyprland_socket_path()?;
     let mut stream = UnixStream::connect(path).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     stream.write_all(command.as_bytes()).ok()?;
     let mut out = String::new();
     stream.read_to_string(&mut out).ok()?;
@@ -677,6 +679,14 @@ fn parse_hyprland_snapshot_json(
         {
             snap.active_app_name = Some(cls.to_owned());
         }
+        if let Some(title) = val
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            snap.active_window_title = Some(title.to_owned());
+        }
         active_workspace_id = val
             .get("workspace")
             .and_then(|w| w.get("id"))
@@ -702,6 +712,7 @@ fn parse_hyprland_snapshot_json(
     }
 
     let mut chosen_monitor_ws_id = active_workspace_id;
+    let mut parsed_monitors: Vec<ParsedHyprMonitor> = Vec::new();
     if let Some(raw) = monitors_raw
         && let Ok(monitors) = serde_json::from_str::<Vec<serde_json::Value>>(raw)
     {
@@ -709,7 +720,7 @@ fn parse_hyprland_snapshot_json(
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
-        let mut parsed_monitors: Vec<ParsedHyprMonitor> = Vec::with_capacity(monitors.len());
+        parsed_monitors.reserve(monitors.len());
 
         for m in monitors {
             if m.get("disabled")
@@ -864,16 +875,6 @@ fn parse_hyprland_snapshot_json(
                 }
             }
 
-            if let Some(active_ws) = chosen_monitor_ws_id
-                && let Some(ws) = c
-                    .get("workspace")
-                    .and_then(|w| w.get("id"))
-                    .and_then(serde_json::Value::as_i64)
-                && ws != active_ws
-            {
-                continue;
-            }
-
             let rect = if let (Some(at), Some(size)) = (
                 c.get("at").and_then(serde_json::Value::as_array),
                 c.get("size").and_then(serde_json::Value::as_array),
@@ -892,10 +893,35 @@ fn parse_hyprland_snapshot_json(
                 None
             };
 
+            let client_ws_id = c
+                .get("workspace")
+                .and_then(|w| w.get("id"))
+                .and_then(serde_json::Value::as_i64);
+            let client_mon_id = c.get("monitor").and_then(serde_json::Value::as_i64);
+            let client_monitor = client_mon_id
+                .and_then(|mid| parsed_monitors.iter().find(|pm| pm.id == Some(mid)))
+                .or_else(|| {
+                    let center = rect?.center();
+                    parsed_monitors
+                        .iter()
+                        .find(|pm| rect_contains_pt(pm.bounds, center))
+                });
+            let on_its_monitor_active_ws = match (client_monitor, client_ws_id) {
+                (Some(pm), Some(ws)) => pm.active_workspace_id == Some(ws),
+                (None, Some(ws)) => chosen_monitor_ws_id.is_none_or(|aws| aws == ws),
+                _ => true,
+            };
+            let on_chosen_monitor_ws = match (chosen_monitor_ws_id, client_ws_id) {
+                (Some(aws), Some(ws)) => ws == aws,
+                _ => true,
+            };
+
             if let Some(rect) = rect {
                 if should_exclude_window(pid, self_pid, class, title) {
-                    snap.excluded_rects.push(rect);
-                } else if snap.visible_windows.len() < 16 {
+                    if on_its_monitor_active_ws {
+                        snap.excluded_rects.push(rect);
+                    }
+                } else {
                     let addr = c
                         .get("address")
                         .and_then(serde_json::Value::as_str)
@@ -903,12 +929,20 @@ fn parse_hyprland_snapshot_json(
                     let focused = !addr.is_empty()
                         && snap.active_window_id.as_deref()
                             == Some(format!("hypr:{addr}").as_str());
-                    snap.visible_windows.push(VisibleWindowBounds {
+                    let vis = VisibleWindowBounds {
                         app_name: class.to_owned(),
                         title: title.to_owned(),
                         bounds: rect,
                         focused,
-                    });
+                        monitor_name: client_monitor.and_then(|pm| pm.name.clone()),
+                        monitor_bounds: client_monitor.map(|pm| pm.bounds),
+                    };
+                    if on_its_monitor_active_ws && snap.all_visible_windows.len() < 32 {
+                        snap.all_visible_windows.push(vis.clone());
+                    }
+                    if on_chosen_monitor_ws && snap.visible_windows.len() < 16 {
+                        snap.visible_windows.push(vis);
+                    }
                 }
             }
         }
@@ -1120,6 +1154,7 @@ struct RawWaylandFrame {
     height: u32,
     stride: usize,
     is_rgb3: bool,
+    monitor_name: Option<String>,
     origin_x: i32,
     origin_y: i32,
     logical_width: u32,
@@ -1868,6 +1903,10 @@ fn capture_via_wlr_screencopy(
         height,
         stride: stride as usize,
         is_rgb3: false,
+        monitor_name: chosen_geom
+            .as_ref()
+            .and_then(|g| g.name.clone())
+            .or_else(|| preferred_output_name.map(str::to_owned)),
         origin_x: chosen_origin.0,
         origin_y: chosen_origin.1,
         logical_width,
@@ -1922,6 +1961,7 @@ fn capture_via_grim(
         height,
         stride: (width as usize).saturating_mul(3),
         is_rgb3: true,
+        monitor_name: preferred_output_name.map(str::to_owned),
         origin_x,
         origin_y,
         logical_width,
@@ -3347,6 +3387,9 @@ impl WaylandDesktopDriver {
 
         // Authoritative logical bounds of the captured monitor (accounts for Hyprland multi-monitor
         // layout offsets and HiDPI scale/transform).
+        if let Some(ref mon_name) = snap.focused_monitor_name {
+            raw.monitor_name = Some(mon_name.clone());
+        }
         if let Some(mon_bounds) = snap.focused_monitor_bounds {
             raw.origin_x = mon_bounds.x;
             raw.origin_y = mon_bounds.y;
@@ -3565,6 +3608,7 @@ impl WaylandDesktopDriver {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn focus_window(&self, action: &Action) -> Result<(), OsError> {
         let app = action
             .target
@@ -3588,14 +3632,34 @@ impl WaylandDesktopDriver {
             .map(|t| t.window_id.trim().to_owned())
             .filter(|s| !s.is_empty());
         let compositor = self.compositor;
+        let preemption_gate = Arc::clone(&self.preemption_gate);
+        let last_synthetic_cursor = Arc::clone(&self.last_synthetic_cursor);
 
         tokio::task::spawn_blocking(move || match compositor {
             WaylandCompositor::Hyprland => {
-                if let Some(addr) = window_id.as_deref().and_then(|id| id.strip_prefix("hypr:"))
-                    && hyprland_dispatch_focus_address(addr)
-                {
-                    wait_for_hyprland_focus_address(addr, Duration::from_millis(240));
-                    return Ok(());
+                let monitors_json = hyprland_ipc_request("j/monitors");
+                if let Some(addr) = window_id.as_deref().and_then(|id| id.strip_prefix("hypr:")) {
+                    let client_match = hyprland_ipc_request("j/clients")
+                        .as_deref()
+                        .and_then(|cj| {
+                            find_hyprland_client_by_address(cj, monitors_json.as_deref(), addr)
+                        })
+                        .unwrap_or_else(|| HyprlandClientMatch {
+                            address: addr.to_owned(),
+                            class: app.clone(),
+                            title: String::new(),
+                            monitor_name: None,
+                            workspace_id: None,
+                            workspace_active_on_monitor: true,
+                            bounds: None,
+                            focus_history_id: 0,
+                        });
+                    return focus_hyprland_client_verified(
+                        &client_match,
+                        &app,
+                        &preemption_gate,
+                        &last_synthetic_cursor,
+                    );
                 }
                 let sanitized: String = app
                     .chars()
@@ -3605,12 +3669,17 @@ impl WaylandDesktopDriver {
                     return Err(OsError::Driver("invalid window focus target".to_owned()));
                 }
                 if let Some(clients_json) = hyprland_ipc_request("j/clients") {
-                    if let Some(addr) =
-                        match_hyprland_client_address_from_json(&clients_json, &sanitized)
-                        && hyprland_dispatch_focus_address(&addr)
-                    {
-                        wait_for_hyprland_focus_address(&addr, Duration::from_millis(240));
-                        return Ok(());
+                    if let Some(client_match) = match_hyprland_client_from_json(
+                        &clients_json,
+                        monitors_json.as_deref(),
+                        &sanitized,
+                    ) {
+                        return focus_hyprland_client_verified(
+                            &client_match,
+                            &sanitized,
+                            &preemption_gate,
+                            &last_synthetic_cursor,
+                        );
                     }
                     return Err(OsError::Driver(format!(
                         "Hyprland has no open window matching '{sanitized}'"
@@ -3623,7 +3692,10 @@ impl WaylandDesktopDriver {
                     format!("class:^(?i).*{sanitized}.*$"),
                     format!("title:^(?i).*{sanitized}.*$"),
                 ] {
-                    if hyprland_dispatch_focus_selector(&selector) {
+                    if hyprland_dispatch_focus_selector(&selector)
+                        && hyprland_ipc_request("j/activewindow")
+                            .is_some_and(|raw| hyprland_active_window_matches_app(&raw, &sanitized))
+                    {
                         return Ok(());
                     }
                 }
@@ -3673,6 +3745,7 @@ impl Drop for WaylandDesktopDriver {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 #[async_trait]
 impl CaptureDriver for WaylandDesktopDriver {
     async fn capture_frame(&self) -> Result<CapturedFrame, OsError> {
@@ -3705,6 +3778,7 @@ impl CaptureDriver for WaylandDesktopDriver {
         let active_app_name = snap
             .active_app_name
             .unwrap_or_else(|| format!("{:?}", self.compositor));
+        let active_window_title = snap.active_window_title.unwrap_or_default();
 
         let monitor_bounds = Some(Rect {
             x: raw.origin_x,
@@ -3725,8 +3799,11 @@ impl CaptureDriver for WaylandDesktopDriver {
             blackout_rects,
             active_window_id,
             active_app_name,
+            active_window_title,
+            monitor_name: raw.monitor_name.or(snap.focused_monitor_name),
             monitor_bounds,
             visible_windows: snap.visible_windows,
+            all_visible_windows: snap.all_visible_windows,
         })
     }
 
@@ -3760,67 +3837,228 @@ impl CaptureDriver for WaylandDesktopDriver {
             Some(r) => r,
             None => self.capture_masked_raw_frame().await?.0,
         };
-        let logical_w = raw.logical_width.max(1);
-        let logical_h = raw.logical_height.max(1);
-        let scale_x = f64::from(raw.width) / f64::from(logical_w);
-        let scale_y = f64::from(raw.height) / f64::from(logical_h);
+        encode_wayland_region_from_raw(raw, region, max_width, quality).await
+    }
 
-        let mon_right = raw
-            .origin_x
-            .saturating_add(i32::try_from(logical_w).unwrap_or(i32::MAX));
-        let mon_bottom = raw
-            .origin_y
-            .saturating_add(i32::try_from(logical_h).unwrap_or(i32::MAX));
-        let rx0 = region.x.max(raw.origin_x).min(mon_right);
-        let ry0 = region.y.max(raw.origin_y).min(mon_bottom);
-        let rx1 = region
-            .x
-            .saturating_add(i32::try_from(region.width).unwrap_or(i32::MAX))
-            .max(raw.origin_x)
-            .min(mon_right);
-        let ry1 = region
-            .y
-            .saturating_add(i32::try_from(region.height).unwrap_or(i32::MAX))
-            .max(raw.origin_y)
-            .min(mon_bottom);
-        if rx1 <= rx0 || ry1 <= ry0 {
-            return Ok(None);
+    async fn capture_monitor_region_jpeg(
+        &self,
+        monitor_name: Option<&str>,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        let wanted = monitor_name.map(str::trim).filter(|s| !s.is_empty());
+        let cached_matches = {
+            let guard = self
+                .last_raw_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|c| c.captured_at.elapsed() <= CAPTURE_CACHE_TTL)
+                .filter(|c| match (wanted, c.raw.monitor_name.as_deref()) {
+                    (None, _) => true,
+                    (Some(w), Some(cached_mon)) => w.eq_ignore_ascii_case(cached_mon),
+                    (Some(_), None) => false,
+                })
+                .map(|c| c.raw.clone())
+        };
+        if let Some(raw) = cached_matches {
+            return encode_wayland_region_from_raw(raw, region, max_width, quality).await;
         }
-
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let phys_crop = Rect {
-            x: (f64::from(rx0.saturating_sub(raw.origin_x)) * scale_x).floor() as i32,
-            y: (f64::from(ry0.saturating_sub(raw.origin_y)) * scale_y).floor() as i32,
-            width: (f64::from(rx1 - rx0) * scale_x).round().max(1.0) as u32,
-            height: (f64::from(ry1 - ry0) * scale_y).round().max(1.0) as u32,
+        let Some(target_mon) = wanted.map(str::to_owned) else {
+            return self
+                .capture_masked_region_jpeg(region, max_width, quality)
+                .await;
         };
 
-        let jpeg = tokio::task::spawn_blocking(move || {
-            if raw.is_rgb3 {
-                encode_rgb_region_to_jpeg_scaled(
-                    &raw.pixels,
-                    raw.width,
-                    raw.height,
-                    phys_crop,
-                    max_width,
-                    quality,
-                )
-            } else {
-                encode_bgra_region_to_jpeg_scaled(
-                    &raw.pixels,
-                    raw.width,
-                    raw.height,
-                    raw.stride,
-                    phys_crop,
-                    max_width,
-                    quality,
-                )
+        let compositor = self.compositor;
+        if !compositor.is_wlroots() {
+            return Ok(None);
+        }
+        let raw = tokio::task::spawn_blocking(move || {
+            let snap = query_compositor_snapshot(compositor);
+            // Resolve authoritative monitor logical bounds from Hyprland/Sway snapshot if available.
+            let target_mon_bounds = snap
+                .all_visible_windows
+                .iter()
+                .find(|w| {
+                    w.monitor_name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&target_mon))
+                })
+                .and_then(|w| w.monitor_bounds)
+                .or_else(|| {
+                    if compositor == WaylandCompositor::Hyprland
+                        && let Some(monitors_raw) = hyprland_ipc_request("j/monitors")
+                        && let Ok(monitors) =
+                            serde_json::from_str::<Vec<serde_json::Value>>(&monitors_raw)
+                    {
+                        for m in monitors {
+                            if m.get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&target_mon))
+                            {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let x = m.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                                    as i32;
+                                #[allow(clippy::cast_possible_truncation)]
+                                let y = m.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                                    as i32;
+                                let raw_w = m
+                                    .get("width")
+                                    .and_then(serde_json::Value::as_f64)
+                                    .unwrap_or(1920.0);
+                                let raw_h = m
+                                    .get("height")
+                                    .and_then(serde_json::Value::as_f64)
+                                    .unwrap_or(1080.0);
+                                let scale = m
+                                    .get("scale")
+                                    .and_then(serde_json::Value::as_f64)
+                                    .filter(|&s| s > 0.0)
+                                    .unwrap_or(1.0);
+                                let transform = m
+                                    .get("transform")
+                                    .and_then(serde_json::Value::as_i64)
+                                    .unwrap_or(0);
+                                let (pw, ph) = if transform % 2 == 1 {
+                                    (raw_h, raw_w)
+                                } else {
+                                    (raw_w, raw_h)
+                                };
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                return Some(Rect {
+                                    x,
+                                    y,
+                                    width: (pw / scale).round().max(1.0) as u32,
+                                    height: (ph / scale).round().max(1.0) as u32,
+                                });
+                            }
+                        }
+                    }
+                    None
+                });
+
+            let mut frame = match capture_via_wlr_screencopy(Some(&target_mon)) {
+                Ok(f) => f,
+                Err(OsError::Unsupported(_)) => {
+                    capture_via_grim(Some(&target_mon), target_mon_bounds)?
+                }
+                Err(err) => return Err(err),
+            };
+            frame.monitor_name = Some(target_mon);
+            if let Some(mb) = target_mon_bounds {
+                frame.origin_x = mb.x;
+                frame.origin_y = mb.y;
+                frame.logical_width = mb.width.max(1);
+                frame.logical_height = mb.height.max(1);
             }
+
+            // Apply self-PID and password-vault window blackouts on the captured monitor!
+            let logical_w = frame.logical_width.max(1);
+            let logical_h = frame.logical_height.max(1);
+            let scale_x = f64::from(frame.width) / f64::from(logical_w);
+            let scale_y = f64::from(frame.height) / f64::from(logical_h);
+            let blackout_phys: Vec<Rect> = snap
+                .excluded_rects
+                .iter()
+                .map(|r| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    Rect {
+                        x: (f64::from(r.x.saturating_sub(frame.origin_x)) * scale_x).floor() as i32,
+                        y: (f64::from(r.y.saturating_sub(frame.origin_y)) * scale_y).floor() as i32,
+                        width: (f64::from(r.width) * scale_x).ceil().max(1.0) as u32,
+                        height: (f64::from(r.height) * scale_y).ceil().max(1.0) as u32,
+                    }
+                })
+                .collect();
+            if frame.is_rgb3 {
+                blackout_rgb_rects(&mut frame.pixels, frame.width, frame.height, &blackout_phys);
+            } else {
+                blackout_bgra_rects(
+                    &mut frame.pixels,
+                    frame.width,
+                    frame.height,
+                    frame.stride,
+                    &blackout_phys,
+                );
+            }
+            Ok::<_, OsError>(frame)
         })
         .await
-        .map_err(|e| OsError::Driver(format!("region JPEG encode task panicked: {e}")))??;
-        Ok(Some(jpeg))
+        .map_err(|e| OsError::Driver(format!("cross-monitor capture task panicked: {e}")))??;
+
+        encode_wayland_region_from_raw(raw, region, max_width, quality).await
     }
+}
+
+async fn encode_wayland_region_from_raw(
+    raw: RawWaylandFrame,
+    region: Rect,
+    max_width: u32,
+    quality: u8,
+) -> Result<Option<Vec<u8>>, OsError> {
+    let logical_w = raw.logical_width.max(1);
+    let logical_h = raw.logical_height.max(1);
+    let scale_x = f64::from(raw.width) / f64::from(logical_w);
+    let scale_y = f64::from(raw.height) / f64::from(logical_h);
+
+    let mon_right = raw
+        .origin_x
+        .saturating_add(i32::try_from(logical_w).unwrap_or(i32::MAX));
+    let mon_bottom = raw
+        .origin_y
+        .saturating_add(i32::try_from(logical_h).unwrap_or(i32::MAX));
+    let rx0 = region.x.max(raw.origin_x).min(mon_right);
+    let ry0 = region.y.max(raw.origin_y).min(mon_bottom);
+    let rx1 = region
+        .x
+        .saturating_add(i32::try_from(region.width).unwrap_or(i32::MAX))
+        .max(raw.origin_x)
+        .min(mon_right);
+    let ry1 = region
+        .y
+        .saturating_add(i32::try_from(region.height).unwrap_or(i32::MAX))
+        .max(raw.origin_y)
+        .min(mon_bottom);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return Ok(None);
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let phys_crop = Rect {
+        x: (f64::from(rx0.saturating_sub(raw.origin_x)) * scale_x).floor() as i32,
+        y: (f64::from(ry0.saturating_sub(raw.origin_y)) * scale_y).floor() as i32,
+        width: (f64::from(rx1 - rx0) * scale_x).round().max(1.0) as u32,
+        height: (f64::from(ry1 - ry0) * scale_y).round().max(1.0) as u32,
+    };
+
+    let jpeg = tokio::task::spawn_blocking(move || {
+        if raw.is_rgb3 {
+            encode_rgb_region_to_jpeg_scaled(
+                &raw.pixels,
+                raw.width,
+                raw.height,
+                phys_crop,
+                max_width,
+                quality,
+            )
+        } else {
+            encode_bgra_region_to_jpeg_scaled(
+                &raw.pixels,
+                raw.width,
+                raw.height,
+                raw.stride,
+                phys_crop,
+                max_width,
+                quality,
+            )
+        }
+    })
+    .await
+    .map_err(|e| OsError::Driver(format!("region JPEG encode task panicked: {e}")))??;
+    Ok(Some(jpeg))
 }
 
 impl WaylandDesktopDriver {
@@ -4165,19 +4403,39 @@ impl InputDriver for WaylandDesktopDriver {
             ActionKind::FocusWindow => self.focus_window(action).await,
             ActionKind::LaunchApp => {
                 let target = crate::app_launch::extract_safe_launch_target(action)?;
-                // If an app window is already open on Hyprland/Sway, focus it first (< 60 ms);
-                // otherwise safely cold-launch via XDG .desktop / gtk-launch / verified PATH binary
-                // and wait up to ~1200 ms (40 ms steps) for the new window to appear & focus!
-                if matches!(target, crate::app_launch::SafeLaunchTarget::App(_))
-                    && self.focus_window(action).await.is_ok()
-                {
-                    return Ok(());
+                // If an app window is already open on Hyprland/Sway, focus it first (< 60 ms)
+                // and NEVER hide a real compositor focus failure by silently spawning duplicates;
+                // only cold-launch when no matching window is currently open!
+                if let crate::app_launch::SafeLaunchTarget::App(ref app_name) = target {
+                    match self.focus_window(action).await {
+                        Ok(()) => {
+                            self.invalidate_capture_cache();
+                            return Ok(());
+                        }
+                        Err(OsError::Driver(ref msg))
+                            if msg.contains("has no open window matching") =>
+                        {
+                            // App is genuinely not running yet -> proceed to cold-launch below.
+                        }
+                        Err(err) if self.compositor == WaylandCompositor::Hyprland => {
+                            // Window existed, yet focus verification failed -> report honestly!
+                            tracing::warn!(
+                                app = %app_name,
+                                error = %err,
+                                "Hyprland focus failed for already-open app window"
+                            );
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let is_hyprland = self.compositor == WaylandCompositor::Hyprland;
                 let launched_app = match &target {
                     crate::app_launch::SafeLaunchTarget::App(name) => Some(name.clone()),
                     crate::app_launch::SafeLaunchTarget::HttpUrl(_) => None,
                 };
+                let preemption_gate = Arc::clone(&self.preemption_gate);
+                let last_synthetic_cursor = Arc::clone(&self.last_synthetic_cursor);
                 let launch_res = tokio::task::spawn_blocking(move || {
                     let prev_addr = if is_hyprland {
                         hyprland_active_window_address()
@@ -4190,6 +4448,8 @@ impl InputDriver for WaylandDesktopDriver {
                             app_name,
                             prev_addr.as_deref(),
                             HYPRLAND_COLD_LAUNCH_TIMEOUT,
+                            &preemption_gate,
+                            &last_synthetic_cursor,
                         );
                     }
                     Ok::<(), OsError>(())
@@ -4316,14 +4576,170 @@ fn normalize_hypr_match_token(raw: &str) -> String {
         .collect()
 }
 
-fn match_hyprland_client_address_from_json(clients_json: &str, app: &str) -> Option<String> {
+#[derive(Debug, Clone)]
+struct HyprlandClientMatch {
+    address: String,
+    class: String,
+    title: String,
+    monitor_name: Option<String>,
+    workspace_id: Option<i64>,
+    workspace_active_on_monitor: bool,
+    bounds: Option<Rect>,
+    focus_history_id: i64,
+}
+
+fn is_bare_browser_profile_picker_title(class: &str, title: &str) -> bool {
+    let cls = class.to_ascii_lowercase();
+    let t = title.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    let is_chromium_family = cls.contains("brave")
+        || cls.contains("chrome")
+        || cls.contains("chromium")
+        || cls.contains("edge")
+        || cls.contains("vivaldi");
+    if is_chromium_family {
+        return matches!(
+            t.as_str(),
+            "brave"
+                | "brave browser"
+                | "google chrome"
+                | "chromium"
+                | "microsoft edge"
+                | "vivaldi"
+                | "profile picker"
+        ) || t.contains("who's using")
+            || t.contains("who is using")
+            || t.contains("select a profile");
+    }
+    if cls.contains("firefox") || cls.contains("zen") {
+        return t.contains("choose user profile") || t.contains("profile manager");
+    }
+    false
+}
+
+fn parse_hyprland_monitors_lookup(
+    monitors_json: Option<&str>,
+) -> HashMap<i64, (Option<String>, Option<i64>)> {
+    let mut map = HashMap::new();
+    let Some(raw) = monitors_json else {
+        return map;
+    };
+    let Ok(monitors) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return map;
+    };
+    for m in monitors {
+        if let Some(id) = m.get("id").and_then(serde_json::Value::as_i64) {
+            let name = m
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let active_ws = m
+                .get("activeWorkspace")
+                .and_then(|w| w.get("id"))
+                .and_then(serde_json::Value::as_i64);
+            map.insert(id, (name, active_ws));
+        }
+    }
+    map
+}
+
+fn extract_client_match(
+    client: &serde_json::Value,
+    monitors: &HashMap<i64, (Option<String>, Option<i64>)>,
+) -> Option<HyprlandClientMatch> {
+    let addr = client
+        .get("address")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|a| {
+            !a.is_empty()
+                && a.chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
+        })?;
+    let class = client
+        .get("class")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let title = client
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let workspace_id = client
+        .get("workspace")
+        .and_then(|w| w.get("id"))
+        .and_then(serde_json::Value::as_i64);
+    let mon_id = client.get("monitor").and_then(serde_json::Value::as_i64);
+    let (monitor_name, active_ws) = mon_id
+        .and_then(|mid| monitors.get(&mid))
+        .cloned()
+        .unwrap_or((None, None));
+    let workspace_active_on_monitor = match (active_ws, workspace_id) {
+        (Some(aws), Some(ws)) => aws == ws,
+        _ => true,
+    };
+    let bounds = if let (Some(at), Some(size)) = (
+        client.get("at").and_then(serde_json::Value::as_array),
+        client.get("size").and_then(serde_json::Value::as_array),
+    ) && at.len() >= 2
+        && size.len() >= 2
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let r = Rect {
+            x: at[0].as_i64().unwrap_or(0) as i32,
+            y: at[1].as_i64().unwrap_or(0) as i32,
+            width: size[0].as_i64().unwrap_or(0).max(0) as u32,
+            height: size[1].as_i64().unwrap_or(0).max(0) as u32,
+        };
+        (r.width > 0 && r.height > 0).then_some(r)
+    } else {
+        None
+    };
+    let focus_history_id = client
+        .get("focusHistoryID")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(i64::MAX);
+    Some(HyprlandClientMatch {
+        address: addr.to_owned(),
+        class,
+        title,
+        monitor_name,
+        workspace_id,
+        workspace_active_on_monitor,
+        bounds,
+        focus_history_id,
+    })
+}
+
+fn find_hyprland_client_by_address(
+    clients_json: &str,
+    monitors_json: Option<&str>,
+    target_addr: &str,
+) -> Option<HyprlandClientMatch> {
     let clients = serde_json::from_str::<Vec<serde_json::Value>>(clients_json).ok()?;
+    let monitors = parse_hyprland_monitors_lookup(monitors_json);
+    clients
+        .iter()
+        .filter_map(|c| extract_client_match(c, &monitors))
+        .find(|m| m.address.eq_ignore_ascii_case(target_addr.trim()))
+}
+
+fn match_hyprland_client_from_json(
+    clients_json: &str,
+    monitors_json: Option<&str>,
+    app: &str,
+) -> Option<HyprlandClientMatch> {
+    let clients = serde_json::from_str::<Vec<serde_json::Value>>(clients_json).ok()?;
+    let monitors = parse_hyprland_monitors_lookup(monitors_json);
     let needle = normalize_hypr_match_token(app);
     if needle.is_empty() {
         return None;
     }
 
-    let mut best: Option<(u8, String)> = None;
+    let mut best: Option<((u8, u8, i64), HyprlandClientMatch)> = None;
     for client in clients {
         let mapped = client
             .get("mapped")
@@ -4336,39 +4752,23 @@ fn match_hyprland_client_address_from_json(clients_json: &str, app: &str) -> Opt
         if !mapped || hidden {
             continue;
         }
-        let Some(addr) = client
-            .get("address")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|a| {
-                !a.is_empty()
-                    && a.chars()
-                        .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
-            })
-        else {
+        let Some(matched) = extract_client_match(&client, &monitors) else {
             continue;
         };
-        let class = client
-            .get("class")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
         let initial_class = client
             .get("initialClass")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        let title = client
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
 
-        let class_norm = normalize_hypr_match_token(class);
-        let class_tail_norm = class
+        let class_norm = normalize_hypr_match_token(&matched.class);
+        let class_tail_norm = matched
+            .class
             .rsplit('.')
             .next()
             .map(normalize_hypr_match_token)
             .unwrap_or_default();
         let initial_norm = normalize_hypr_match_token(initial_class);
-        let title_norm = normalize_hypr_match_token(title);
+        let title_norm = normalize_hypr_match_token(&matched.title);
 
         let rank = if class_norm == needle || class_tail_norm == needle || initial_norm == needle {
             Some(0)
@@ -4376,7 +4776,7 @@ fn match_hyprland_client_address_from_json(clients_json: &str, app: &str) -> Opt
             Some(1)
         } else if title_norm.contains(&needle) {
             Some(2)
-        } else if needle.len() >= 4 && !is_excluded_vault_window(class, title) {
+        } else if needle.len() >= 4 && !is_excluded_vault_window(&matched.class, &matched.title) {
             let max_dist = if needle.len() >= 5 { 2 } else { 1 };
             let min_dist = [&class_tail_norm, &class_norm, &initial_norm]
                 .iter()
@@ -4389,13 +4789,51 @@ fn match_hyprland_client_address_from_json(clients_json: &str, app: &str) -> Opt
             None
         };
 
-        if let Some(rank) = rank
-            && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank)
-        {
-            best = Some((rank, addr.to_owned()));
+        if let Some(rank) = rank {
+            // Prefer real tabbed browser windows over a bare Profile Picker if both exist,
+            // and prefer the most recently focused window (`focusHistoryID` lowest).
+            let picker_penalty = u8::from(is_bare_browser_profile_picker_title(
+                &matched.class,
+                &matched.title,
+            ));
+            let key = (rank, picker_penalty, matched.focus_history_id);
+            if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
+                best = Some((key, matched));
+            }
         }
     }
-    best.map(|(_, addr)| addr)
+    best.map(|(_, m)| m)
+}
+
+#[cfg(test)]
+fn match_hyprland_client_address_from_json(clients_json: &str, app: &str) -> Option<String> {
+    match_hyprland_client_from_json(clients_json, None, app).map(|m| m.address)
+}
+
+fn hyprland_dispatch_focus_monitor(monitor_name: &str) -> bool {
+    let trimmed = monitor_name.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return false;
+    }
+    let lua_cmd = format!(r#"dispatch hl.dsp.focus({{monitor="{trimmed}"}})"#);
+    if hyprland_ipc_request(&lua_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok")) {
+        return true;
+    }
+    let legacy_cmd = format!("dispatch focusmonitor {trimmed}");
+    hyprland_ipc_request(&legacy_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok"))
+}
+
+fn hyprland_dispatch_focus_workspace(workspace_id: i64) -> bool {
+    let lua_cmd = format!(r#"dispatch hl.dsp.focus({{workspace="{workspace_id}"}})"#);
+    if hyprland_ipc_request(&lua_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok")) {
+        return true;
+    }
+    let legacy_cmd = format!("dispatch workspace {workspace_id}");
+    hyprland_ipc_request(&legacy_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok"))
 }
 
 fn hyprland_dispatch_focus_address(addr: &str) -> bool {
@@ -4410,12 +4848,138 @@ fn hyprland_dispatch_focus_address(addr: &str) -> bool {
     hyprland_dispatch_focus_selector(&format!("address:{trimmed}"))
 }
 
+fn hyprland_dispatch_focus_get_window_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
+    {
+        return false;
+    }
+    let lua_cmd =
+        format!(r#"dispatch hl.dsp.focus({{window=hl.get_window("address:{trimmed}")}})"#);
+    hyprland_ipc_request(&lua_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok"))
+}
+
+fn record_synthetic_cursor_for_focus(
+    pt: Point,
+    preemption_gate: &PreemptionGate,
+    last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
+) {
+    preemption_gate.on_synthetic_pointer(pt, unix_now_ms());
+    *last_synthetic_cursor
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((pt, Instant::now()));
+}
+
+/// Focuses a Hyprland client across monitors and workspaces using Hyprland 0.57+ Lua IPC
+/// (with legacy fallback), protects against false cursor-warp preemption, and verifies that
+/// `j/activewindow` actually landed on `target.address` before returning `Ok(())`.
+fn focus_hyprland_client_verified(
+    target: &HyprlandClientMatch,
+    requested_label: &str,
+    preemption_gate: &PreemptionGate,
+    last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
+) -> Result<(), OsError> {
+    // Already focused -> fast no-op.
+    if hyprland_active_window_address().is_some_and(|cur| cur.eq_ignore_ascii_case(&target.address))
+    {
+        return Ok(());
+    }
+
+    if let Some(b) = target.bounds {
+        record_synthetic_cursor_for_focus(b.center(), preemption_gate, last_synthetic_cursor);
+    }
+
+    // 1. Focus target monitor & workspace first when crossing monitors or hidden workspaces.
+    if let Some(ref mon_name) = target.monitor_name {
+        let _ = hyprland_dispatch_focus_monitor(mon_name);
+    }
+    if !target.workspace_active_on_monitor
+        && let Some(ws_id) = target.workspace_id
+    {
+        let _ = hyprland_dispatch_focus_workspace(ws_id);
+    }
+
+    // 2. Focus exact window address.
+    let _ = hyprland_dispatch_focus_address(&target.address);
+    let mut focused = wait_for_hyprland_focus_address(&target.address, Duration::from_millis(160));
+
+    // 3. Recovery path: move cursor into target window bounds FIRST (so `input:follow_mouse`
+    //    settles onto the target monitor & window), then re-focus via `hl.get_window("address:...")`.
+    if !focused {
+        if let Some(b) = target.bounds {
+            let center = b.center();
+            record_synthetic_cursor_for_focus(center, preemption_gate, last_synthetic_cursor);
+            let _ = hyprland_dispatch_movecursor(center);
+        }
+        let _ = hyprland_dispatch_focus_get_window_address(&target.address);
+        focused = wait_for_hyprland_focus_address(&target.address, Duration::from_millis(180));
+    }
+
+    if focused {
+        // Match Omarchy Dock behavior: raise floating windows to top z-order once focused.
+        let raise_cmd = format!(
+            r#"dispatch hl.dsp.window.alter_zorder({{mode="top",window=hl.get_window("address:{}")}})"#,
+            target.address
+        );
+        let _ = hyprland_ipc_request(&raise_cmd);
+    }
+
+    if let Some(cur_pos) = query_hyprland_cursor_pos() {
+        record_synthetic_cursor_for_focus(cur_pos, preemption_gate, last_synthetic_cursor);
+    }
+
+    if focused {
+        Ok(())
+    } else {
+        let locked_hint = hyprland_ipc_request("j/monitors")
+            .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+            .is_some_and(|mons| {
+                mons.iter().any(|m| {
+                    m.get("solitaryBlockedBy")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("LOCK")))
+                        })
+                })
+            });
+        let actual = hyprland_ipc_request("j/activewindow")
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map_or_else(
+                || "unknown".to_owned(),
+                |v| {
+                    let cls = v
+                        .get("class")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let addr = v
+                        .get("address")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?");
+                    format!("{cls} ({addr})")
+                },
+            );
+        let lock_suffix = if locked_hint {
+            " (Hyprland desktop session is locked)"
+        } else {
+            ""
+        };
+        Err(OsError::Driver(format!(
+            "Hyprland failed to focus '{requested_label}' (target={} [{}]); active window remained {actual}{lock_suffix}",
+            target.class, target.address
+        )))
+    }
+}
+
 /// Polls Hyprland `j/activewindow` in crisp `20 ms` increments up to `timeout` and returns
-/// immediately as soon as focus lands on `target_addr` (instead of blindly sleeping `250 ms`).
-fn wait_for_hyprland_focus_address(target_addr: &str, timeout: Duration) {
+/// `true` immediately as soon as focus lands on `target_addr` (or `false` on timeout).
+fn wait_for_hyprland_focus_address(target_addr: &str, timeout: Duration) -> bool {
     let normalized = target_addr.trim();
     if normalized.is_empty() {
-        return;
+        return false;
     }
     let deadline = Instant::now() + timeout;
     loop {
@@ -4426,10 +4990,10 @@ fn wait_for_hyprland_focus_address(target_addr: &str, timeout: Duration) {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|a| a.eq_ignore_ascii_case(normalized))
         {
-            return;
+            return true;
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return;
+            return false;
         };
         std::thread::sleep(remaining.min(Duration::from_millis(20)));
     }
@@ -4489,6 +5053,8 @@ fn wait_for_hyprland_cold_launch_ready(
     app_name: &str,
     prev_active_addr: Option<&str>,
     timeout: Duration,
+    preemption_gate: &PreemptionGate,
+    last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
 ) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -4515,14 +5081,19 @@ fn wait_for_hyprland_cold_launch_ready(
             }
         }
 
-        if let Some(clients_raw) = hyprland_ipc_request("j/clients")
-            && let Some(addr) = match_hyprland_client_address_from_json(&clients_raw, app_name)
-        {
-            if hyprland_dispatch_focus_address(&addr) {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                wait_for_hyprland_focus_address(&addr, rem.min(Duration::from_millis(200)));
+        if let Some(clients_raw) = hyprland_ipc_request("j/clients") {
+            let monitors_raw = hyprland_ipc_request("j/monitors");
+            if let Some(matched) =
+                match_hyprland_client_from_json(&clients_raw, monitors_raw.as_deref(), app_name)
+            {
+                let _ = focus_hyprland_client_verified(
+                    &matched,
+                    app_name,
+                    preemption_gate,
+                    last_synthetic_cursor,
+                );
+                return;
             }
-            return;
         }
 
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -4841,5 +5412,73 @@ mod tests {
         assert!(compact.len() < full.len());
         assert_eq!(LIVE_STREAM_JPEG_MAX_WIDTH, 1024);
         assert_eq!(PLANNER_JPEG_MAX_WIDTH, 1920);
+    }
+
+    #[test]
+    fn hyprland_snapshot_populates_all_visible_windows_across_dual_monitors_and_prefers_tabbed_brave()
+     {
+        let monitors_dual = r#"[
+            {"id":0,"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":0,"focused":false,"activeWorkspace":{"id":1}},
+            {"id":1,"name":"DP-1","x":1920,"y":0,"width":3440,"height":1440,"scale":1.0,"transform":0,"focused":true,"activeWorkspace":{"id":11}}
+        ]"#;
+        let active_dp1 = r#"{"address":"0xdef","class":"orca-ide","title":"Orca IDE","monitor":1,"workspace":{"id":11},"at":[1932,38],"size":[1701,1390]}"#;
+        let clients = r#"[
+            {"address":"0x111","mapped":true,"hidden":false,"pid":100,"class":"brave-browser","title":"Brave","focusHistoryID":2,"monitor":0,"workspace":{"id":1,"name":"1"},"at":[967,38],"size":[941,1030]},
+            {"address":"0x222","mapped":true,"hidden":false,"pid":101,"class":"brave-browser","title":"Uber Eats - Brave","focusHistoryID":5,"monitor":0,"workspace":{"id":1,"name":"1"},"at":[12,38],"size":[941,1030]},
+            {"address":"0xdef","mapped":true,"hidden":false,"pid":200,"class":"orca-ide","title":"Orca IDE","focusHistoryID":0,"monitor":1,"workspace":{"id":11,"name":"11"},"at":[1932,38],"size":[1701,1390]},
+            {"address":"0x999","mapped":true,"hidden":false,"pid":300,"class":"org.mozilla.Thunderbird","title":"Inbox - Mozilla Thunderbird","focusHistoryID":1,"monitor":1,"workspace":{"id":11,"name":"11"},"at":[4502,38],"size":[846,1390]},
+            {"address":"0xoff","mapped":true,"hidden":false,"pid":400,"class":"kitty","title":"Hidden Workspace","focusHistoryID":6,"monitor":0,"workspace":{"id":2,"name":"2"},"at":[12,38],"size":[941,1030]}
+        ]"#;
+
+        let snap = parse_hyprland_snapshot_json(
+            Some(active_dp1),
+            Some(monitors_dual),
+            Some(clients),
+            9999,
+        );
+        assert_eq!(snap.focused_monitor_name.as_deref(), Some("DP-1"));
+        assert_eq!(snap.active_window_title.as_deref(), Some("Orca IDE"));
+        // Active monitor DP-1 has 2 visible windows, while all_visible_windows includes active-workspace
+        // windows across BOTH HDMI-A-1 (ws 1) and DP-1 (ws 11), excluding inactive ws 2!
+        assert_eq!(snap.visible_windows.len(), 2);
+        assert_eq!(snap.all_visible_windows.len(), 4);
+        assert!(
+            !snap
+                .all_visible_windows
+                .iter()
+                .any(|w| w.app_name == "kitty"),
+            "inactive workspace windows must not appear in all_visible_windows"
+        );
+        let brave_tab = snap
+            .all_visible_windows
+            .iter()
+            .find(|w| w.title == "Uber Eats - Brave")
+            .expect("Brave window on HDMI-A-1 must appear in all_visible_windows");
+        assert_eq!(brave_tab.monitor_name.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(
+            brave_tab.monitor_bounds,
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+
+        // Profile picker detection + client match tie-breaking: MUST prefer tabbed Brave ("0x222")
+        // over bare Profile Picker ("0x111"), even if the picker had a lower focusHistoryID!
+        assert!(is_bare_browser_profile_picker_title(
+            "brave-browser",
+            "Brave"
+        ));
+        assert!(!is_bare_browser_profile_picker_title(
+            "brave-browser",
+            "Uber Eats - Brave"
+        ));
+        let matched = match_hyprland_client_from_json(clients, Some(monitors_dual), "Brave")
+            .expect("match Brave");
+        assert_eq!(matched.address, "0x222");
+        assert_eq!(matched.monitor_name.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(matched.workspace_id, Some(1));
     }
 }

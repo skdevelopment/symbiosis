@@ -252,18 +252,25 @@ fn live_mic_device_enumeration_and_cross_os_parsers() {
     let devices = list_input_devices();
     assert_ne!(devices.len(), 0);
 
-    // Linux PipeWire `pactl list short sources` output (filtering .monitor loopbacks).
+    // Linux PipeWire `pactl list short sources` output (filtering .monitor loopbacks and
+    // broker-internal `symbiosis_aec_*` virtual echo-cancel nodes).
     let pactl_sample = "\
 60\talsa_output.usb-Generic_USB_Audio-00.analog-stereo.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
 61\talsa_input.usb-Generic_USB_Audio-00.iec958-stereo\tPipeWire\ts24le 2ch 48000Hz\tSUSPENDED
 62\talsa_input.usb-046d_C270_HD_WEBCAM_78D23440-02.mono-fallback\tPipeWire\ts16le 1ch 48000Hz\tSUSPENDED
 1059\talsa_output.pci-0000_01_00.1.hdmi-stereo.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
+1060\tsymbiosis_aec_source_1234_abcd\tPipeWire\tfloat32le 1ch 48000Hz\tRUNNING
+1061\tsymbiosis_aec_sink_1234_abcd.monitor\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING
 ";
     let linux_devs = parse_pactl_short_sources(
         pactl_sample,
         Some("alsa_input.usb-046d_C270_HD_WEBCAM_78D23440-02.mono-fallback"),
     );
-    assert_eq!(linux_devs.len(), 2, "monitor sources must be filtered out");
+    assert_eq!(
+        linux_devs.len(),
+        2,
+        "monitor sources and internal symbiosis_aec_* nodes must be filtered out"
+    );
     assert_eq!(
         linux_devs[0].id,
         "alsa_input.usb-046d_C270_HD_WEBCAM_78D23440-02.mono-fallback"
@@ -1666,4 +1673,159 @@ async fn gemini_live_mid_session_1007_audio_recovers_and_fatal_1008_stops_immedi
     );
     ctrl_b.shutdown().await;
     srv_b.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn playback_echo_guard_blocks_self_echo_in_hw_and_sw_modes_while_allowing_barge_in_and_idle_speech()
+ {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    // Mock Gemini Live server recording peak PCM amplitude of every inbound realtimeInput.audio chunk.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind echo guard mock");
+    let addr = listener.local_addr().expect("addr");
+    let chunk_peaks = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+    let srv_peaks = Arc::clone(&chunk_peaks);
+
+    let srv = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut ws = accept_async(stream).await.expect("accept ws");
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(txt) = msg {
+                let val: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                if val.get("setup").is_some() {
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "setupComplete": {} }).to_string().into(),
+                        ))
+                        .await;
+                } else if let Some(b64) = val
+                    .pointer("/realtimeInput/audio/data")
+                    .and_then(Value::as_str)
+                    && let Ok(bytes) = B64.decode(b64)
+                {
+                    let peak = bytes
+                        .chunks_exact(2)
+                        .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])).abs() / 32_768.0)
+                        .fold(0.0_f32, f32::max);
+                    srv_peaks.lock().expect("lock peaks").push(peak);
+                }
+            }
+        }
+    });
+
+    let mut ctrl = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::GeminiLive,
+        trigger: ListeningTrigger::HandsFreeVad,
+        gemini_live: Some(
+            GeminiLiveConfig::new(format!("ws://{addr}"), "models/gemini-4-live")
+                .with_automatic_activity_detection(true),
+        ),
+        ..LiveVoiceConfig::default()
+    });
+    ctrl.start_listening().await.expect("start mock gemini");
+
+    // 1. Hardware AEC3 mode: faint residual speaker echo (0.015 amplitude ~ -39 dBFS) during
+    //    active playback MUST be silenced to 0.0 before reaching Gemini Live!
+    ctrl.set_hardware_aec_active(true);
+    for idx in 0..8 {
+        let echo = generate_speech_like_frame(idx, 0.015);
+        ctrl.process_frame_with_playback_state(&make_frame(&echo, idx as u64), None, true)
+            .await
+            .expect("hw aec echo frame");
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let peaks = chunk_peaks.lock().expect("lock");
+        assert!(
+            !peaks.is_empty() && peaks.iter().all(|&p| p < 1e-4),
+            "residual echo during hardware AEC3 playback MUST be muted to 0, peaks={peaks:?}"
+        );
+    }
+
+    // 2. Software fallback mode (macOS/Windows/Linux without PipeWire AEC3): moderate speaker
+    //    echo (0.06 amplitude) with unaligned ref MUST NOT leak to Gemini Live!
+    chunk_peaks.lock().expect("lock").clear();
+    ctrl.set_hardware_aec_active(false);
+    let far_ref = generate_speech_like_frame(99, 0.25);
+    for idx in 10..18 {
+        let echo = generate_speech_like_frame(idx, 0.06);
+        ctrl.process_frame_with_playback_state(
+            &make_frame(&echo, idx as u64),
+            Some(&far_ref),
+            true,
+        )
+        .await
+        .expect("sw fallback echo frame");
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let peaks = chunk_peaks.lock().expect("lock");
+        assert!(
+            !peaks.is_empty() && peaks.iter().all(|&p| p < 1e-4),
+            "unconverged speaker echo during software fallback playback MUST be muted to 0, peaks={peaks:?}"
+        );
+    }
+
+    // 3. Sustained loud near-field human barge-in (amplitude 0.70 -> RMS ~0.19) MUST break through cleanly!
+    chunk_peaks.lock().expect("lock").clear();
+    for idx in 20..30 {
+        let shout = generate_speech_like_frame(idx, 0.70);
+        ctrl.process_frame_with_playback_state(&make_frame(&shout, idx as u64), None, true)
+            .await
+            .expect("loud barge-in frame");
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let peaks = chunk_peaks.lock().expect("lock");
+        assert!(
+            peaks.iter().any(|&p| p > 0.25),
+            "sustained loud near-field human barge-in must pass through, peaks={peaks:?}"
+        );
+    }
+
+    // 3b. With PipeWire WebRTC AEC3 active, normal-volume human barge-in (amplitude 0.25 -> RMS ~0.07)
+    //     ALSO breaks through cleanly while -39 dBFS residual echo stays muted!
+    chunk_peaks.lock().expect("lock").clear();
+    ctrl.set_hardware_aec_active(true);
+    for idx in 31..39 {
+        let normal_barge = generate_speech_like_frame(idx, 0.25);
+        ctrl.process_frame_with_playback_state(&make_frame(&normal_barge, idx as u64), None, true)
+            .await
+            .expect("hw aec human barge-in frame");
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let peaks = chunk_peaks.lock().expect("lock");
+        assert!(
+            peaks.iter().any(|&p| p > 0.08),
+            "normal human barge-in with PipeWire AEC3 must pass through, peaks={peaks:?}"
+        );
+    }
+
+    // 4. When speaker is silent (playback_active == false), quiet human speech (0.03 amplitude)
+    //    MUST pass 100% raw & unclipped on the very first chunk!
+    chunk_peaks.lock().expect("lock").clear();
+    for idx in 40..44 {
+        let quiet_voice = generate_speech_like_frame(idx, 0.03);
+        ctrl.process_frame_with_playback_state(&make_frame(&quiet_voice, idx as u64), None, false)
+            .await
+            .expect("idle speech frame");
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let peaks = chunk_peaks.lock().expect("lock");
+        assert!(
+            !peaks.is_empty() && peaks.iter().all(|&p| p > 0.015),
+            "idle microphone speech must pass 100% unclipped without gating, peaks={peaks:?}"
+        );
+    }
+
+    ctrl.shutdown().await;
+    srv.abort();
 }

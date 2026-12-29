@@ -205,12 +205,25 @@ fn redact_pem_blocks(input: &str) -> (String, usize) {
     (out, count)
 }
 
+fn ends_with_bounded_token(lower: &str, token: &str) -> bool {
+    let Some(rest) = lower.strip_suffix(token) else {
+        return false;
+    };
+    rest.is_empty()
+        || !rest
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
 fn is_internal_call_id_prefix(prefix: &str) -> bool {
     let lower = prefix.to_ascii_lowercase();
-    lower.ends_with("function-call-")
-        || lower.ends_with("function_call_")
-        || lower.ends_with("tool-call-")
-        || lower.ends_with("tool_call_")
+    ends_with_bounded_token(&lower, "function-call-")
+        || ends_with_bounded_token(&lower, "function_call_")
+        || ends_with_bounded_token(&lower, "tool-call-")
+        || ends_with_bounded_token(&lower, "tool_call_")
+        || ends_with_bounded_token(&lower, "call_")
+        || ends_with_bounded_token(&lower, "call-")
 }
 
 fn redact_luhn_cards(input: &str) -> (String, usize) {
@@ -450,15 +463,27 @@ mod tests {
     fn preserves_function_call_ids_while_still_redacting_real_cards() {
         let redactor = PrivacyRedactor::new();
         // `4532015112830366` is a valid 16-digit Luhn number; when attached to `function-call-`
-        // it must NOT trigger a false-positive `[REDACTED_CARD]`, while standalone cards MUST.
-        let log_line = "id=function-call-4532015112830366 tool=click user_card=4532015112830366";
+        // or Gemini 4 Live's `call_` prefix it must NOT trigger a false-positive `[REDACTED_CARD]`,
+        // while standalone cards (and non-bounded prefixes like `recall_`) MUST still be redacted.
+        let log_line = "id=function-call-4532015112830366 id2=call_4532015112830366 \
+                        tool=open_url recall_4532015112830366 user_card=4532015112830366";
         let report = redactor.redact(log_line);
-        assert_eq!(report.cards_redacted, 1);
+        assert_eq!(report.cards_redacted, 2);
         assert!(
             report
                 .redacted_text
                 .contains("id=function-call-4532015112830366"),
             "function-call ID must remain intact: {}",
+            report.redacted_text
+        );
+        assert!(
+            report.redacted_text.contains("id2=call_4532015112830366"),
+            "Gemini 4 Live call_<digits> ID must remain intact: {}",
+            report.redacted_text
+        );
+        assert!(
+            report.redacted_text.contains("recall_[REDACTED_CARD]"),
+            "non-bounded prefix before card must still be redacted: {}",
             report.redacted_text
         );
         assert!(

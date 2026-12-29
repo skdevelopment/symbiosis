@@ -151,7 +151,7 @@ pub fn parse_pactl_short_sources(stdout: &str, default_source: Option<&str>) -> 
             continue;
         }
         let is_monitor = source_name.ends_with(".monitor") || source_name.contains(".monitor.");
-        if is_monitor {
+        if is_monitor || crate::pipewire_aec::is_internal_symbiosis_aec_node(source_name) {
             continue;
         }
 

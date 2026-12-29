@@ -25,6 +25,7 @@ pub mod controller;
 pub mod emergency_stop;
 pub mod live_mic;
 pub mod local_stt_manager;
+pub mod pipewire_aec;
 pub mod playback;
 pub mod realtime;
 pub mod resample;
@@ -62,6 +63,11 @@ pub use local_stt_manager::{
     WhisperModelCatalog, WhisperModelEntry, default_binary_search_dirs, default_models_dir,
     download_and_verify_model, download_and_verify_model_with_progress,
     verify_whisper_model_sha256,
+};
+pub use pipewire_aec::{
+    PipeWireAecConfig, PipeWireEchoCancelSession, SYMBIOSIS_AEC_NODE_PREFIX,
+    is_internal_symbiosis_aec_node, is_pipewire_webrtc_aec_available, is_safe_pipewire_node_name,
+    render_pipewire_aec_config,
 };
 pub use playback::{
     AudioSpeaker, DEFAULT_GEMINI_TTS_MODEL, DEFAULT_SELF_HEAR_TAIL_MS, EarconKind,

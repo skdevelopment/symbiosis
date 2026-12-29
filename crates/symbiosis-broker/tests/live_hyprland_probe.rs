@@ -2226,3 +2226,794 @@ async fn live_dual_monitor_cursor_thunderbird_click_target_persistent_audio_aec_
     broker_task.abort();
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+#[ignore = "live PipeWire WebRTC AEC3 acoustic echo proof + Luhn redactor + ephemeral port 47797 release broker"]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+async fn verify_live_acoustic_echo_redactor_and_broker_47797() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::process::Command;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use symbiosis_api::BrokerRuntimeState;
+    use symbiosis_audio::{
+        AudioDeviceBackend, AudioSpeaker, GeminiLiveConfig, ListeningTrigger, LiveVoiceConfig,
+        LiveVoiceController, PipeWireAecConfig, PipeWireEchoCancelSession,
+        PipeWireSubprocessConfig, PipeWireSubprocessMic, VoiceMode,
+    };
+    use symbiosis_broker::{LiveBrokerOptions, run_live_broker};
+    use symbiosis_os::DesktopDriver;
+    use symbiosis_protocol::ApprovalProfile;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    fn decode_b64_bytes(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() * 3 / 4);
+        let mut buf = 0_u32;
+        let mut bits = 0_u32;
+        for b in s.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => u32::from(b - b'A'),
+                b'a'..=b'z' => u32::from(b - b'a' + 26),
+                b'0'..=b'9' => u32::from(b - b'0' + 52),
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => continue,
+            };
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    async fn http_req(port: u16, token: &str, method: &str, path: &str) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect ephemeral broker");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.expect("write req");
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.expect("read resp");
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|n| n.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned());
+        (status, body)
+    }
+
+    fn run_cmd_stdout(prog: &str, args: &[&str]) -> String {
+        Command::new(prog)
+            .args(args)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    // =========================================================================
+    // 1. REAL ACOUSTIC ECHO / SELF-BARGE-IN PROOF (Live USB DAC + C270 Mic + PipeWire WebRTC AEC3)
+    // =========================================================================
+    let default_sink_before = run_cmd_stdout("pactl", &["get-default-sink"]);
+    let default_source_before = run_cmd_stdout("pactl", &["get-default-source"]);
+    println!(
+        "LIVE_PROOF_1_AUDIO_BEFORE: sink={default_sink_before} source={default_source_before}"
+    );
+
+    let mut aec = PipeWireEchoCancelSession::try_start(PipeWireAecConfig::default())
+        .await
+        .expect("PipeWire WebRTC AEC3 must start cleanly on this host");
+    let aec_sink = aec.sink_name().to_owned();
+    let aec_source = aec.source_name().to_owned();
+    println!("LIVE_PROOF_1_AEC_STARTED: sink={aec_sink} source={aec_source}");
+
+    assert_eq!(
+        run_cmd_stdout("pactl", &["get-default-sink"]),
+        default_sink_before,
+        "PipeWire AEC must NEVER mutate global default sink"
+    );
+    assert_eq!(
+        run_cmd_stdout("pactl", &["get-default-source"]),
+        default_source_before,
+        "PipeWire AEC must NEVER mutate global default source"
+    );
+
+    // Loopback mock Gemini Live WS auditing every `realtimeInput.audio` PCM chunk sent by LiveVoiceController!
+    let ws_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback gemini ws");
+    let ws_addr = ws_listener.local_addr().expect("ws addr");
+    let sent_chunks = Arc::new(StdMutex::new(Vec::<(bool, f32)>::new()));
+    let playback_flag = Arc::new(AtomicBool::new(false));
+    let srv_chunks = Arc::clone(&sent_chunks);
+    let srv_pb = Arc::clone(&playback_flag);
+    let ws_task = tokio::spawn(async move {
+        let Ok((stream, _)) = ws_listener.accept().await else {
+            return;
+        };
+        let mut ws = accept_async(stream).await.expect("accept ws");
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(txt) = msg {
+                let val: serde_json::Value = serde_json::from_str(&txt).unwrap_or_default();
+                if val.get("setup").is_some() {
+                    let _ = ws
+                        .send(Message::Text(
+                            serde_json::json!({ "setupComplete": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                } else if let Some(b64) = val
+                    .pointer("/realtimeInput/audio/data")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let bytes = decode_b64_bytes(b64);
+                    let sum_sq: f64 = bytes
+                        .chunks_exact(2)
+                        .map(|c| {
+                            let x = f64::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0;
+                            x * x
+                        })
+                        .sum();
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    let rms = ((sum_sq / (bytes.len() / 2).max(1) as f64).sqrt()) as f32;
+                    srv_chunks
+                        .lock()
+                        .expect("lock")
+                        .push((srv_pb.load(Ordering::Acquire), rms));
+                }
+            }
+        }
+    });
+
+    let mut controller = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::GeminiLive,
+        trigger: ListeningTrigger::HandsFreeVad,
+        gemini_live: Some(
+            GeminiLiveConfig::new(format!("ws://{ws_addr}"), "models/gemini-4-live")
+                .with_automatic_activity_detection(true),
+        ),
+        ..LiveVoiceConfig::default()
+    });
+    controller.set_hardware_aec_active(true);
+    controller
+        .start_listening()
+        .await
+        .expect("start voice controller");
+
+    let speaker = AudioSpeaker::spawn_host();
+    speaker.set_target_sink(Some(aec_sink.clone()));
+
+    let mut mic_cfg = PipeWireSubprocessConfig::default();
+    mic_cfg.device.input_device_name = Some(aec_source.clone());
+    let mut mic = PipeWireSubprocessMic::new(mic_cfg);
+    mic.start().await.expect("start live AEC mic");
+
+    // Warm up AEC stream with 400 ms of live ambient room frames first.
+    for _ in 0..20 {
+        if let Ok(frame) = mic.next_frame().await {
+            let _ = controller
+                .process_frame_with_playback_state(&frame, None, false)
+                .await;
+        }
+    }
+
+    // Play 2.6 s of formant-rich human speech audio (24 kHz PCM16, -14 dBFS) out loud through
+    // the REAL USB speakers -> room air -> REAL Logitech C270 webcam mic -> PipeWire WebRTC AEC3!
+    let sr_out = 24_000_usize;
+    let speech_samples: Vec<i16> = (0..(sr_out * 26 / 10))
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / sr_out as f32;
+            let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 3.7 * t).sin();
+            let sig = 0.40 * (2.0 * std::f32::consts::PI * 190.0 * t).sin()
+                + 0.30 * (2.0 * std::f32::consts::PI * 620.0 * t).sin()
+                + 0.20 * (2.0 * std::f32::consts::PI * 1450.0 * t).sin()
+                + 0.10 * (2.0 * std::f32::consts::PI * 2400.0 * t).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            ((sig * env * 0.35 * 32767.0).clamp(-32767.0, 32767.0) as i16)
+        })
+        .collect();
+    for chunk in speech_samples.chunks(2400) {
+        let mut bytes = Vec::with_capacity(chunk.len() * 2);
+        for &s in chunk {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        speaker.play_pcm16(bytes, SAMPLE_RATE_24K);
+    }
+    speaker.finish_turn();
+
+    let mut playback_frames_seen = 0_u32;
+    let mut max_raw_aec_rms_during_pb = 0.0_f32;
+    let mut pb_started = false;
+    let pb_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < pb_deadline {
+        let frame = mic.next_frame().await.expect("live mic frame");
+        let pb_active = speaker.is_playback_active_with_tail_ms(400);
+        if pb_active {
+            pb_started = true;
+            playback_frames_seen += 1;
+            let f32s = frame.to_f32();
+            #[allow(clippy::cast_precision_loss)]
+            let rms = (f32s.iter().map(|s| s * s).sum::<f32>() / f32s.len().max(1) as f32).sqrt();
+            if rms > max_raw_aec_rms_during_pb {
+                max_raw_aec_rms_during_pb = rms;
+            }
+        }
+        playback_flag.store(pb_active, Ordering::Release);
+        let spk_ref = speaker.take_aec_reference_frame();
+        controller
+            .process_frame_with_playback_state(&frame, spk_ref.as_deref(), pb_active)
+            .await
+            .expect("process playback frame");
+        if pb_started && !pb_active {
+            break;
+        }
+    }
+
+    // Capture 500 ms of idle room frames after playback + tail finished to verify raw pass-through!
+    playback_flag.store(false, Ordering::Release);
+    for _ in 0..25 {
+        let frame = mic.next_frame().await.expect("idle live mic frame");
+        controller
+            .process_frame_with_playback_state(&frame, None, false)
+            .await
+            .expect("process idle frame");
+    }
+
+    let _ = mic.stop().await;
+    speaker.set_target_sink(None);
+    speaker.flush_and_stop();
+    controller.shutdown().await;
+    ws_task.abort();
+    aec.stop().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let chunks_snapshot = sent_chunks.lock().expect("lock").clone();
+    let leaked_echo_chunks = chunks_snapshot
+        .iter()
+        .filter(|&&(during_pb, rms)| during_pb && rms > 0.001)
+        .count();
+    let idle_chunks = chunks_snapshot
+        .iter()
+        .filter(|&&(during_pb, _)| !during_pb)
+        .count();
+    println!(
+        "LIVE_PROOF_1_ECHO_RESULT: playback_frames={playback_frames_seen} max_aec_mic_rms={max_raw_aec_rms_during_pb:.5} leaked_echo_chunks={leaked_echo_chunks} idle_chunks={idle_chunks}"
+    );
+    assert!(
+        playback_frames_seen >= 80,
+        "expected >=80 live frames during speaker playback, got {playback_frames_seen}"
+    );
+    assert_eq!(
+        leaked_echo_chunks, 0,
+        "ZERO self-echo audio chunks may leak into Gemini Live during speaker playback + 400ms tail!"
+    );
+    assert!(
+        idle_chunks >= 20,
+        "idle live mic capture must pass through cleanly after playback ends"
+    );
+
+    let sinks_after = run_cmd_stdout("pactl", &["list", "short", "sinks"]);
+    let sources_after = run_cmd_stdout("pactl", &["list", "short", "sources"]);
+    assert!(
+        !sinks_after.contains(&aec_sink),
+        "AEC sink must vanish after stop"
+    );
+    assert!(
+        !sources_after.contains(&aec_source),
+        "AEC source must vanish after stop"
+    );
+    assert_eq!(
+        run_cmd_stdout("pactl", &["get-default-sink"]),
+        default_sink_before
+    );
+    assert_eq!(
+        run_cmd_stdout("pactl", &["get-default-source"]),
+        default_source_before
+    );
+
+    // =========================================================================
+    // 4. LUHN REDACTOR PROOF (`call_<digits>` preserved, real card redacted)
+    // =========================================================================
+    let redactor_driver = symbiosis_os::FakeDesktop::default();
+    let redactor_runtime = Arc::new(BrokerRuntimeState::new(
+        ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+        &redactor_driver.capabilities(),
+        None,
+    ));
+    redactor_runtime.log_session(
+        "INFO",
+        "gemini_live.tool_call",
+        "id=call_4532015112830366 tool=open_url card=4532015112830366",
+    );
+    let logs = redactor_runtime.session_logs(20).entries;
+    let tc_log = logs
+        .iter()
+        .find(|e| e.stage == "gemini_live.tool_call")
+        .expect("gemini_live.tool_call log");
+    println!("LIVE_PROOF_4_REDACTOR: {}", tc_log.message);
+    assert!(
+        tc_log.message.contains("id=call_4532015112830366"),
+        "call_<digits> MUST NOT be redacted to call_[REDACTED_CARD]"
+    );
+    assert!(
+        tc_log.message.contains("card=[REDACTED_CARD]"),
+        "real standalone card number MUST still be redacted"
+    );
+
+    // =========================================================================
+    // 5. EPHEMERAL RELEASE BROKER SMOKE TEST ON PORT 47797 (port 47777 untouched!)
+    // =========================================================================
+    let temp_root =
+        std::env::temp_dir().join(format!("symbiosis-live-47797-{}", uuid::Uuid::new_v4()));
+    let token = "live-probe-47797-token".to_owned();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<u16>();
+    let opts = LiveBrokerOptions {
+        bind_port: 47797,
+        mode_override: None,
+        safety_profile_override: Some(ApprovalProfile::HandsFreeAuto),
+        bearer_token: Some(symbiosis_policy::SecretString::new(token.clone())),
+        config_dir: Some(temp_root.join("config")),
+        bridge_path: Some(temp_root.join("bridge.json")),
+        fake_desktop: false,
+        spawn_supervisor: false,
+    };
+    let broker_task = tokio::spawn(async move {
+        let mut tx = Some(ready_tx);
+        let _ = run_live_broker(opts, |info| {
+            if let Some(ch) = tx.take() {
+                let _ = ch.send(info.addr.port());
+            }
+        })
+        .await;
+    });
+    let port = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("broker 47797 ready")
+        .expect("port");
+    assert_eq!(port, 47797);
+    let (st_health, body_health) = http_req(port, &token, "GET", "/v1/health").await;
+    let (st_voice, body_voice) = http_req(port, &token, "GET", "/v1/voice/status").await;
+    assert_eq!(st_health, 200);
+    assert_eq!(st_voice, 200);
+    println!("LIVE_PROOF_5_BROKER_47797: health={body_health} voice={body_voice}");
+
+    broker_task.abort();
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[tokio::test]
+#[ignore = "live unlocked Hyprland dual-monitor focus, cross-monitor click_target, and open_url verification"]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+async fn verify_live_hyprland_focus_multimonitor_open_url() {
+    use async_trait::async_trait;
+    use std::collections::HashSet;
+    use std::process::Command;
+    use std::sync::Mutex as StdMutex;
+    use std::time::{Duration, Instant};
+    use symbiosis_api::{BrokerRuntimeState, UpdateSafetyRequest};
+    use symbiosis_broker::{
+        DesktopToolExecutor, DesktopToolStatus, capture_desktop_observation,
+        extract_jpeg_dimensions, select_target_window_across_monitors,
+    };
+    use symbiosis_os::{DesktopDriver, create_native_driver};
+    use symbiosis_policy::SafetyGate;
+    use symbiosis_protocol::{Action, ActionKind, ApprovalProfile, Origin, TargetRef};
+    use symbiosis_providers::{
+        GrounderError, GuiGrounder, GuiGroundingRequest, GuiGroundingResult,
+    };
+
+    fn run_cmd_stdout(prog: &str, args: &[&str]) -> String {
+        Command::new(prog)
+            .args(args)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn hypr_active_class_and_mon() -> (String, String, i64, String) {
+        let raw = run_cmd_stdout("hyprctl", &["activewindow", "-j"]);
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        (
+            v["address"].as_str().unwrap_or("").to_owned(),
+            v["class"].as_str().unwrap_or("").to_owned(),
+            v["monitor"].as_i64().unwrap_or(-1),
+            v["title"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+
+    fn hypr_client_addresses() -> HashSet<String> {
+        let raw = run_cmd_stdout("hyprctl", &["clients", "-j"]);
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+        arr.into_iter()
+            .filter_map(|c| c["address"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn hypr_find_class_addr(needle: &str, exclude: &HashSet<String>) -> Option<String> {
+        let raw = run_cmd_stdout("hyprctl", &["clients", "-j"]);
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+        let needle_l = needle.to_ascii_lowercase();
+        arr.into_iter().find_map(|c| {
+            let addr = c["address"].as_str()?.to_owned();
+            if exclude.contains(&addr) {
+                return None;
+            }
+            let cls = c["class"].as_str().unwrap_or("").to_ascii_lowercase();
+            cls.contains(&needle_l).then_some(addr)
+        })
+    }
+
+    fn hypr_focus_addr(addr: &str) {
+        let _ = Command::new("hyprctl")
+            .args([
+                "dispatch",
+                &format!("hl.dsp.focus({{window=\"address:{addr}\"}})"),
+            ])
+            .output();
+    }
+
+    fn hypr_focus_mon_ws(mon: &str, ws: &str) {
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", &format!("hl.dsp.focus({{monitor=\"{mon}\"}})")])
+            .output();
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", &format!("hl.dsp.focus({{workspace=\"{ws}\"}})")])
+            .output();
+    }
+
+    fn hypr_close_addr(addr: &str) {
+        let _ = Command::new("hyprctl")
+            .args([
+                "dispatch",
+                &format!("hl.dsp.window.close({{window=\"address:{addr}\"}})"),
+            ])
+            .output();
+    }
+
+    struct HyprCleanupGuard {
+        original_addr: String,
+        baseline_addrs: HashSet<String>,
+        spawned_pids: Vec<u32>,
+    }
+
+    impl Drop for HyprCleanupGuard {
+        fn drop(&mut self) {
+            let now = hypr_client_addresses();
+            for addr in now.difference(&self.baseline_addrs) {
+                hypr_close_addr(addr);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            for pid in &self.spawned_pids {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
+            if !self.original_addr.is_empty() {
+                hypr_focus_addr(&self.original_addr);
+            }
+        }
+    }
+
+    let monitors_raw = run_cmd_stdout("hyprctl", &["monitors", "-j"]);
+    assert!(
+        !monitors_raw.contains("\"LOCK\""),
+        "Hyprland desktop session is currently screen-locked (ext-session-lock-v1); unlock desktop to run live focus & cross-monitor capture verification"
+    );
+
+    // =========================================================================
+    // 2 & 3. LIVE CROSS-MONITOR FOCUS, THUNDERBIRD CTRL+N, CROSS-MONITOR CLICK_TARGET & OPEN_URL
+    // =========================================================================
+    let (orig_addr, orig_cls, _, _) = hypr_active_class_and_mon();
+    let baseline_addrs = hypr_client_addresses();
+    println!("LIVE_PROOF_2_BASELINE: active={orig_addr} ({orig_cls})");
+
+    let mut cleanup = HyprCleanupGuard {
+        original_addr: orig_addr.clone(),
+        baseline_addrs: baseline_addrs.clone(),
+        spawned_pids: Vec::new(),
+    };
+
+    // Spawn temporary `foot` and `brave` on HDMI-A-1 (mon=0, ws=1), and `thunderbird` on DP-1 (mon=1, ws=11).
+    hypr_focus_mon_ws("HDMI-A-1", "1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    if let Ok(ch) = Command::new("foot")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        cleanup.spawned_pids.push(ch.id());
+    }
+    let _ = Command::new("brave")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    let mut foot_addr = None;
+    let mut brave_addr = None;
+    let deadline_hm = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline_hm && (foot_addr.is_none() || brave_addr.is_none()) {
+        if foot_addr.is_none() {
+            foot_addr = hypr_find_class_addr("foot", &baseline_addrs);
+        }
+        if brave_addr.is_none() {
+            brave_addr = hypr_find_class_addr("brave", &baseline_addrs);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let foot_addr = foot_addr.expect("temporary foot window must open on HDMI-A-1");
+    let brave_addr = brave_addr.expect("temporary brave window must open on HDMI-A-1");
+
+    // Open Thunderbird on DP-1 (mon=1, ws=11).
+    hypr_focus_mon_ws("DP-1", "11");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    if let Ok(ch) = Command::new("thunderbird")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        cleanup.spawned_pids.push(ch.id());
+    }
+    let mut tb_addr = None;
+    let deadline_tb = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline_tb && tb_addr.is_none() {
+        tb_addr = hypr_find_class_addr("thunderbird", &baseline_addrs);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let tb_addr = tb_addr.expect("temporary thunderbird window must open on DP-1");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let driver = Arc::new(create_native_driver().expect("native Wayland driver"));
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+        &driver.capabilities(),
+        None,
+    ));
+    let _ = runtime.update_safety(UpdateSafetyRequest {
+        mode: Some(ApprovalProfile::HandsFreeAuto),
+        ..UpdateSafetyRequest::default()
+    });
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // Proof 2a: Focus `foot` on mon=0, then call `launch_or_focus_app("Thunderbird")` -> MUST focus Thunderbird on mon=1!
+    hypr_focus_addr(&foot_addr);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, pre_cls, pre_mon, _) = hypr_active_class_and_mon();
+    assert_eq!(pre_cls, "foot", "precondition: foot focused on mon 0");
+    assert_eq!(pre_mon, 0);
+    driver.reset_preemption_baseline();
+
+    let tb_focus = executor
+        .execute_tool_call(
+            "call_4532015112830366",
+            "launch_or_focus_app",
+            &serde_json::json!({ "app_name": "Thunderbird" }),
+        )
+        .await;
+    let (_, post_tb_cls, post_tb_mon, post_tb_title) = hypr_active_class_and_mon();
+    println!(
+        "LIVE_PROOF_2A_THUNDERBIRD_FOCUS: status={:?} active={post_tb_cls} mon={post_tb_mon} title={post_tb_title:?} latency_ms={}",
+        tb_focus.status, tb_focus.latency_ms
+    );
+    assert_eq!(tb_focus.status, DesktopToolStatus::Executed);
+    assert!(
+        post_tb_cls.to_ascii_lowercase().contains("thunderbird"),
+        "expected Thunderbird focused on mon=1, got {post_tb_cls}"
+    );
+    assert_eq!(post_tb_mon, 1);
+    assert!(
+        driver.poll_preemption().await.is_none(),
+        "focus cursor warp must NOT trigger false PhysicalMouseTakeover preemption"
+    );
+
+    // Proof 2b: Verify KeyChord(Ctrl+N) on newly-focused Thunderbird is Allowed (NOT blocked as terminal!),
+    // while ActionKind::Send remains gated!
+    let tb_compose_action = Action {
+        id: "live-tb-compose".to_owned(),
+        kind: ActionKind::KeyChord,
+        target: Some(TargetRef {
+            window_id: format!("hypr:{tb_addr}"),
+            app_name: post_tb_cls.clone(),
+            domain: None,
+            control_id: None,
+            label: Some("Ctrl+N".to_owned()),
+            bounds: None,
+            is_password_field: false,
+        }),
+        payload: Some("Ctrl+N".to_owned()),
+        origin: Origin::Model,
+        semantic_tags: vec!["live_tool".to_owned(), "press_keys".to_owned()],
+    };
+    let compose_verdict =
+        SafetyGate::new().evaluate_with_config(&tb_compose_action, &runtime.safety().safety);
+    assert!(
+        !compose_verdict.is_blocked() && !compose_verdict.requires_human_approval,
+        "Ctrl+N in focused Thunderbird MUST be Allowed in HandsFreeAuto, got {compose_verdict:?}"
+    );
+    let tb_send_action = Action {
+        id: "live-tb-send".to_owned(),
+        kind: ActionKind::Send,
+        target: Some(TargetRef {
+            window_id: format!("hypr:{tb_addr}"),
+            app_name: post_tb_cls.clone(),
+            domain: None,
+            control_id: None,
+            label: Some("Send".to_owned()),
+            bounds: None,
+            is_password_field: false,
+        }),
+        payload: None,
+        origin: Origin::Model,
+        semantic_tags: vec!["live_tool".to_owned(), "send".to_owned()],
+    };
+    let send_verdict =
+        SafetyGate::new().evaluate_with_config(&tb_send_action, &runtime.safety().safety);
+    assert!(
+        send_verdict.requires_human_approval,
+        "Sending email MUST remain approval-gated"
+    );
+
+    // Proof 2c: Refocus `foot` on mon=0, then call `launch_or_focus_app("Brave")` -> MUST focus Brave on mon=0!
+    hypr_focus_addr(&foot_addr);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(hypr_active_class_and_mon().1, "foot");
+    driver.reset_preemption_baseline();
+
+    let brave_focus = executor
+        .execute_tool_call(
+            "call_4532015112830367",
+            "launch_or_focus_app",
+            &serde_json::json!({ "app_name": "Brave" }),
+        )
+        .await;
+    let (_, post_br_cls, post_br_mon, post_br_title) = hypr_active_class_and_mon();
+    println!(
+        "LIVE_PROOF_2C_BRAVE_FOCUS: status={:?} active={post_br_cls} mon={post_br_mon} title={post_br_title:?} latency_ms={}",
+        brave_focus.status, brave_focus.latency_ms
+    );
+    assert_eq!(brave_focus.status, DesktopToolStatus::Executed);
+    assert!(
+        post_br_cls.to_ascii_lowercase().contains("brave"),
+        "expected brave-browser focused on mon=0, got {post_br_cls} (addr={brave_addr})"
+    );
+    assert_eq!(post_br_mon, 0);
+
+    // Proof 3a: Focus `orca-ide` on DP-1 (mon=1), verify targeting Brave on HDMI-A-1 (mon=0)
+    // captures HDMI-A-1 (NOT DP-1 / orca-ide!)!
+    hypr_focus_addr(&orig_addr);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let dp1_obs = capture_desktop_observation(driver.as_ref(), false)
+        .await
+        .expect("live DP-1 observation");
+    assert_eq!(dp1_obs.monitor_name.as_deref(), Some("DP-1"));
+    assert_eq!(dp1_obs.monitor_bounds.x, 1920);
+    let brave_crop = select_target_window_across_monitors("URL bar in Brave", &dp1_obs)
+        .expect("must find brave-browser on HDMI-A-1 from DP-1 observation");
+    assert!(brave_crop.cross_monitor);
+    assert_eq!(brave_crop.monitor_name.as_deref(), Some("HDMI-A-1"));
+    assert!(
+        brave_crop.bounds.x < 1920,
+        "Brave bounds must be on HDMI-A-1 (<1920), got {:?}",
+        brave_crop.bounds
+    );
+
+    struct LiveCrossMonRecorder {
+        seen_origin: StdMutex<Option<(i32, i32, u32, u32)>>,
+        seen_jpeg_dims: StdMutex<Option<(u32, u32)>>,
+    }
+
+    #[async_trait]
+    impl GuiGrounder for LiveCrossMonRecorder {
+        fn backend_name(&self) -> &'static str {
+            "live_cross_mon_recorder"
+        }
+
+        async fn ground(
+            &self,
+            req: &GuiGroundingRequest<'_>,
+        ) -> Result<GuiGroundingResult, GrounderError> {
+            *self.seen_origin.lock().expect("lock") = Some((
+                req.monitor_origin_x,
+                req.monitor_origin_y,
+                req.monitor_width,
+                req.monitor_height,
+            ));
+            *self.seen_jpeg_dims.lock().expect("lock") = extract_jpeg_dimensions(req.jpeg_frame);
+            Ok(GuiGroundingResult {
+                x: req.monitor_origin_x + 200,
+                y: req.monitor_origin_y + 60,
+                normalized_x: 500,
+                normalized_y: 100,
+                confidence: 0.99,
+                backend: "live_cross_mon_recorder".to_owned(),
+                latency_ms: 10.0,
+            })
+        }
+    }
+
+    let rec = Arc::new(LiveCrossMonRecorder {
+        seen_origin: StdMutex::new(None),
+        seen_jpeg_dims: StdMutex::new(None),
+    });
+    executor.set_grounder(Some(rec.clone()));
+    let grounded = executor
+        .ground_target_on_observation("URL bar in Brave", &dp1_obs)
+        .await
+        .expect("cross-monitor grounding on live Hyprland must succeed");
+    let seen_origin = *rec.seen_origin.lock().expect("lock");
+    let seen_dims = *rec.seen_jpeg_dims.lock().expect("lock");
+    println!(
+        "LIVE_PROOF_3A_CROSS_MON_GROUND: seen_origin={seen_origin:?} seen_jpeg_dims={seen_dims:?} grounded_px=({}, {})",
+        grounded.x, grounded.y
+    );
+    assert!(
+        seen_dims.is_some(),
+        "cross-monitor HDMI-A-1 JPEG must be valid"
+    );
+    assert!(
+        seen_origin.is_some_and(|(ox, _, _, _)| ox < 1920),
+        "grounder MUST receive HDMI-A-1 origin (<1920), NOT DP-1 (1920)"
+    );
+    assert!(
+        grounded.x < 1920,
+        "grounded click pixel MUST be on HDMI-A-1 (<1920), got {}",
+        grounded.x
+    );
+
+    // Proof 3b: Live `open_url` while Brave is on HDMI-A-1 (testing Brave Profile Picker honesty + HDMI-A-1 frame!)
+    driver.reset_preemption_baseline();
+    let open_url_res = executor
+        .execute_tool_call(
+            "call_4532015112830368",
+            "open_url",
+            &serde_json::json!({ "url": "https://www.ubereats.com", "browser": "Brave" }),
+        )
+        .await;
+    println!(
+        "LIVE_PROOF_3B_OPEN_URL: status={:?} resp_status={} window_title={} monitor={} has_ws_jpeg={}",
+        open_url_res.status,
+        open_url_res.response_json["status"],
+        open_url_res.response_json["window_title"],
+        open_url_res.response_json["monitor_name"],
+        open_url_res.post_live_stream_jpeg.is_some(),
+    );
+    assert_eq!(
+        open_url_res.response_json["monitor_name"],
+        serde_json::json!("HDMI-A-1")
+    );
+    assert!(
+        open_url_res.post_live_stream_jpeg.is_some(),
+        "open_url MUST attach fresh HDMI-A-1 frame for Gemini Live"
+    );
+    if post_br_title.trim().eq_ignore_ascii_case("brave") {
+        assert_eq!(
+            open_url_res.response_json["status"],
+            serde_json::json!("profile_picker_blocking"),
+            "Brave Profile Picker MUST be surfaced honestly as profile_picker_blocking!"
+        );
+        assert_eq!(open_url_res.response_json["ok"], serde_json::json!(false));
+    }
+
+    // Explicitly clean up temporary Hyprland windows and restore `orca-ide`.
+    drop(cleanup);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (restored_addr, restored_cls, _, _) = hypr_active_class_and_mon();
+    println!("LIVE_PROOF_CLEANUP: restored_active={restored_addr} ({restored_cls})");
+}

@@ -192,6 +192,8 @@ async fn dual_monitor_normalized_click_respects_monitor_origin_and_hidpi_scale()
                 height: 1390,
             },
             focused: false,
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_bounds: Some(dp1),
         },
         VisibleWindowBounds {
             app_name: "org.mozilla.Thunderbird".to_owned(),
@@ -203,6 +205,8 @@ async fn dual_monitor_normalized_click_respects_monitor_origin_and_hidpi_scale()
                 height: 1390,
             },
             focused: true,
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_bounds: Some(dp1),
         },
     ]);
     let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
@@ -1353,4 +1357,453 @@ async fn separate_resolution_compact_live_stream_vs_full_1920px_grounder_jpeg() 
         ws_w <= 1024,
         "Gemini Live WS post-action frame must stay compact <= 1024px, got {ws_w}"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+async fn cross_monitor_click_target_captures_target_monitor_not_active_monitor() {
+    use async_trait::async_trait;
+    use symbiosis_broker::select_target_window_across_monitors;
+    use symbiosis_os::encode_rgb_to_jpeg_scaled;
+    use symbiosis_providers::{
+        GrounderError, GuiGrounder, GuiGroundingRequest, GuiGroundingResult,
+    };
+
+    let hdmi = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let dp1 = Rect {
+        x: 1920,
+        y: 0,
+        width: 3440,
+        height: 1440,
+    };
+    let brave_rect = Rect {
+        x: 967,
+        y: 38,
+        width: 941,
+        height: 1030,
+    };
+
+    let hdmi_jpeg =
+        encode_rgb_to_jpeg_scaled(&vec![40u8; 941 * 1030 * 3], 941, 1030, 941, 80).expect("hdmi");
+    let dp1_jpeg =
+        encode_rgb_to_jpeg_scaled(&vec![200u8; 1920 * 804 * 3], 1920, 804, 1920, 75).expect("dp1");
+
+    let driver = Arc::new(FakeDesktop::new("hypr:0xdef", "orca-ide"));
+    driver.set_active_window_title("Orca IDE");
+    driver.set_monitor_name(Some("DP-1".to_owned()));
+    driver.set_monitor_bounds(dp1);
+    driver.set_masked_jpeg(Some(dp1_jpeg));
+    driver.set_monitor_region_jpeg("HDMI-A-1", hdmi_jpeg.clone());
+    // Active monitor DP-1 has orca-ide; HDMI-A-1 has brave-browser!
+    driver.set_visible_windows(vec![VisibleWindowBounds {
+        app_name: "orca-ide".to_owned(),
+        title: "Orca IDE".to_owned(),
+        bounds: Rect {
+            x: 1932,
+            y: 38,
+            width: 1701,
+            height: 1390,
+        },
+        focused: true,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_bounds: Some(dp1),
+    }]);
+    driver.set_all_visible_windows(vec![
+        VisibleWindowBounds {
+            app_name: "brave-browser".to_owned(),
+            title: "Uber Eats - Brave".to_owned(),
+            bounds: brave_rect,
+            focused: false,
+            monitor_name: Some("HDMI-A-1".to_owned()),
+            monitor_bounds: Some(hdmi),
+        },
+        VisibleWindowBounds {
+            app_name: "orca-ide".to_owned(),
+            title: "Orca IDE".to_owned(),
+            bounds: Rect {
+                x: 1932,
+                y: 38,
+                width: 1701,
+                height: 1390,
+            },
+            focused: true,
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_bounds: Some(dp1),
+        },
+    ]);
+    // Put a decoy A11y control on DP-1 ("URL bar") to prove cross-monitor targeting NEVER steals
+    // an A11y node from the wrong monitor!
+    driver.set_controls(vec![ControlNode {
+        id: "orca-decoy".to_owned(),
+        window_id: "hypr:0xdef".to_owned(),
+        role: ControlRole::TextField,
+        label: "URL bar in Brave".to_owned(),
+        bounds: Rect {
+            x: 2700,
+            y: 70,
+            width: 200,
+            height: 32,
+        },
+        enabled: true,
+        focused: true,
+        is_password: false,
+    }]);
+
+    struct CrossMonitorGrounder {
+        seen_origin: std::sync::Mutex<Option<(i32, i32, u32, u32)>>,
+        seen_a11y_count: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl GuiGrounder for CrossMonitorGrounder {
+        fn backend_name(&self) -> &'static str {
+            "cross_mon_mock"
+        }
+
+        async fn ground(
+            &self,
+            req: &GuiGroundingRequest<'_>,
+        ) -> Result<GuiGroundingResult, GrounderError> {
+            *self.seen_origin.lock().expect("lock") = Some((
+                req.monitor_origin_x,
+                req.monitor_origin_y,
+                req.monitor_width,
+                req.monitor_height,
+            ));
+            *self.seen_a11y_count.lock().expect("lock") = req.a11y_candidates.len();
+            // Return URL bar coordinates inside Brave's crop on HDMI-A-1!
+            Ok(GuiGroundingResult {
+                x: req.monitor_origin_x + 320,
+                y: req.monitor_origin_y + 52,
+                normalized_x: 670,
+                normalized_y: 83,
+                confidence: 0.97,
+                backend: "cross_mon_mock".to_owned(),
+                latency_ms: 48.0,
+            })
+        }
+    }
+
+    let obs = symbiosis_broker::capture_desktop_observation(driver.as_ref(), false)
+        .await
+        .expect("obs");
+    let crop = select_target_window_across_monitors("URL bar in Brave", &obs)
+        .expect("must select Brave on HDMI-A-1");
+    assert!(crop.cross_monitor);
+    assert_eq!(crop.monitor_name.as_deref(), Some("HDMI-A-1"));
+    assert_eq!(crop.bounds, brave_rect);
+
+    let grounder = Arc::new(CrossMonitorGrounder {
+        seen_origin: std::sync::Mutex::new(None),
+        seen_a11y_count: std::sync::Mutex::new(99),
+    });
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime))
+        .with_grounder(grounder.clone());
+
+    let res = executor
+        .execute_tool_call(
+            "call-cross-mon-brave",
+            "click_target",
+            &json!({ "target": "URL bar in Brave" }),
+        )
+        .await;
+    assert_eq!(res.status, DesktopToolStatus::Executed);
+
+    // Must have captured HDMI-A-1 Brave region (NOT DP-1!), passed 0 stale DP-1 A11y hints,
+    // and clicked inside Brave on HDMI-A-1 (x = 967 + 320 = 1287 < 1920), NOT inside orca-ide!
+    let captured_regions = driver.captured_monitor_regions();
+    assert_eq!(captured_regions.len(), 1);
+    assert_eq!(captured_regions[0].0.as_deref(), Some("HDMI-A-1"));
+    assert_eq!(captured_regions[0].1, brave_rect);
+    assert_eq!(*grounder.seen_a11y_count.lock().expect("lock"), 0);
+    assert_eq!(
+        *grounder.seen_origin.lock().expect("lock"),
+        Some((967, 38, 941, 1030))
+    );
+    assert_eq!(driver.cursor(), Point { x: 1287, y: 90 });
+    assert!(
+        driver.cursor().x < 1920,
+        "click MUST land on HDMI-A-1 (Brave), never on DP-1 (orca-ide)"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn launch_or_focus_app_verifies_focus_halts_batch_before_terminal_and_allows_thunderbird_compose()
+ {
+    use symbiosis_broker::active_window_matches_app_name;
+
+    // Terminal window titled "thunderbird" MUST NOT falsely match Thunderbird!
+    assert!(!active_window_matches_app_name(
+        "foot",
+        "sebastian@host: thunderbird",
+        "Thunderbird"
+    ));
+    assert!(active_window_matches_app_name(
+        "org.mozilla.Thunderbird",
+        "Inbox - Mozilla Thunderbird",
+        "Thunderbird"
+    ));
+    assert!(active_window_matches_app_name(
+        "brave-browser",
+        "Brave",
+        "Brave"
+    ));
+
+    let hdmi = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let dp1 = Rect {
+        x: 1920,
+        y: 0,
+        width: 3440,
+        height: 1440,
+    };
+
+    // 1. Stuck focus on `foot` terminal: `batch_actions([launch_or_focus_app("Thunderbird"), press_keys(Ctrl+N)])`
+    //    MUST fail honestly at step 0 (`focus_failed`) and NEVER run `Ctrl+N` into `foot` or raise
+    //    a false terminal safety approval prompt!
+    let stuck_driver = Arc::new(FakeDesktop::new("hypr:0xfoot", "foot"));
+    stuck_driver.set_monitor_name(Some("HDMI-A-1".to_owned()));
+    stuck_driver.set_monitor_bounds(hdmi);
+    stuck_driver.set_simulate_focus_failure(true);
+    let stuck_runtime = make_test_runtime(&stuck_driver, ApprovalProfile::HandsFreeAuto);
+    let stuck_exec =
+        DesktopToolExecutor::new(Arc::clone(&stuck_driver), Arc::clone(&stuck_runtime));
+
+    let stuck_res = stuck_exec
+        .execute_tool_call(
+            "call-stuck-tb",
+            "batch_actions",
+            &json!({
+                "steps": [
+                    { "tool": "launch_or_focus_app", "app_name": "Thunderbird" },
+                    { "tool": "press_keys", "keys": ["Control", "n"] }
+                ]
+            }),
+        )
+        .await;
+    assert!(
+        matches!(stuck_res.status, DesktopToolStatus::Failed { .. }),
+        "stuck focus MUST return Failed (focus_failed), NOT AwaitingApproval on foot; got {:?}",
+        stuck_res.status
+    );
+    assert_eq!(stuck_res.response_json["status"], json!("focus_failed"));
+    assert_eq!(stuck_res.response_json["stopped_at_step"], json!(0));
+    assert_eq!(
+        stuck_driver.executed_actions().len(),
+        1,
+        "chained Ctrl+N MUST NOT execute into foot after focus failure"
+    );
+
+    // 2. Working cross-monitor focus (`foot` on HDMI-A-1 -> `org.mozilla.Thunderbird` on DP-1):
+    //    `Ctrl+N` to open a new email compose window MUST execute cleanly in HandsFreeAuto with
+    //    ZERO false terminal safety block, while clicking "Send" STILL requires approval!
+    let ok_driver = Arc::new(FakeDesktop::new("hypr:0xfoot", "foot"));
+    ok_driver.set_monitor_name(Some("HDMI-A-1".to_owned()));
+    ok_driver.set_monitor_bounds(hdmi);
+    ok_driver.set_all_visible_windows(vec![
+        VisibleWindowBounds {
+            app_name: "foot".to_owned(),
+            title: "foot".to_owned(),
+            bounds: Rect {
+                x: 12,
+                y: 38,
+                width: 941,
+                height: 1030,
+            },
+            focused: true,
+            monitor_name: Some("HDMI-A-1".to_owned()),
+            monitor_bounds: Some(hdmi),
+        },
+        VisibleWindowBounds {
+            app_name: "org.mozilla.Thunderbird".to_owned(),
+            title: "Inbox - Mozilla Thunderbird".to_owned(),
+            bounds: Rect {
+                x: 4502,
+                y: 38,
+                width: 846,
+                height: 1390,
+            },
+            focused: false,
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_bounds: Some(dp1),
+        },
+    ]);
+    let ok_runtime = make_test_runtime(&ok_driver, ApprovalProfile::HandsFreeAuto);
+    let ok_exec = DesktopToolExecutor::new(Arc::clone(&ok_driver), Arc::clone(&ok_runtime));
+
+    let compose_res = ok_exec
+        .execute_tool_call(
+            "call-tb-compose",
+            "batch_actions",
+            &json!({
+                "steps": [
+                    { "tool": "launch_or_focus_app", "app_name": "Thunderbird" },
+                    { "tool": "press_keys", "keys": ["Control", "n"] }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        compose_res.status,
+        DesktopToolStatus::Executed,
+        "Thunderbird compose Ctrl+N MUST be Allowed once Thunderbird is focused: {:?}",
+        compose_res.response_json
+    );
+    assert_eq!(
+        compose_res.response_json["active_window"],
+        json!("org.mozilla.Thunderbird")
+    );
+    let executed = ok_driver.executed_actions();
+    assert_eq!(executed.len(), 2);
+    assert_eq!(executed[0].kind, ActionKind::LaunchApp);
+    assert_eq!(executed[1].kind, ActionKind::KeyChord);
+    assert_eq!(executed[1].payload.as_deref(), Some("Ctrl+N"));
+
+    // Actually clicking "Send" in Thunderbird MUST still require human confirmation!
+    let send_res = ok_exec
+        .execute_tool_call(
+            "call-tb-send",
+            "click",
+            &json!({ "x": 200, "y": 150, "target_label": "Send" }),
+        )
+        .await;
+    assert!(matches!(
+        send_res.status,
+        DesktopToolStatus::AwaitingApproval { .. }
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn open_url_detects_brave_profile_picker_honestly_and_succeeds_on_tabbed_brave() {
+    use symbiosis_broker::detect_browser_profile_picker;
+    use symbiosis_os::encode_rgb_to_jpeg_scaled;
+
+    assert!(detect_browser_profile_picker("brave-browser", "Brave", &[]).is_some());
+    assert!(detect_browser_profile_picker("brave-browser", "Uber Eats - Brave", &[]).is_none());
+
+    let hdmi = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let dp1 = Rect {
+        x: 1920,
+        y: 0,
+        width: 3440,
+        height: 1440,
+    };
+    let picker_jpeg =
+        encode_rgb_to_jpeg_scaled(&vec![77u8; 640 * 360 * 3], 640, 360, 640, 65).expect("jpeg");
+
+    // 1. Brave stuck on Profile Picker (`title="Brave"`) on HDMI-A-1 while user is on DP-1:
+    //    `open_url` MUST focus Brave, detect the picker, NEVER send Ctrl+T / TypeText,
+    //    return `status="profile_picker_blocking"`, AND attach the fresh HDMI-A-1 JPEG!
+    let picker_driver = Arc::new(FakeDesktop::new("hypr:0xorca", "orca-ide"));
+    picker_driver.set_monitor_name(Some("DP-1".to_owned()));
+    picker_driver.set_monitor_bounds(dp1);
+    picker_driver.set_live_stream_jpeg(Some(picker_jpeg.clone()));
+    picker_driver.set_masked_jpeg(Some(picker_jpeg.clone()));
+    picker_driver.set_all_visible_windows(vec![VisibleWindowBounds {
+        app_name: "brave-browser".to_owned(),
+        title: "Brave".to_owned(),
+        bounds: Rect {
+            x: 967,
+            y: 38,
+            width: 941,
+            height: 1030,
+        },
+        focused: false,
+        monitor_name: Some("HDMI-A-1".to_owned()),
+        monitor_bounds: Some(hdmi),
+    }]);
+    let picker_runtime = make_test_runtime(&picker_driver, ApprovalProfile::HandsFreeAuto);
+    let picker_exec =
+        DesktopToolExecutor::new(Arc::clone(&picker_driver), Arc::clone(&picker_runtime));
+
+    let picker_res = picker_exec
+        .execute_tool_call(
+            "call-ubereats-picker",
+            "open_url",
+            &json!({ "url": "https://www.ubereats.com", "browser": "Brave" }),
+        )
+        .await;
+    assert!(matches!(
+        picker_res.status,
+        DesktopToolStatus::Failed { .. }
+    ));
+    assert_eq!(
+        picker_res.response_json["status"],
+        json!("profile_picker_blocking")
+    );
+    assert_eq!(picker_res.response_json["ok"], json!(false));
+    assert_eq!(picker_res.response_json["window_title"], json!("Brave"));
+    assert_eq!(picker_res.response_json["monitor_name"], json!("HDMI-A-1"));
+    assert!(
+        picker_res.post_live_stream_jpeg.is_some(),
+        "MUST send fresh HDMI-A-1 screenshot to Gemini Live so it sees the profile picker"
+    );
+    // Only LaunchApp ran; Ctrl+T, TypeText, and Enter MUST NOT run into the Profile Picker!
+    let picker_actions = picker_driver.executed_actions();
+    assert_eq!(picker_actions.len(), 1);
+    assert_eq!(picker_actions[0].kind, ActionKind::LaunchApp);
+
+    // 2. Normal tabbed Brave window (`title="New Tab - Brave"`):
+    //    `open_url` MUST focus Brave, open a new tab, type the URL, and press Enter cleanly!
+    let ok_driver = Arc::new(FakeDesktop::new("hypr:0xorca", "orca-ide"));
+    ok_driver.set_monitor_name(Some("DP-1".to_owned()));
+    ok_driver.set_monitor_bounds(dp1);
+    ok_driver.set_live_stream_jpeg(Some(picker_jpeg));
+    ok_driver.set_all_visible_windows(vec![VisibleWindowBounds {
+        app_name: "brave-browser".to_owned(),
+        title: "New Tab - Brave".to_owned(),
+        bounds: Rect {
+            x: 967,
+            y: 38,
+            width: 941,
+            height: 1030,
+        },
+        focused: false,
+        monitor_name: Some("HDMI-A-1".to_owned()),
+        monitor_bounds: Some(hdmi),
+    }]);
+    let ok_runtime = make_test_runtime(&ok_driver, ApprovalProfile::HandsFreeAuto);
+    let ok_exec = DesktopToolExecutor::new(Arc::clone(&ok_driver), Arc::clone(&ok_runtime));
+
+    let ok_res = ok_exec
+        .execute_tool_call(
+            "call-ubereats-ok",
+            "open_url",
+            &json!({ "url": "https://www.ubereats.com", "browser": "Brave" }),
+        )
+        .await;
+    assert_eq!(ok_res.status, DesktopToolStatus::Executed);
+    assert_eq!(ok_res.response_json["ok"], json!(true));
+    assert_eq!(
+        ok_res.response_json["window_title"],
+        json!("New Tab - Brave")
+    );
+    let ok_actions = ok_driver.executed_actions();
+    assert_eq!(ok_actions.len(), 4);
+    assert_eq!(ok_actions[0].kind, ActionKind::LaunchApp);
+    assert_eq!(ok_actions[1].kind, ActionKind::KeyChord);
+    assert_eq!(ok_actions[2].kind, ActionKind::TypeText);
+    assert_eq!(
+        ok_actions[2].payload.as_deref(),
+        Some("https://www.ubereats.com")
+    );
+    assert_eq!(ok_actions[3].kind, ActionKind::KeyChord);
+    assert_eq!(ok_actions[3].payload.as_deref(), Some("Enter"));
 }

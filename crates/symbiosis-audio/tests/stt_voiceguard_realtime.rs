@@ -1048,12 +1048,18 @@ fn gemini_live_non_blocking_thinking_budget_fast_vad_and_scheduling_payload() {
         Some(&json!(false))
     );
     assert_eq!(
+        setup.pointer(
+            "/setup/realtimeInputConfig/automaticActivityDetection/startOfSpeechSensitivity"
+        ),
+        Some(&json!("START_SENSITIVITY_LOW"))
+    );
+    assert_eq!(
         setup.pointer("/setup/realtimeInputConfig/automaticActivityDetection/silenceDurationMs"),
-        Some(&json!(280))
+        Some(&json!(450))
     );
     assert_eq!(
         setup.pointer("/setup/realtimeInputConfig/automaticActivityDetection/prefixPaddingMs"),
-        Some(&json!(120))
+        Some(&json!(160))
     );
     assert_eq!(
         setup.pointer("/setup/contextWindowCompression/slidingWindow"),

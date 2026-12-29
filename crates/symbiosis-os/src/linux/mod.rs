@@ -222,6 +222,25 @@ impl CaptureDriver for LinuxDesktopDriver {
             }
         }
     }
+
+    async fn capture_monitor_region_jpeg(
+        &self,
+        monitor_name: Option<&str>,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        match self {
+            Self::Wayland(d) => {
+                d.capture_monitor_region_jpeg(monitor_name, region, max_width, quality)
+                    .await
+            }
+            Self::X11(d) => {
+                d.capture_monitor_region_jpeg(monitor_name, region, max_width, quality)
+                    .await
+            }
+        }
+    }
 }
 
 #[async_trait]
