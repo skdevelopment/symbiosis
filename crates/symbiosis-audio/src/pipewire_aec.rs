@@ -284,9 +284,8 @@ impl PipeWireEchoCancelSession {
 
     /// Always returns `None` on non-Linux platforms.
     #[cfg(not(target_os = "linux"))]
-    #[allow(clippy::unused_async)]
-    pub async fn try_start(_cfg: PipeWireAecConfig) -> Option<Self> {
-        None
+    pub fn try_start(_cfg: PipeWireAecConfig) -> impl std::future::Future<Output = Option<Self>> {
+        std::future::ready(None)
     }
 
     /// `PipeWire` sink node name to pass to `pw-cat --playback --target <sink_name>`.
@@ -300,14 +299,20 @@ impl PipeWireEchoCancelSession {
     }
 
     /// Cleanly terminates the scoped `pipewire` child process and removes the temporary config.
-    #[allow(clippy::unused_async)]
+    #[cfg(target_os = "linux")]
     pub async fn stop(&mut self) {
-        #[cfg(target_os = "linux")]
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(std::time::Duration::from_millis(300), child.wait()).await;
         }
         let _ = std::fs::remove_file(&self.config_path);
+    }
+
+    /// Cleanly removes any temporary config file on non-Linux platforms.
+    #[cfg(not(target_os = "linux"))]
+    pub fn stop(&mut self) -> impl std::future::Future<Output = ()> + '_ {
+        let _ = std::fs::remove_file(&self.config_path);
+        std::future::ready(())
     }
 }
 
