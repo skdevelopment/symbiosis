@@ -42,9 +42,9 @@ use cpal as native_cpal;
 /// Default Gemini TTS model returning raw `24 kHz` mono `PCM16LE` directly over HTTPS.
 pub const DEFAULT_GEMINI_TTS_MODEL: &str = "gemini-2.5-flash-preview-tts";
 
-/// Default room-echo tail (ms) kept active after audible speaker bytes finish so fallback
-/// callers checking `is_playback_active()` account for room acoustics.
-pub const DEFAULT_SELF_HEAR_TAIL_MS: u64 = 120;
+/// Default room-echo tail (ms) kept active after audible speaker bytes finish rendering so
+/// playback-aware echo protection covers PipeWire/USB DAC + room reverb + USB webcam capture lag.
+pub const DEFAULT_SELF_HEAR_TAIL_MS: u64 = 400;
 
 /// Legacy trailing zero-amplitude silence duration constant (ms) retained for API compatibility
 /// and one-shot WAV fallback sinks (`afplay` / Windows `SoundPlayer`).
@@ -347,7 +347,7 @@ impl PlaybackRingState {
         // Push synchronized 16 kHz AEC reference frame when audio or reverb tail is active.
         let tail_active = self
             .last_nonzero_render_at
-            .is_some_and(|ts| ts.elapsed() < Duration::from_millis(240));
+            .is_some_and(|ts| ts.elapsed() < Duration::from_millis(450));
         if had_audio || tail_active {
             let ref_16k = downsample_24k_i16_to_16k_f32(&out);
             if self.aec_ref_16k.len() >= MAX_AEC_REF_FRAMES {
@@ -378,6 +378,8 @@ impl PlaybackRingState {
         let had_data = !self.pcm_24k.is_empty() || self.turn_bytes_written > 0;
         self.pcm_24k.clear();
         self.turn_finishing = false;
+        self.last_nonzero_render_at = None;
+        self.aec_ref_16k.clear();
         if self.last_sample != 0 {
             self.fade_out_remaining = FADE_OUT_SAMPLES_24K;
         }
@@ -399,6 +401,7 @@ impl PlaybackRingState {
 enum SpeakerCommand {
     WarmUp,
     Wake,
+    ReopenSink,
     FinishTurn,
     FlushAndStop,
     Shutdown,
@@ -423,6 +426,7 @@ pub struct AudioSpeaker {
     ring: Arc<StdMutex<PlaybackRingState>>,
     muted: Arc<AtomicBool>,
     audio_end_ms: Arc<AtomicU64>,
+    target_sink: Arc<StdMutex<Option<String>>>,
     sink_kind: PlaybackSinkKind,
     drain_notify: Arc<Notify>,
     in_flight: Arc<AtomicBool>,
@@ -459,6 +463,7 @@ impl AudioSpeaker {
         let ring = Arc::new(StdMutex::new(PlaybackRingState::new()));
         let muted = Arc::new(AtomicBool::new(false));
         let audio_end_ms = Arc::new(AtomicU64::new(0));
+        let target_sink: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let drain_notify = Arc::new(Notify::new());
         let in_flight = Arc::new(AtomicBool::new(false));
         let spawn_counter = Arc::new(AtomicU64::new(0));
@@ -468,6 +473,7 @@ impl AudioSpeaker {
         let worker_sink = sink_kind.clone();
         let worker_ring = Arc::clone(&ring);
         let worker_muted = Arc::clone(&muted);
+        let worker_target_sink = Arc::clone(&target_sink);
         let worker_notify = Arc::clone(&drain_notify);
         let worker_in_flight = Arc::clone(&in_flight);
         let worker_spawns = Arc::clone(&spawn_counter);
@@ -479,6 +485,7 @@ impl AudioSpeaker {
                     worker_sink,
                     worker_ring,
                     worker_muted,
+                    worker_target_sink,
                     worker_notify,
                     worker_in_flight,
                     worker_spawns,
@@ -496,6 +503,7 @@ impl AudioSpeaker {
             ring,
             muted,
             audio_end_ms,
+            target_sink,
             sink_kind,
             drain_notify,
             in_flight,
@@ -509,6 +517,37 @@ impl AudioSpeaker {
     /// plays with `0 ms` process/stream startup latency.
     pub fn warm_up(&self) {
         let _ = self.tx.try_send(SpeakerCommand::WarmUp);
+    }
+
+    /// Routes Linux `pw-cat` / `paplay` output to a specific PipeWire/PulseAudio sink node
+    /// (for example a scoped WebRTC AEC3 reference sink) or resets back to the OS default (`None`).
+    pub fn set_target_sink(&self, target: Option<String>) {
+        let sanitized = target
+            .map(|s| s.trim().to_owned())
+            .filter(|s| crate::pipewire_aec::is_safe_pipewire_node_name(s));
+        let changed = {
+            let mut guard = self
+                .target_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == sanitized {
+                false
+            } else {
+                *guard = sanitized;
+                true
+            }
+        };
+        if changed {
+            let _ = self.tx.try_send(SpeakerCommand::ReopenSink);
+        }
+    }
+
+    /// Returns the currently configured explicit target playback sink, if any.
+    pub fn target_sink(&self) -> Option<String> {
+        self.target_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the number of times the underlying OS playback sink/stream was opened.
@@ -543,13 +582,31 @@ impl AudioSpeaker {
         }
     }
 
-    /// Returns `true` while speaker output (plus room-echo tail) is active.
+    /// Returns `true` while speaker output (plus real-time DAC/room-echo tail) is active.
     pub fn is_playback_active(&self) -> bool {
-        if self.has_queued_audio() {
-            return true;
+        self.is_playback_active_with_tail_ms(DEFAULT_SELF_HEAR_TAIL_MS)
+    }
+
+    /// Returns `true` while speaker output is queued, actively rendering, or within `tail_ms`
+    /// of the last real-time rendered audio frame.
+    pub fn is_playback_active_with_tail_ms(&self, tail_ms: u64) -> bool {
+        {
+            let guard = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.pcm_24k.is_empty() {
+                return true;
+            }
+            if guard
+                .last_nonzero_render_at
+                .is_some_and(|ts| ts.elapsed() < Duration::from_millis(tail_ms))
+            {
+                return true;
+            }
         }
         let end = self.audio_end_ms.load(Ordering::Acquire);
-        end > 0 && unix_now_ms() < end.saturating_add(DEFAULT_SELF_HEAR_TAIL_MS)
+        end > 0 && unix_now_ms() < end.saturating_add(tail_ms)
     }
 
     /// Returns `true` if unrendered PCM audio samples are currently queued in the ring buffer.
@@ -573,12 +630,12 @@ impl AudioSpeaker {
             guard.last_aec_tail_synth_at = Some(Instant::now());
             return Some(frame);
         }
-        // Keep supplying at most one zero reference frame per ~18 ms during the 240 ms reverb
+        // Keep supplying at most one zero reference frame per ~18 ms during the 450 ms reverb
         // hangover so 50 Hz mic loops complete AEC cleanly while drain loops never spin.
         let now = Instant::now();
         let in_tail = guard
             .last_nonzero_render_at
-            .is_some_and(|ts| now.saturating_duration_since(ts) < Duration::from_millis(240));
+            .is_some_and(|ts| now.saturating_duration_since(ts) < Duration::from_millis(450));
         let cadence_ready = guard
             .last_aec_tail_synth_at
             .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_millis(18));
@@ -821,7 +878,7 @@ impl PersistentCpalHandle {
                             let has_energy = aec_accum_24k.iter().any(|&s| s != 0);
                             let tail = guard
                                 .last_nonzero_render_at
-                                .is_some_and(|ts| ts.elapsed() < Duration::from_millis(240));
+                                .is_some_and(|ts| ts.elapsed() < Duration::from_millis(450));
                             if has_energy || tail {
                                 let ref_16k = downsample_24k_i16_to_16k_f32(&aec_accum_24k);
                                 if guard.aec_ref_16k.len() >= MAX_AEC_REF_FRAMES {
@@ -953,6 +1010,7 @@ async fn run_persistent_speaker_worker(
     sink_kind: PlaybackSinkKind,
     ring: Arc<StdMutex<PlaybackRingState>>,
     muted: Arc<AtomicBool>,
+    target_sink: Arc<StdMutex<Option<String>>>,
     drain_notify: Arc<Notify>,
     in_flight: Arc<AtomicBool>,
     spawn_counter: Arc<AtomicU64>,
@@ -985,8 +1043,13 @@ async fn run_persistent_speaker_worker(
             match cmd {
                 SpeakerCommand::Shutdown => break,
                 SpeakerCommand::WarmUp | SpeakerCommand::Wake => {
+                    let sink_target = target_sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
                     ensure_persistent_sink_open(
                         &sink_kind,
+                        sink_target.as_deref(),
                         &mut linux_pipe,
                         #[cfg(any(
                             feature = "native-audio",
@@ -1000,6 +1063,11 @@ async fn run_persistent_speaker_worker(
                         &completion_cb,
                         &spawn_counter,
                     );
+                }
+                SpeakerCommand::ReopenSink => {
+                    if let Some(old) = linux_pipe.take() {
+                        old.close_cleanly().await;
+                    }
                 }
                 SpeakerCommand::FinishTurn => {
                     let report = {
@@ -1037,8 +1105,13 @@ async fn run_persistent_speaker_worker(
                 match cmd {
                     None | Some(SpeakerCommand::Shutdown) => break,
                     Some(SpeakerCommand::WarmUp | SpeakerCommand::Wake) => {
+                        let sink_target = target_sink
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
                         ensure_persistent_sink_open(
                             &sink_kind,
+                            sink_target.as_deref(),
                             &mut linux_pipe,
                             #[cfg(any(
                                 feature = "native-audio",
@@ -1052,6 +1125,11 @@ async fn run_persistent_speaker_worker(
                             &completion_cb,
                             &spawn_counter,
                         );
+                    }
+                    Some(SpeakerCommand::ReopenSink) => {
+                        if let Some(old) = linux_pipe.take() {
+                            old.close_cleanly().await;
+                        }
                     }
                     Some(SpeakerCommand::FinishTurn | SpeakerCommand::FlushAndStop) => {}
                 }
@@ -1071,6 +1149,7 @@ async fn run_persistent_speaker_worker(
                         if cpal_handle.is_none() {
                             ensure_persistent_sink_open(
                                 &sink_kind,
+                                None,
                                 &mut linux_pipe,
                                 &mut cpal_handle,
                                 &ring,
@@ -1086,8 +1165,13 @@ async fn run_persistent_speaker_worker(
                     | PlaybackSinkKind::PulseAudioPlay
                     | PlaybackSinkKind::AlsaAplay => {
                         if linux_pipe.is_none() {
+                            let sink_target = target_sink
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
                             ensure_persistent_sink_open(
                                 &sink_kind,
+                                sink_target.as_deref(),
                                 &mut linux_pipe,
                                 #[cfg(any(
                                     feature = "native-audio",
@@ -1217,6 +1301,7 @@ async fn run_persistent_speaker_worker(
 #[allow(clippy::too_many_arguments)]
 fn ensure_persistent_sink_open(
     sink_kind: &PlaybackSinkKind,
+    target_sink: Option<&str>,
     linux_pipe: &mut Option<PersistentLinuxPipe>,
     #[cfg(any(feature = "native-audio", target_os = "macos", target_os = "windows"))]
     cpal_handle: &mut Option<PersistentCpalHandle>,
@@ -1231,7 +1316,8 @@ fn ensure_persistent_sink_open(
         | PlaybackSinkKind::PulseAudioPlay
         | PlaybackSinkKind::AlsaAplay => {
             if linux_pipe.is_none()
-                && let Some(pipe) = spawn_persistent_linux_pipe(sink_kind, SAMPLE_RATE_24K)
+                && let Some(pipe) =
+                    spawn_persistent_linux_pipe(sink_kind, SAMPLE_RATE_24K, target_sink)
             {
                 spawn_counter.fetch_add(1, Ordering::AcqRel);
                 *linux_pipe = Some(pipe);
@@ -1269,8 +1355,12 @@ fn ensure_persistent_sink_open(
 fn spawn_persistent_linux_pipe(
     sink_kind: &PlaybackSinkKind,
     sample_rate: u32,
+    target_sink: Option<&str>,
 ) -> Option<PersistentLinuxPipe> {
     let rate_str = sample_rate.to_string();
+    let safe_target = target_sink
+        .map(str::trim)
+        .filter(|s| crate::pipewire_aec::is_safe_pipewire_node_name(s));
     let mut cmd = match sink_kind {
         PlaybackSinkKind::PipeWireCat => {
             let mut c = Command::new("pw-cat");
@@ -1285,8 +1375,11 @@ fn spawn_persistent_linux_pipe(
                 "1",
                 "--latency",
                 "20ms",
-                "-",
             ]);
+            if let Some(target) = safe_target {
+                c.args(["--target", target]);
+            }
+            c.arg("-");
             c
         }
         PlaybackSinkKind::PulseAudioPlay => {
@@ -1298,6 +1391,9 @@ fn spawn_persistent_linux_pipe(
                 "--channels=1",
                 "--latency-msec=20",
             ]);
+            if let Some(target) = safe_target {
+                c.arg(format!("--device={target}"));
+            }
             c
         }
         PlaybackSinkKind::AlsaAplay => {

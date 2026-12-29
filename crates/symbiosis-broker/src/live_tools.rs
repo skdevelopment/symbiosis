@@ -53,10 +53,10 @@ Rules: \
 2. When using raw click(x, y) or move_mouse(x, y), use normalized 0..1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
 3. Chain tool calls step-by-step until the user's ENTIRE request is done. Emit 1 to 3 logical steps per turn when safe, or 1 step when you need to see the updated screen before acting. \
 4. Use launch_or_focus_app(app_name) to open or switch to an app. \
-5. Use open_url(url, browser) to open an http:// or https:// website in a browser new tab in one fast step (e.g. open_url(url='https://example.com', browser='Brave')). \
+5. Use open_url(url, browser) to open an http:// or https:// website in a browser new tab in one fast step (e.g. open_url(url='https://example.com', browser='Brave')). If open_url returns status='profile_picker_blocking', DO NOT repeat open_url or say the site opened — look at the screenshot and either click the user's profile or call finish_task asking which profile to choose! \
 6. Use press_keys(['Control', 't']) for keyboard chords, type_text(text, submit) to type, click_target(target) or click(x, y, ...) to click UI elements. \
 7. As soon as the user's full request is visibly completed on screen, call finish_task(summary) with a brief 3-to-12-word spoken summary. \
-8. NEVER claim completion if a tool failed or returned awaiting_user_approval or blocked_by_safety. \
+8. NEVER claim completion if a tool failed or returned awaiting_user_approval, blocked_by_safety, focus_failed, or profile_picker_blocking. \
 9. If a tool returns awaiting_user_approval, immediately call finish_task with a brief message asking the user to click Allow on screen.";
 
 /// Maximum number of sequential actions allowed inside a single `batch_actions` call.
@@ -159,6 +159,8 @@ pub struct DesktopObservationSnapshot {
     pub frame: CapturedFrame,
     pub controls: Vec<ControlNode>,
     pub active_window: String,
+    pub active_window_title: String,
+    pub monitor_name: Option<String>,
     pub open_windows: Vec<String>,
     /// Logical desktop bounds `(origin_x, origin_y, width, height)` of the captured monitor.
     pub monitor_bounds: Rect,
@@ -176,6 +178,7 @@ pub struct DesktopObservationSnapshot {
 impl DesktopObservationSnapshot {
     /// Converts this observation into a compact JSON object suitable for `toolResponse`.
     pub fn to_observation_json(&self) -> Value {
+        let redactor = PrivacyRedactor::new();
         let elements: Vec<Value> = self
             .ui_elements
             .iter()
@@ -201,8 +204,28 @@ impl DesktopObservationSnapshot {
                 })
             })
             .collect();
+        let all_visible: Vec<Value> = if self.excluded_vault_active {
+            Vec::new()
+        } else {
+            self.frame
+                .all_visible_windows
+                .iter()
+                .filter(|w| !is_excluded_vault_window(&w.app_name, &w.title))
+                .take(24)
+                .map(|w| {
+                    json!({
+                        "app": redactor.redact(&w.app_name).redacted_text,
+                        "title": redactor.redact(&w.title).redacted_text,
+                        "monitor": w.monitor_name,
+                        "focused": w.focused,
+                    })
+                })
+                .collect()
+        };
         json!({
             "active_window": self.active_window,
+            "window_title": self.active_window_title,
+            "monitor_name": self.monitor_name,
             "monitor_bounds": [
                 self.monitor_bounds.x,
                 self.monitor_bounds.y,
@@ -211,6 +234,7 @@ impl DesktopObservationSnapshot {
             ],
             "screen_size": [self.screen_width, self.screen_height],
             "visible_windows": visible_wins,
+            "all_visible_windows": all_visible,
             "open_windows": self.open_windows,
             "ui_elements": elements,
             "masked_password_boxes": self.frame.blackout_rects.len(),
@@ -219,14 +243,28 @@ impl DesktopObservationSnapshot {
 
     /// Formats a concise text summary for fast-vision multimodal prompt context.
     pub fn to_prompt_summary(&self) -> String {
-        let mut out = format!(
-            "Active window: {} (monitor origin=({},{}), {}x{}).",
-            self.active_window,
-            self.monitor_bounds.x,
-            self.monitor_bounds.y,
-            self.monitor_bounds.width,
-            self.monitor_bounds.height
-        );
+        let mut out = if self.active_window_title.is_empty() {
+            format!(
+                "Active window: {} (monitor={}, origin=({},{}), {}x{}).",
+                self.active_window,
+                self.monitor_name.as_deref().unwrap_or("primary"),
+                self.monitor_bounds.x,
+                self.monitor_bounds.y,
+                self.monitor_bounds.width,
+                self.monitor_bounds.height
+            )
+        } else {
+            format!(
+                "Active window: {} — \"{}\" (monitor={}, origin=({},{}), {}x{}).",
+                self.active_window,
+                self.active_window_title,
+                self.monitor_name.as_deref().unwrap_or("primary"),
+                self.monitor_bounds.x,
+                self.monitor_bounds.y,
+                self.monitor_bounds.width,
+                self.monitor_bounds.height
+            )
+        };
         if !self.visible_windows.is_empty() {
             out.push_str("\nVisible windows on active monitor (0..1000 x,y,w,h): ");
             let list: Vec<String> = self
@@ -241,6 +279,33 @@ impl DesktopObservationSnapshot {
                 })
                 .collect();
             out.push_str(&list.join(" | "));
+        }
+        if !self.excluded_vault_active {
+            let other_monitor_wins: Vec<String> = self
+                .frame
+                .all_visible_windows
+                .iter()
+                .filter(|w| {
+                    !is_excluded_vault_window(&w.app_name, &w.title)
+                        && match (&w.monitor_name, &self.monitor_name) {
+                            (Some(wm), Some(om)) => !wm.eq_ignore_ascii_case(om),
+                            _ => !rect_contains_point(self.monitor_bounds, w.bounds.center()),
+                        }
+                })
+                .take(12)
+                .map(|w| {
+                    format!(
+                        "{} \"{}\" on {}",
+                        w.app_name,
+                        w.title,
+                        w.monitor_name.as_deref().unwrap_or("other-monitor")
+                    )
+                })
+                .collect();
+            if !other_monitor_wins.is_empty() {
+                out.push_str("\nVisible windows on OTHER monitors: ");
+                out.push_str(&other_monitor_wins.join(" | "));
+            }
         }
         if !self.open_windows.is_empty() {
             out.push_str("\nOpen windows: ");
@@ -410,6 +475,12 @@ async fn capture_desktop_observation_inner<D: DesktopDriver + ?Sized>(
     } else {
         redactor.redact(&frame.active_app_name).redacted_text
     };
+    let active_window_title = if excluded_vault_active {
+        String::new()
+    } else {
+        redactor.redact(&frame.active_window_title).redacted_text
+    };
+    let monitor_name = frame.monitor_name.clone();
 
     let monitor_bounds = frame.effective_monitor_bounds();
     let screen_width = monitor_bounds.width.max(1);
@@ -468,6 +539,8 @@ async fn capture_desktop_observation_inner<D: DesktopDriver + ?Sized>(
         frame,
         controls,
         active_window,
+        active_window_title,
+        monitor_name,
         open_windows,
         monitor_bounds,
         screen_width,
@@ -639,14 +712,25 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
     }
 
     /// Resolves a semantic visual UI target description against the current masked active-monitor
-    /// frame through the active [`GuiGrounder`] (or Tier-A A11y fallback), enforcing password
-    /// redaction, excluded-vault blocking, 4% screen-width A11y snap, and negation parity guard.
-    #[allow(clippy::too_many_lines)]
+    /// (or cross-monitor target window!) frame through the active [`GuiGrounder`] (or Tier-A A11y
+    /// fallback), enforcing password redaction, excluded-vault blocking, 4% screen-width A11y snap,
+    /// and negation parity guard.
     pub async fn ground_target_on_observation(
         &self,
         target: &str,
         obs: &DesktopObservationSnapshot,
     ) -> Result<GuiGroundingResult, ToolTranslationError> {
+        self.ground_target_on_observation_inner(target, obs)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn ground_target_on_observation_inner(
+        &self,
+        target: &str,
+        obs: &DesktopObservationSnapshot,
+    ) -> Result<(GuiGroundingResult, Option<String>), ToolTranslationError> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             return Err(ToolTranslationError::InvalidArgs(
@@ -662,24 +746,48 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             )));
         }
 
+        // Resolve target window across ALL visible monitors FIRST! If the user named a window on
+        // another monitor (e.g. "URL bar in Brave" on HDMI-A-1 while DP-1/orca-ide is focused),
+        // we MUST NOT match AT-SPI controls from DP-1 or fall back to grounding on DP-1!
+        let target_crop = select_target_window_across_monitors(trimmed, obs);
+        let is_cross_monitor = target_crop.as_ref().is_some_and(|c| c.cross_monitor);
+        if let Some(ref crop) = target_crop
+            && is_excluded_vault_window(&crop.app_name, trimmed)
+        {
+            return Err(ToolTranslationError::SecurityBlocked(format!(
+                "refusing to ground target inside excluded password vault '{}'",
+                crop.app_name
+            )));
+        }
+
         // Security invariant: ONLY redacted masked JPEGs (password boxes blacked out +4px) may
         // EVER be sent to a local or cloud grounder!
         let a11y_hints: Vec<A11yHint> = obs.controls.iter().map(A11yHint::from).collect();
 
-        // Fast Tier-A A11y check first (<5ms, $0) before doing any JPEG crop/encode or cloud call.
-        let a11y_only_req = GuiGroundingRequest {
-            target_description: trimmed,
-            jpeg_frame: &[],
-            image_width: obs.screen_width.max(1),
-            image_height: obs.screen_height.max(1),
-            monitor_origin_x: obs.monitor_bounds.x,
-            monitor_origin_y: obs.monitor_bounds.y,
-            monitor_width: obs.monitor_bounds.width.max(1),
-            monitor_height: obs.monitor_bounds.height.max(1),
-            a11y_candidates: &a11y_hints,
+        // Fast Tier-A A11y check first (<5ms, $0) ONLY when targeting the active monitor.
+        let a11y_hit = if is_cross_monitor {
+            Ok(None)
+        } else {
+            let a11y_only_req = GuiGroundingRequest {
+                target_description: trimmed,
+                jpeg_frame: &[],
+                image_width: obs.screen_width.max(1),
+                image_height: obs.screen_height.max(1),
+                monitor_origin_x: obs.monitor_bounds.x,
+                monitor_origin_y: obs.monitor_bounds.y,
+                monitor_width: obs.monitor_bounds.width.max(1),
+                monitor_height: obs.monitor_bounds.height.max(1),
+                a11y_candidates: &a11y_hints,
+            };
+            match_a11y_target(&a11y_only_req)
         };
+
         let mut used_window_crop = false;
-        let mut res = match match_a11y_target(&a11y_only_req) {
+        let mut used_cross_monitor = false;
+        let mut grounded_monitor_name = obs.monitor_name.clone();
+        let mut grounded_app_name = target_crop.as_ref().map(|c| c.app_name.clone());
+
+        let mut res = match a11y_hit {
             Ok(Some(hit)) => hit,
             Err(GrounderError::PasswordTargetForbidden(lbl)) => {
                 let msg = format!("grounder refused password control '{lbl}'");
@@ -714,80 +822,123 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     return Err(ToolTranslationError::InvalidArgs(msg));
                 };
 
-                // Window-cropped grounding: when the target names a visible window on a multi-window
-                // or ultrawide monitor (e.g. "Write button in Thunderbird" on 3440x1440 DP-1),
-                // crop the cached masked frame to that window's exact bounds so controls are 2x-4x
-                // larger and aspect-undistorted, then map normalized coords cleanly back to global px!
+                // Window-cropped & cross-monitor grounding: capture the exact window rectangle on
+                // the monitor where that window actually lives (same monitor OR another monitor!).
                 let mut cropped_res: Option<GuiGroundingResult> = None;
-                if let Some(win_rect) = select_target_window_crop(trimmed, obs)
-                    && let Ok(Some(crop_jpeg)) = self
+                if let Some(ref crop) = target_crop {
+                    let win_rect = crop.bounds;
+                    let crop_jpeg_res = self
                         .driver
-                        .capture_masked_region_jpeg(win_rect, 1280, 80)
-                        .await
-                    && !crop_jpeg.is_empty()
-                {
-                    let (cw, ch) = extract_jpeg_dimensions(&crop_jpeg)
-                        .unwrap_or((win_rect.width.max(1), win_rect.height.max(1)));
-                    let crop_hints: Vec<A11yHint> = a11y_hints
-                        .iter()
-                        .filter(|h| rect_contains_point(win_rect, h.bounds.center()))
-                        .cloned()
-                        .collect();
-                    let crop_req = GuiGroundingRequest {
-                        target_description: trimmed,
-                        jpeg_frame: &crop_jpeg,
-                        image_width: cw,
-                        image_height: ch,
-                        monitor_origin_x: win_rect.x,
-                        monitor_origin_y: win_rect.y,
-                        monitor_width: win_rect.width.max(1),
-                        monitor_height: win_rect.height.max(1),
-                        a11y_candidates: &crop_hints,
-                    };
-                    match grounder.ground(&crop_req).await {
-                        Ok(mut r) => {
-                            let (norm_x, norm_y) = desktop_pixel_to_normalized(
-                                Point { x: r.x, y: r.y },
-                                obs.monitor_bounds,
-                            );
-                            r.normalized_x = u16::try_from(norm_x.clamp(0, 1000)).unwrap_or(0);
-                            r.normalized_y = u16::try_from(norm_y.clamp(0, 1000)).unwrap_or(0);
-                            used_window_crop = true;
-                            cropped_res = Some(r);
+                        .capture_monitor_region_jpeg(
+                            crop.monitor_name.as_deref(),
+                            win_rect,
+                            1280,
+                            80,
+                        )
+                        .await;
+                    match crop_jpeg_res {
+                        Ok(Some(crop_jpeg)) if !crop_jpeg.is_empty() => {
+                            let (cw, ch) = extract_jpeg_dimensions(&crop_jpeg)
+                                .unwrap_or((win_rect.width.max(1), win_rect.height.max(1)));
+                            let crop_hints: Vec<A11yHint> = if crop.cross_monitor {
+                                Vec::new()
+                            } else {
+                                a11y_hints
+                                    .iter()
+                                    .filter(|h| rect_contains_point(win_rect, h.bounds.center()))
+                                    .cloned()
+                                    .collect()
+                            };
+                            let crop_req = GuiGroundingRequest {
+                                target_description: trimmed,
+                                jpeg_frame: &crop_jpeg,
+                                image_width: cw,
+                                image_height: ch,
+                                monitor_origin_x: win_rect.x,
+                                monitor_origin_y: win_rect.y,
+                                monitor_width: win_rect.width.max(1),
+                                monitor_height: win_rect.height.max(1),
+                                a11y_candidates: &crop_hints,
+                            };
+                            match grounder.ground(&crop_req).await {
+                                Ok(mut r) => {
+                                    let (norm_x, norm_y) = desktop_pixel_to_normalized(
+                                        Point { x: r.x, y: r.y },
+                                        crop.monitor_bounds,
+                                    );
+                                    r.normalized_x =
+                                        u16::try_from(norm_x.clamp(0, 1000)).unwrap_or(0);
+                                    r.normalized_y =
+                                        u16::try_from(norm_y.clamp(0, 1000)).unwrap_or(0);
+                                    used_window_crop = true;
+                                    used_cross_monitor = crop.cross_monitor;
+                                    grounded_monitor_name.clone_from(&crop.monitor_name);
+                                    cropped_res = Some(r);
+                                }
+                                Err(GrounderError::PasswordTargetForbidden(lbl)) => {
+                                    let msg = format!("grounder refused password control '{lbl}'");
+                                    self.runtime.log_session(
+                                        "WARN",
+                                        "grounder.error",
+                                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                                    );
+                                    return Err(ToolTranslationError::SecurityBlocked(msg));
+                                }
+                                Err(GrounderError::NegationMismatch { target, matched }) => {
+                                    let msg = format!(
+                                        "negation guard refused grounding '{target}' onto opposite control '{matched}'"
+                                    );
+                                    self.runtime.log_session(
+                                        "WARN",
+                                        "grounder.error",
+                                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                                    );
+                                    return Err(ToolTranslationError::SecurityBlocked(msg));
+                                }
+                                Err(err) if crop.cross_monitor => {
+                                    // NEVER fall back to grounding on the WRONG monitor!
+                                    let msg = format!(
+                                        "GUI grounder could not locate '{trimmed}' inside '{}' on monitor {}: {err}",
+                                        crop.app_name,
+                                        crop.monitor_name.as_deref().unwrap_or("other"),
+                                    );
+                                    self.runtime.log_session(
+                                        "WARN",
+                                        "grounder.error",
+                                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                                    );
+                                    return Err(ToolTranslationError::InvalidArgs(msg));
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        target = trimmed,
+                                        error = %err,
+                                        "window-cropped grounding fell back to full monitor"
+                                    );
+                                }
+                            }
                         }
-                        Err(GrounderError::PasswordTargetForbidden(lbl)) => {
-                            let msg = format!("grounder refused password control '{lbl}'");
-                            self.runtime.log_session(
-                                "WARN",
-                                "grounder.error",
-                                &format!("target=\"{trimmed}\" reason=\"{msg}\""),
-                            );
-                            return Err(ToolTranslationError::SecurityBlocked(msg));
-                        }
-                        Err(GrounderError::NegationMismatch { target, matched }) => {
+                        Ok(_) | Err(_) if crop.cross_monitor => {
                             let msg = format!(
-                                "negation guard refused grounding '{target}' onto opposite control '{matched}'"
+                                "failed to capture cross-monitor window '{}' on monitor {} for target '{trimmed}'",
+                                crop.app_name,
+                                crop.monitor_name.as_deref().unwrap_or("other"),
                             );
                             self.runtime.log_session(
                                 "WARN",
                                 "grounder.error",
                                 &format!("target=\"{trimmed}\" reason=\"{msg}\""),
                             );
-                            return Err(ToolTranslationError::SecurityBlocked(msg));
+                            return Err(ToolTranslationError::InvalidArgs(msg));
                         }
-                        Err(err) => {
-                            tracing::debug!(
-                                target = trimmed,
-                                error = %err,
-                                "window-cropped grounding fell back to full monitor"
-                            );
-                        }
+                        Ok(_) | Err(_) => {}
                     }
                 }
 
                 if let Some(hit) = cropped_res {
                     hit
                 } else {
+                    grounded_app_name = None;
                     let masked_jpeg = match obs.masked_jpeg.as_ref() {
                         Some(bytes) if !bytes.is_empty() => bytes.clone(),
                         _ => self
@@ -863,80 +1014,85 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             ));
         }
 
-        // Preserve 4% screen-width A11y snap + negation parity guard on grounded coordinates!
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let max_snap_px =
-            ((obs.monitor_bounds.width.max(1) as f32) * COORD_SNAP_WIDTH_RATIO).ceil() as u32;
+        // Preserve 4% screen-width A11y snap + negation parity guard on active-monitor targets
+        // (skip when grounded cross-monitor, because `obs.controls` belong to the other monitor!).
+        if !used_cross_monitor {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            let max_snap_px =
+                ((obs.monitor_bounds.width.max(1) as f32) * COORD_SNAP_WIDTH_RATIO).ceil() as u32;
 
-        if let Some(direct_ctrl) = find_control_at_point(&obs.controls, grounded_pt) {
-            if direct_ctrl.is_password || direct_ctrl.role == ControlRole::PasswordField {
-                return Err(ToolTranslationError::SecurityBlocked(format!(
-                    "grounded target landed on password control '{}'",
-                    direct_ctrl.label
-                )));
+            if let Some(direct_ctrl) = find_control_at_point(&obs.controls, grounded_pt) {
+                if direct_ctrl.is_password || direct_ctrl.role == ControlRole::PasswordField {
+                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                        "grounded target landed on password control '{}'",
+                        direct_ctrl.label
+                    )));
+                }
+                if !direct_ctrl.label.trim().is_empty()
+                    && !grounder_has_negation_parity(trimmed, &direct_ctrl.label)
+                {
+                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                        "negation guard refused clicking '{}' for target '{}'",
+                        direct_ctrl.label, trimmed
+                    )));
+                }
             }
-            if !direct_ctrl.label.trim().is_empty()
-                && !grounder_has_negation_parity(trimmed, &direct_ctrl.label)
-            {
-                return Err(ToolTranslationError::SecurityBlocked(format!(
-                    "negation guard refused clicking '{}' for target '{}'",
-                    direct_ctrl.label, trimmed
-                )));
-            }
-        }
 
-        // Optional 4% snap to a matching same-polarity A11y control center for crisp accuracy.
-        let mut best_snap: Option<(&ControlNode, u32)> = None;
-        let query_lower = trimmed.to_ascii_lowercase();
-        for ctrl in &obs.controls {
-            if !ctrl.enabled
-                || ctrl.is_password
-                || ctrl.role == ControlRole::PasswordField
-                || ctrl.label.trim().is_empty()
-            {
-                continue;
+            // Optional 4% snap to a matching same-polarity A11y control center for crisp accuracy.
+            let mut best_snap: Option<(&ControlNode, u32)> = None;
+            let query_lower = trimmed.to_ascii_lowercase();
+            for ctrl in &obs.controls {
+                if !ctrl.enabled
+                    || ctrl.is_password
+                    || ctrl.role == ControlRole::PasswordField
+                    || ctrl.label.trim().is_empty()
+                {
+                    continue;
+                }
+                let dist = point_distance_to_rect(grounded_pt, ctrl.bounds);
+                if dist > max_snap_px {
+                    continue;
+                }
+                let label_lower = ctrl.label.trim().to_ascii_lowercase();
+                let labels_overlap = label_lower == query_lower
+                    || label_lower.contains(&query_lower)
+                    || query_lower.contains(&label_lower);
+                if !labels_overlap {
+                    continue;
+                }
+                if !grounder_has_negation_parity(trimmed, &ctrl.label) {
+                    return Err(ToolTranslationError::SecurityBlocked(format!(
+                        "negation guard refused snapping '{trimmed}' onto opposite control '{}'",
+                        ctrl.label
+                    )));
+                }
+                if best_snap.is_none_or(|(_, d)| dist < d) {
+                    best_snap = Some((ctrl, dist));
+                }
             }
-            let dist = point_distance_to_rect(grounded_pt, ctrl.bounds);
-            if dist > max_snap_px {
-                continue;
+            if let Some((snapped, _)) = best_snap {
+                let center = snapped.bounds.center();
+                let (nx, ny) = desktop_pixel_to_normalized(center, obs.monitor_bounds);
+                res.x = center.x;
+                res.y = center.y;
+                res.normalized_x = u16::try_from(nx.clamp(0, 1000)).unwrap_or(0);
+                res.normalized_y = u16::try_from(ny.clamp(0, 1000)).unwrap_or(0);
             }
-            let label_lower = ctrl.label.trim().to_ascii_lowercase();
-            let labels_overlap = label_lower == query_lower
-                || label_lower.contains(&query_lower)
-                || query_lower.contains(&label_lower);
-            if !labels_overlap {
-                continue;
-            }
-            if !grounder_has_negation_parity(trimmed, &ctrl.label) {
-                return Err(ToolTranslationError::SecurityBlocked(format!(
-                    "negation guard refused snapping '{trimmed}' onto opposite control '{}'",
-                    ctrl.label
-                )));
-            }
-            if best_snap.is_none_or(|(_, d)| dist < d) {
-                best_snap = Some((ctrl, dist));
-            }
-        }
-        if let Some((snapped, _)) = best_snap {
-            let center = snapped.bounds.center();
-            let (nx, ny) = desktop_pixel_to_normalized(center, obs.monitor_bounds);
-            res.x = center.x;
-            res.y = center.y;
-            res.normalized_x = u16::try_from(nx.clamp(0, 1000)).unwrap_or(0);
-            res.normalized_y = u16::try_from(ny.clamp(0, 1000)).unwrap_or(0);
         }
 
         self.runtime.log_session(
             "INFO",
             "grounder",
             &format!(
-                "[grounder] backend={} cropped={} target=\"{}\" px=({}, {}) norm=({}, {}) latency_ms={:.0}",
+                "[grounder] backend={} cropped={} cross_monitor={} monitor={} target=\"{}\" px=({}, {}) norm=({}, {}) latency_ms={:.0}",
                 res.backend,
                 used_window_crop,
+                used_cross_monitor,
+                grounded_monitor_name.as_deref().unwrap_or("active"),
                 trimmed,
                 res.x,
                 res.y,
@@ -946,7 +1102,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             ),
         );
 
-        Ok(res)
+        Ok((res, grounded_app_name))
     }
 
     async fn resolve_grounded_tool_args(
@@ -966,7 +1122,8 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 self.runtime.log_session("WARN", "grounder.error", &msg);
                 ToolTranslationError::InvalidArgs(msg)
             })?;
-            let grounded = self.ground_target_on_observation(target, obs).await?;
+            let (grounded, target_app) =
+                self.ground_target_on_observation_inner(target, obs).await?;
             let mut click_args = json!({
                 "x": grounded.normalized_x,
                 "y": grounded.normalized_y,
@@ -974,6 +1131,9 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 "_grounded_px_x": grounded.x,
                 "_grounded_px_y": grounded.y,
             });
+            if let Some(app) = target_app {
+                click_args["_grounded_app_name"] = json!(app);
+            }
             if let Some(btn) = args.get("button") {
                 click_args["button"] = btn.clone();
             }
@@ -994,14 +1154,17 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            match self.ground_target_on_observation(label, obs).await {
-                Ok(grounded) => {
+            match self.ground_target_on_observation_inner(label, obs).await {
+                Ok((grounded, target_app)) => {
                     let mut refined = args.clone();
                     if let Some(obj) = refined.as_object_mut() {
                         obj.insert("x".to_owned(), json!(grounded.normalized_x));
                         obj.insert("y".to_owned(), json!(grounded.normalized_y));
                         obj.insert("_grounded_px_x".to_owned(), json!(grounded.x));
                         obj.insert("_grounded_px_y".to_owned(), json!(grounded.y));
+                        if let Some(app) = target_app {
+                            obj.insert("_grounded_app_name".to_owned(), json!(app));
+                        }
                     }
                     return Ok(("click".to_owned(), refined, Some(grounded)));
                 }
@@ -1359,6 +1522,23 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 post_live_stream_jpeg: None,
                 latency_ms: elapsed_ms(started),
             };
+        }
+
+        // 3b. Dedicated two-phase `open_url` with browser focus verification and Profile Picker
+        //     detection (never blindly sends Ctrl+T into a Profile Picker or wrong window!).
+        if name == "open_url" {
+            return self
+                .execute_open_url(
+                    call_id,
+                    args,
+                    &obs,
+                    step_num,
+                    started,
+                    now_ms,
+                    cancel_registry,
+                    enqueued_epoch,
+                )
+                .await;
         }
 
         // 4. Resolve semantic targets via pluggable GuiGrounder (click_target or labeled click)
@@ -1809,7 +1989,83 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         if plan.post_settle_ms > 0 {
             tokio::time::sleep(Duration::from_millis(plan.post_settle_ms)).await;
         }
-        let post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+        let mut post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+
+        // Post-focus verification for `launch_or_focus_app`: NEVER claim success if focus stayed
+        // on the wrong window (e.g. `foot` terminal)! Retry once after 150ms for cold launches,
+        // then return an honest `focus_failed` outcome with a fresh screenshot so Gemini adapts.
+        if name == "launch_or_focus_app"
+            && let Some(requested_app) = args
+                .get("app_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let matches_now = post_obs.as_ref().is_ok_and(|fresh| {
+                active_window_matches_app_name(
+                    &fresh.frame.active_app_name,
+                    &fresh.frame.active_window_title,
+                    requested_app,
+                )
+            });
+            if !matches_now {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+            }
+            if let Ok(fresh) = post_obs.as_ref()
+                && !active_window_matches_app_name(
+                    &fresh.frame.active_app_name,
+                    &fresh.frame.active_window_title,
+                    requested_app,
+                )
+            {
+                let fresh = fresh.clone();
+                *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
+                let primary_action = plan.ops.first().map_or_else(
+                    || Action {
+                        id: format!("tool-{call_id}"),
+                        kind: ActionKind::LaunchApp,
+                        target: None,
+                        payload: Some(requested_app.to_owned()),
+                        origin: Origin::Model,
+                        semantic_tags: vec!["live_tool".to_owned()],
+                    },
+                    |o| o.as_policy_action(&obs),
+                );
+                let reason = format!(
+                    "focus did not switch to '{requested_app}'; active window is still '{}' (title=\"{}\")",
+                    fresh.active_window, fresh.active_window_title
+                );
+                self.record_replay_step(
+                    &obs,
+                    &primary_action,
+                    RiskTier::Standard,
+                    &reason,
+                    "FocusFailed",
+                    started,
+                );
+                let mut resp_json = fresh.to_observation_json();
+                resp_json["ok"] = json!(false);
+                resp_json["status"] = json!("focus_failed");
+                resp_json["requested_app"] = json!(requested_app);
+                resp_json["reason"] = json!(reason);
+                resp_json["instruction"] = json!(
+                    "Focus did not switch to the requested app. Do NOT send key chords or claim it opened; retry focusing or inform the user honestly."
+                );
+                resp_json["latency_ms"] = json!(elapsed_ms(started));
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed { reason },
+                    step_label: format!("Step {step_num}: Could not focus {requested_app}"),
+                    response_json: resp_json,
+                    post_frame_jpeg: fresh.masked_jpeg,
+                    post_live_stream_jpeg: fresh.live_stream_jpeg,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        }
+
         if let Ok(ref fresh) = post_obs {
             *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
         }
@@ -1871,17 +2127,646 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             "INFO",
             "live_tool.done",
             &format!(
-                "step={step_num} tool={name} latency_ms={} active_window=\"{}\"",
+                "step={step_num} tool={name} latency_ms={} active_window=\"{}\" window_title=\"{}\"",
                 elapsed_ms(started),
                 resp_json
                     .get("active_window")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
+                    .unwrap_or(""),
+                resp_json
+                    .get("window_title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
             ),
         );
 
         DesktopToolOutcome {
             tool_name: name.to_owned(),
+            call_id: call_id.to_owned(),
+            status: DesktopToolStatus::Executed,
+            step_label: plan.step_label,
+            response_json: resp_json,
+            post_frame_jpeg: post_jpeg,
+            post_live_stream_jpeg: post_live_jpeg,
+            latency_ms: elapsed_ms(started),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn execute_open_url(
+        &self,
+        call_id: &str,
+        args: &Value,
+        obs: &DesktopObservationSnapshot,
+        step_num: usize,
+        started: Instant,
+        now_ms: u64,
+        cancel_registry: Option<&ToolCancellationRegistry>,
+        enqueued_epoch: u64,
+    ) -> DesktopToolOutcome {
+        let plan = match translate_tool_call("open_url", args, obs, step_num) {
+            Ok(p) => p,
+            Err(ToolTranslationError::SecurityBlocked(reason)) => {
+                self.record_blocked_verdict(call_id, &reason, now_ms);
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked by safety"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+            Err(ToolTranslationError::InvalidArgs(reason)) => {
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Invalid tool arguments"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "invalid_arguments",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        };
+
+        let browser = plan
+            .ops
+            .first()
+            .and_then(|op| match op {
+                ToolOp::DriverAction(a) => a.payload.clone(),
+                ToolOp::MoveCursor { .. } => None,
+            })
+            .unwrap_or_else(|| infer_browser_name(&obs.frame.active_app_name));
+        let validated_url = plan
+            .ops
+            .get(2)
+            .and_then(|op| match op {
+                ToolOp::DriverAction(a) => a.payload.clone(),
+                ToolOp::MoveCursor { .. } => None,
+            })
+            .unwrap_or_default();
+
+        // 1. Evaluate ALL ops in the open_url plan through the FULL security stack first!
+        let safety_policy = self.runtime.safety().safety;
+        let excluded_apps = self.runtime.config().config.excluded_apps;
+        for step_op in &plan.ops {
+            let action = step_op.as_policy_action(obs);
+            if let Some(target) = &action.target {
+                let target_lower = target.app_name.to_ascii_lowercase();
+                if is_excluded_vault_window(&target.app_name, target.label.as_deref().unwrap_or(""))
+                    || excluded_apps.iter().any(|ex| {
+                        !ex.trim().is_empty() && target_lower.contains(&ex.to_ascii_lowercase())
+                    })
+                {
+                    let reason = format!(
+                        "action blocked by SafetyGate: excluded privacy/vault app '{}'",
+                        target.app_name
+                    );
+                    self.record_blocked_verdict(&action.id, &reason, now_ms);
+                    return DesktopToolOutcome {
+                        tool_name: "open_url".to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::BlockedBySafety {
+                            reason: reason.clone(),
+                        },
+                        step_label: format!("Step {step_num}: Blocked (excluded vault app)"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "blocked_by_safety",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+            }
+
+            let mut active_surfaces = Vec::new();
+            if let Some(kind) = self.recursive_share.classify_surface(
+                &obs.frame.active_app_name,
+                &obs.active_window,
+                action.target.as_ref().and_then(|t| t.domain.as_deref()),
+            ) {
+                active_surfaces.push(SharedSurface {
+                    window_id: obs.frame.active_window_id.clone(),
+                    app_name: obs.frame.active_app_name.clone(),
+                    window_title: obs.active_window.clone(),
+                    domain: action.target.as_ref().and_then(|t| t.domain.clone()),
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: obs.screen_width.max(1),
+                        height: obs.screen_height.max(1),
+                    },
+                    kind,
+                });
+            }
+            if let RecursiveShareVerdict::Blocked { reason, .. } = self
+                .recursive_share
+                .analyze_action(&action, &active_surfaces)
+            {
+                let full_reason = format!("blocked by RecursiveShareAnalyzer: {reason}");
+                self.record_blocked_verdict(&action.id, &full_reason, now_ms);
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: full_reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked (shared screen)"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": full_reason
+                    }),
+                    post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            let decision = self
+                .safety_gate
+                .evaluate_with_config(&action, &safety_policy);
+            let target_sensitive = action
+                .target
+                .as_ref()
+                .map(|t| self.sensitive_site_guard.evaluate_target(t));
+            let frame_sensitive = self
+                .sensitive_site_guard
+                .evaluate(None, Some(&obs.frame.active_app_name));
+            let requires_approval = decision.requires_human_approval
+                || target_sensitive.as_ref().is_some_and(
+                    symbiosis_policy::SensitiveSiteDecision::requires_hard_confirmation,
+                )
+                || frame_sensitive.requires_hard_confirmation();
+
+            self.runtime.publish(BrokerStreamEvent::SafetyVerdict {
+                action_id: action.id.clone(),
+                risk_tier: decision.risk_tier,
+                allowed: !decision.is_blocked(),
+                requires_human_approval: requires_approval,
+                reasons: decision.reasons.clone(),
+                timestamp_ms: now_ms,
+            });
+
+            if decision.is_blocked() {
+                let reason = format!(
+                    "action blocked by L0 SafetyGate: {}",
+                    decision.reasons.join("; ")
+                );
+                self.record_replay_step(
+                    obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "Blocked (L0 SafetyGate)",
+                    started,
+                );
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked by safety"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            if matches!(
+                safety_policy.mode,
+                symbiosis_protocol::ApprovalProfile::DryRun
+                    | symbiosis_protocol::ApprovalProfile::Guide
+            ) || self.runtime.mode() == Mode::Observe
+            {
+                let reason = format!(
+                    "execution paused because safety profile is {:?} (read-only/guide)",
+                    safety_policy.mode
+                );
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Skipped ({:?})", safety_policy.mode),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "dry_run_only",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            if requires_approval {
+                let challenge = build_tool_approval_challenge(&action, &obs.frame, now_ms);
+                let reason = if decision.reasons.is_empty() {
+                    format!("Risky action {:?} requires your confirmation", action.kind)
+                } else {
+                    decision.reasons.join("; ")
+                };
+                self.runtime
+                    .register_pending_approval(challenge.clone(), action.clone());
+                self.runtime.publish_voice_state(
+                    "idle",
+                    Some(&format!("Approval needed: {}", challenge.summary)),
+                );
+                self.record_replay_step(
+                    obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "AwaitingApproval",
+                    started,
+                );
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::AwaitingApproval {
+                        action_id: action.id.clone(),
+                        challenge: Box::new(challenge),
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Waiting for your approval"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "awaiting_user_approval",
+                        "action_id": action.id,
+                        "reason": reason,
+                        "instruction": "Tell the user briefly that you are ready and ask them to click Allow on screen."
+                    }),
+                    post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            if let Err(commit_err) = self
+                .commit_guard
+                .lock()
+                .await
+                .check_and_record(&action, now_ms)
+            {
+                let reason = format!("commit guard blocked duplicate submit: {commit_err}");
+                self.record_replay_step(
+                    obs,
+                    &action,
+                    decision.risk_tier,
+                    &reason,
+                    "Blocked (CommitGuard)",
+                    started,
+                );
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::BlockedBySafety {
+                        reason: reason.clone(),
+                    },
+                    step_label: format!("Step {step_num}: Blocked (duplicate submit)"),
+                    response_json: json!({
+                        "ok": false,
+                        "status": "blocked_by_safety",
+                        "reason": reason
+                    }),
+                    post_frame_jpeg: None,
+                    post_live_stream_jpeg: None,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        }
+
+        self.publish_step_progress(&plan.step_label);
+        self.runtime.log_session(
+            "INFO",
+            "live_tool.exec",
+            &format!(
+                "step={step_num} tool=open_url browser=\"{browser}\" url=\"{validated_url}\" summary=\"{}\"",
+                plan.step_label
+            ),
+        );
+        self.invalidate_observation_cache().await;
+
+        let primary_action = plan.ops[0].as_policy_action(obs);
+
+        // 2. Phase 1: Focus / launch the target browser and verify what actually came into focus!
+        {
+            let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
+            if let ToolOp::DriverAction(ref act) = plan.ops[0]
+                && let Err(err) = self.driver.execute(act).await
+            {
+                let reason = format!("OS execution failed focusing {browser}: {err}");
+                self.record_replay_step(
+                    obs,
+                    &primary_action,
+                    RiskTier::Standard,
+                    &reason,
+                    "Failed",
+                    started,
+                );
+                let fresh = capture_desktop_observation(self.driver.as_ref(), true)
+                    .await
+                    .ok();
+                let mut resp = fresh.as_ref().map_or_else(
+                    || json!({}),
+                    DesktopObservationSnapshot::to_observation_json,
+                );
+                resp["ok"] = json!(false);
+                resp["status"] = json!("focus_failed");
+                resp["browser"] = json!(browser);
+                resp["requested_url"] = json!(validated_url);
+                resp["reason"] = json!(reason);
+                resp["latency_ms"] = json!(elapsed_ms(started));
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed { reason },
+                    step_label: format!("Step {step_num}: Could not focus {browser}"),
+                    response_json: resp,
+                    post_frame_jpeg: fresh.as_ref().and_then(|f| f.masked_jpeg.clone()),
+                    post_live_stream_jpeg: fresh.and_then(|f| f.live_stream_jpeg),
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let mut mid_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+        let focused_ok = mid_obs.as_ref().is_ok_and(|f| {
+            active_window_matches_app_name(
+                &f.frame.active_app_name,
+                &f.frame.active_window_title,
+                &browser,
+            )
+        });
+        if !focused_ok {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            mid_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+        }
+
+        if let Ok(fresh) = mid_obs {
+            *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
+
+            // 2a. Abort BEFORE Ctrl+T if focus did not reach the browser!
+            if !active_window_matches_app_name(
+                &fresh.frame.active_app_name,
+                &fresh.frame.active_window_title,
+                &browser,
+            ) {
+                let reason = format!(
+                    "could not focus browser '{browser}' to open {validated_url}; active window is '{}' (title=\"{}\")",
+                    fresh.active_window, fresh.active_window_title
+                );
+                self.record_replay_step(
+                    obs,
+                    &primary_action,
+                    RiskTier::Standard,
+                    &reason,
+                    "FocusFailed",
+                    started,
+                );
+                let mut resp = fresh.to_observation_json();
+                resp["ok"] = json!(false);
+                resp["status"] = json!("focus_failed");
+                resp["browser"] = json!(browser);
+                resp["requested_url"] = json!(validated_url);
+                resp["reason"] = json!(reason);
+                resp["instruction"] = json!(
+                    "The browser did not come into focus, so the URL was NOT opened. Look at the screenshot and tell the user honestly or retry focusing the browser."
+                );
+                resp["latency_ms"] = json!(elapsed_ms(started));
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed { reason },
+                    step_label: format!("Step {step_num}: Could not focus {browser}"),
+                    response_json: resp,
+                    post_frame_jpeg: fresh.masked_jpeg,
+                    post_live_stream_jpeg: fresh.live_stream_jpeg,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+
+            // 2b. Detect Profile Picker window (e.g. Brave "Brave" profile selector)!
+            // NEVER send Ctrl+T or claim the URL opened while blocked on the Profile Picker!
+            if let Some(picker_reason) = detect_browser_profile_picker(
+                &fresh.frame.active_app_name,
+                &fresh.frame.active_window_title,
+                &fresh.controls,
+            ) {
+                self.runtime.log_session(
+                    "INFO",
+                    "live_tool.profile_picker",
+                    &format!(
+                        "step={step_num} browser=\"{browser}\" active_window=\"{}\" window_title=\"{}\" url=\"{validated_url}\"",
+                        fresh.active_window, fresh.active_window_title
+                    ),
+                );
+                self.record_replay_step(
+                    obs,
+                    &primary_action,
+                    RiskTier::Standard,
+                    &picker_reason,
+                    "Blocked (ProfilePicker)",
+                    started,
+                );
+                let mut resp = fresh.to_observation_json();
+                resp["ok"] = json!(false);
+                resp["status"] = json!("profile_picker_blocking");
+                resp["browser"] = json!(browser);
+                resp["requested_url"] = json!(validated_url);
+                resp["reason"] = json!(picker_reason);
+                resp["instruction"] = json!(
+                    "The browser is currently on its Profile Picker window and cannot open a URL until a profile is selected. Look at the fresh screenshot, ask the user which profile to use (or click their chosen profile via click_target), then retry open_url. Do NOT tell the user the website is opening yet."
+                );
+                resp["latency_ms"] = json!(elapsed_ms(started));
+                return DesktopToolOutcome {
+                    tool_name: "open_url".to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Failed {
+                        reason: picker_reason,
+                    },
+                    step_label: format!("Step {step_num}: {browser} profile picker is open"),
+                    response_json: resp,
+                    post_frame_jpeg: fresh.masked_jpeg,
+                    post_live_stream_jpeg: fresh.live_stream_jpeg,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        }
+
+        // 3. Phase 2: Browser tab window is focused -> open new tab, type URL, press Enter!
+        self.invalidate_observation_cache().await;
+        {
+            let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
+            for (idx, op) in plan.ops.iter().enumerate().skip(1) {
+                if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
+                    let _ = self.driver.release_all_owned_inputs().await;
+                    return DesktopToolOutcome {
+                        tool_name: "open_url".to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Cancelled,
+                        step_label: format!("Step {step_num}: Cancelled"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "cancelled",
+                            "reason": "Cancelled mid-execution"
+                        }),
+                        post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+                if self.runtime.mode() == Mode::Preempted
+                    || self.driver.poll_preemption().await.is_some()
+                {
+                    let _ = self.driver.release_all_owned_inputs().await;
+                    return DesktopToolOutcome {
+                        tool_name: "open_url".to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Preempted {
+                            reason: "Preempted by physical user input".to_owned(),
+                        },
+                        step_label: format!("Step {step_num}: Stopped"),
+                        response_json: json!({
+                            "ok": false,
+                            "status": "preempted",
+                            "reason": "Preempted by physical user input"
+                        }),
+                        post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+
+                let exec_res = match op {
+                    ToolOp::MoveCursor { point, .. } => self.driver.move_cursor(*point).await,
+                    ToolOp::DriverAction(act) => self.driver.execute(act).await,
+                };
+                if let Err(err) = exec_res {
+                    let reason = format!("OS execution failed navigating in {browser}: {err}");
+                    self.record_replay_step(
+                        obs,
+                        &primary_action,
+                        RiskTier::Standard,
+                        &reason,
+                        "Failed",
+                        started,
+                    );
+                    return DesktopToolOutcome {
+                        tool_name: "open_url".to_owned(),
+                        call_id: call_id.to_owned(),
+                        status: DesktopToolStatus::Failed {
+                            reason: reason.clone(),
+                        },
+                        step_label: plan.step_label,
+                        response_json: json!({
+                            "ok": false,
+                            "status": "failed",
+                            "reason": reason
+                        }),
+                        post_frame_jpeg: None,
+                        post_live_stream_jpeg: None,
+                        latency_ms: elapsed_ms(started),
+                    };
+                }
+
+                if idx + 1 < plan.ops.len() {
+                    let inter_ms = match op {
+                        ToolOp::DriverAction(a) if a.kind == ActionKind::KeyChord => 90,
+                        _ => 40,
+                    };
+                    tokio::time::sleep(Duration::from_millis(inter_ms)).await;
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
+        if let Ok(ref fresh) = post_obs {
+            *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
+        }
+
+        self.record_replay_step(
+            obs,
+            &primary_action,
+            RiskTier::Standard,
+            "Allowed",
+            "Executed",
+            started,
+        );
+
+        let (mut resp_json, post_jpeg, post_live_jpeg) = match post_obs {
+            Ok(fresh) => {
+                let mut val = fresh.to_observation_json();
+                val["ok"] = json!(true);
+                val["step"] = json!(step_num);
+                val["summary"] = json!(plan.step_label);
+                val["browser"] = json!(browser);
+                val["requested_url"] = json!(validated_url);
+                (val, fresh.masked_jpeg, fresh.live_stream_jpeg)
+            }
+            Err(_) => (
+                json!({
+                    "ok": true,
+                    "step": step_num,
+                    "summary": plan.step_label,
+                    "browser": browser,
+                    "requested_url": validated_url,
+                    "active_window": obs.active_window,
+                }),
+                None,
+                None,
+            ),
+        };
+        resp_json["latency_ms"] = json!(elapsed_ms(started));
+
+        self.runtime.log_session(
+            "INFO",
+            "live_tool.done",
+            &format!(
+                "step={step_num} tool=open_url latency_ms={} active_window=\"{}\" window_title=\"{}\"",
+                elapsed_ms(started),
+                resp_json
+                    .get("active_window")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                resp_json
+                    .get("window_title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ),
+        );
+
+        DesktopToolOutcome {
+            tool_name: "open_url".to_owned(),
             call_id: call_id.to_owned(),
             status: DesktopToolStatus::Executed,
             step_label: plan.step_label,
@@ -1944,7 +2829,6 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         }
 
         let mut completed: Vec<String> = Vec::with_capacity(steps.len());
-        let mut needs_obs_refresh = false;
 
         for (idx, step_val) in steps.iter().enumerate() {
             if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
@@ -2067,13 +2951,6 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 };
             }
 
-            // If an earlier step focused/launched a new window and this step uses screen coords
-            // or typing, refresh observation so monitor_bounds + active_window are 100% accurate!
-            if needs_obs_refresh {
-                self.invalidate_observation_cache().await;
-                needs_obs_refresh = false;
-            }
-
             let sub_call_id = format!("{call_id}-b{idx}");
             let sub_res = self
                 .execute_single_batch_substep(
@@ -2091,13 +2968,13 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
 
             match sub_res {
                 Ok(summary) => {
-                    if sub_tool == "launch_or_focus_app" {
-                        needs_obs_refresh = true;
-                    }
+                    // `launch_or_focus_app` already refreshed & verified `last_observation`
+                    // inside `execute_single_batch_substep`, so chained steps immediately see the
+                    // newly focused app without firing into the previous window!
                     completed.push(summary);
                     if idx + 1 < steps.len() {
                         let gap_ms = if sub_tool == "launch_or_focus_app" {
-                            60
+                            40
                         } else {
                             45
                         };
@@ -2617,6 +3494,78 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             }
         }
 
+        // Post-focus verification inside `batch_actions`: if `launch_or_focus_app` failed to move
+        // focus off the prior app (e.g. `foot` terminal), HALT the batch immediately BEFORE any
+        // chained `press_keys` or `type_text` executes into the wrong app!
+        if sub_tool == "launch_or_focus_app" {
+            self.invalidate_observation_cache().await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let mut post_focus = capture_desktop_observation(self.driver.as_ref(), true).await;
+            if let Some(requested_app) = sub_args
+                .get("app_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let matched_now = post_focus.as_ref().is_ok_and(|f| {
+                    active_window_matches_app_name(
+                        &f.frame.active_app_name,
+                        &f.frame.active_window_title,
+                        requested_app,
+                    )
+                });
+                if !matched_now {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    post_focus = capture_desktop_observation(self.driver.as_ref(), true).await;
+                }
+                if let Ok(fresh) = post_focus {
+                    *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
+                    if !active_window_matches_app_name(
+                        &fresh.frame.active_app_name,
+                        &fresh.frame.active_window_title,
+                        requested_app,
+                    ) {
+                        let reason = format!(
+                            "focus did not switch to '{requested_app}'; active window is still '{}' (title=\"{}\") — halted remaining batch steps",
+                            fresh.active_window, fresh.active_window_title
+                        );
+                        if let Some(primary) = plan.ops.first() {
+                            let act = primary.as_policy_action(&obs);
+                            self.record_replay_step(
+                                &obs,
+                                &act,
+                                RiskTier::Standard,
+                                &reason,
+                                "FocusFailed",
+                                started,
+                            );
+                        }
+                        let mut resp = fresh.to_observation_json();
+                        resp["ok"] = json!(false);
+                        resp["status"] = json!("focus_failed");
+                        resp["requested_app"] = json!(requested_app);
+                        resp["reason"] = json!(reason);
+                        resp["instruction"] = json!(
+                            "Focus did not switch to the requested app, so remaining steps were aborted before hitting the wrong window."
+                        );
+                        resp["latency_ms"] = json!(elapsed_ms(started));
+                        return Err(Box::new(DesktopToolOutcome {
+                            tool_name: sub_tool.to_owned(),
+                            call_id: sub_call_id.to_owned(),
+                            status: DesktopToolStatus::Failed { reason },
+                            step_label: format!("Step {step_num}: Could not focus {requested_app}"),
+                            response_json: resp,
+                            post_frame_jpeg: fresh.masked_jpeg,
+                            post_live_stream_jpeg: fresh.live_stream_jpeg,
+                            latency_ms: elapsed_ms(started),
+                        }));
+                    }
+                }
+            } else if let Ok(fresh) = post_focus {
+                *self.last_observation.lock().await = Some((Instant::now(), fresh));
+            }
+        }
+
         if let Some(primary) = plan.ops.first() {
             let act = primary.as_policy_action(&obs);
             self.record_replay_step_with_grounding(
@@ -2984,9 +3933,12 @@ pub async fn run_fast_gemini_vision_loop<D: DesktopDriver + 'static>(
                     };
                 }
                 DesktopToolStatus::Failed { .. } => {
-                    // Feed recoverable tool errors back to Gemini so it can adapt (e.g. click
-                    // an alternate control or focus the right window).
+                    // Feed recoverable tool errors + fresh screenshot back to Gemini so it can
+                    // adapt (e.g. see a browser Profile Picker or click an alternate control).
                     steps_executed += 1;
+                    if outcome.post_frame_jpeg.is_some() {
+                        latest_jpeg = outcome.post_frame_jpeg;
+                    }
                     fn_responses.push((tc.name, outcome.response_json));
                 }
             }
@@ -3133,7 +4085,7 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label: format!("Step {step_num}: Opening {app_name}…"),
                 ops: vec![ToolOp::DriverAction(action)],
-                post_settle_ms: 50,
+                post_settle_ms: 80,
             })
         }
         "click" => {
@@ -3221,12 +4173,19 @@ fn translate_tool_call(
                 width: 4,
                 height: 4,
             };
+            let target_app_name = args
+                .get("_grounded_app_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&obs.frame.active_app_name)
+                .to_owned();
             let action = Action {
                 id: format!("tool-click-{uid}"),
                 kind,
                 target: Some(TargetRef {
                     window_id: obs.frame.active_window_id.clone(),
-                    app_name: obs.frame.active_app_name.clone(),
+                    app_name: target_app_name,
                     domain: None,
                     control_id: hit_ctrl.map(|c| c.id.clone()),
                     label: effective_label.clone(),
@@ -3666,13 +4625,214 @@ fn parse_int_arg(args: &Value, key: &str) -> Option<i32> {
     })
 }
 
-/// Selects a visible window bounding rectangle on the captured monitor to crop for
-/// high-precision GUI grounding when `target` explicitly references that window (e.g.
-/// `"Write button in Thunderbird"` or `"Symbiosis agent in Orca left sidebar"`).
-///
-/// Skips tiny/fullscreen windows and global desktop-bar targets so only genuine sub-monitor
-/// window crops are returned.
-pub fn select_target_window_crop(target: &str, obs: &DesktopObservationSnapshot) -> Option<Rect> {
+/// Resolved target window crop across ANY visible monitor for high-precision grounding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetWindowCrop {
+    pub app_name: String,
+    pub bounds: Rect,
+    pub monitor_name: Option<String>,
+    pub monitor_bounds: Rect,
+    pub cross_monitor: bool,
+}
+
+/// Returns `true` when the currently focused window (`active_app`, `active_title`) genuinely
+/// matches `requested_app` (preventing false positives where focus stayed on a terminal like
+/// `foot` or an IDE whose title happens to mention the requested app).
+pub fn active_window_matches_app_name(
+    active_app: &str,
+    active_title: &str,
+    requested_app: &str,
+) -> bool {
+    let active_lower = active_app.trim().to_ascii_lowercase();
+    let title_lower = active_title.trim().to_ascii_lowercase();
+    let req_lower = requested_app.trim().to_ascii_lowercase();
+    if active_lower.is_empty() || req_lower.is_empty() {
+        return false;
+    }
+    if active_lower == req_lower {
+        return true;
+    }
+
+    let req_aliases: Vec<&str> = match req_lower.as_str() {
+        "brave" | "brave browser" | "brave-browser" => vec!["brave"],
+        "thunderbird" | "mail" | "email" | "mozilla thunderbird" => vec!["thunderbird"],
+        "chrome" | "google chrome" | "google-chrome" => vec!["chrome"],
+        "chromium" => vec!["chromium"],
+        "firefox" | "mozilla firefox" => vec!["firefox"],
+        "zen" | "zen browser" => vec!["zen"],
+        "edge" | "microsoft edge" => vec!["edge", "msedge"],
+        "orca" | "orca ide" | "orca-ide" => vec!["orca"],
+        "vscode" | "vs code" | "visual studio code" | "code" => vec!["code", "codium"],
+        "files" | "file manager" | "nautilus" | "dolphin" | "thunar" | "finder" => {
+            vec!["nautilus", "dolphin", "thunar", "files", "finder", "nemo"]
+        }
+        "terminal" | "shell" | "console" => vec![
+            "foot",
+            "kitty",
+            "alacritty",
+            "ghostty",
+            "wezterm",
+            "konsole",
+            "gnome-terminal",
+            "terminal",
+            "iterm",
+            "warp",
+        ],
+        "symbiosis" | "symbiosis desktop" => vec!["symbiosis"],
+        _ => Vec::new(),
+    };
+
+    let active_tail = active_lower.rsplit('.').next().unwrap_or(&active_lower);
+    let active_tokens: Vec<&str> = active_tail
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.len() >= 2)
+        .collect();
+
+    if !req_aliases.is_empty()
+        && req_aliases
+            .iter()
+            .any(|alias| active_lower.contains(alias) || active_tokens.contains(alias))
+    {
+        return true;
+    }
+
+    let req_tokens: Vec<&str> = req_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| {
+            s.len() >= 3
+                && !matches!(
+                    *s,
+                    "app" | "application" | "browser" | "open" | "launch" | "the" | "new"
+                )
+        })
+        .collect();
+
+    if active_lower.contains(&req_lower)
+        || req_lower.contains(active_tail)
+        || req_tokens
+            .iter()
+            .any(|tok| active_tokens.contains(tok) || (tok.len() >= 4 && active_tail.contains(tok)))
+    {
+        return true;
+    }
+
+    // Never match a terminal or code editor by window title alone when the user asked for a
+    // non-terminal app (prevents `foot` titled "thunderbird" from passing as Thunderbird!).
+    let active_is_terminal_or_ide = is_terminal_app(&active_lower)
+        || active_lower.contains("orca")
+        || active_lower.contains("code")
+        || active_lower.contains("nvim")
+        || active_lower.contains("vim");
+    if active_is_terminal_or_ide && !is_terminal_app(&req_lower) && req_lower != "terminal" {
+        return false;
+    }
+
+    if !title_lower.is_empty() {
+        if !req_aliases.is_empty()
+            && req_aliases.iter().any(|alias| {
+                title_lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|wt| wt == *alias)
+            })
+        {
+            return true;
+        }
+        if req_tokens.iter().any(|tok| {
+            tok.len() >= 4
+                && title_lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|wt| wt == *tok)
+        }) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Detects when a focused browser window is showing a Profile Picker / startup profile selector
+/// (such as Brave's bare `"Brave"` profile chooser window) rather than an active tabbed browser
+/// window capable of accepting `Ctrl+T` + URL navigation.
+pub fn detect_browser_profile_picker(
+    app_name: &str,
+    window_title: &str,
+    controls: &[ControlNode],
+) -> Option<String> {
+    let app_lower = app_name.trim().to_ascii_lowercase();
+    let title_trimmed = window_title.trim();
+    let title_lower = title_trimmed.to_ascii_lowercase();
+
+    let is_brave = app_lower.contains("brave");
+    let is_chrome = app_lower.contains("chrome") || app_lower.contains("chromium");
+    let is_firefox = app_lower.contains("firefox") || app_lower.contains("zen");
+    let is_edge = app_lower.contains("edge") || app_lower.contains("vivaldi");
+    if !(is_brave || is_chrome || is_firefox || is_edge) {
+        return None;
+    }
+
+    let title_is_picker = (is_brave
+        && (title_lower == "brave"
+            || title_lower == "brave browser"
+            || title_lower.contains("who's using brave")
+            || title_lower.contains("profile picker")))
+        || (is_chrome
+            && (title_lower == "google chrome"
+                || title_lower == "chrome"
+                || title_lower == "chromium"
+                || title_lower.contains("who's using chrome")
+                || title_lower.contains("profile picker")))
+        || (is_firefox
+            && (title_lower.contains("choose user profile")
+                || title_lower.contains("profile manager")))
+        || (is_edge
+            && (title_lower == "microsoft edge"
+                || title_lower == "edge"
+                || title_lower.contains("who's using edge")))
+        || title_lower.contains("choose your profile")
+        || title_lower.contains("select a profile");
+
+    if title_is_picker {
+        return Some(format!(
+            "Browser '{}' is showing its Profile Picker window (title=\"{title_trimmed}\") rather than an open browser tab",
+            app_name.trim()
+        ));
+    }
+
+    let has_address_bar = controls.iter().any(|c| {
+        let lbl = c.label.to_ascii_lowercase();
+        lbl.contains("address and search bar")
+            || lbl.contains("address bar")
+            || lbl.contains("new tab")
+            || lbl.contains("reload")
+    });
+    if !has_address_bar {
+        let has_picker_cue = controls.iter().any(|c| {
+            let lbl = c.label.to_ascii_lowercase();
+            lbl.contains("who's using brave")
+                || lbl.contains("who's using chrome")
+                || lbl.contains("guest profile")
+                || lbl.contains("add new profile")
+                || lbl.contains("manage profiles")
+                || lbl.contains("choose your profile")
+        });
+        if has_picker_cue {
+            return Some(format!(
+                "Browser '{}' appears to be displaying a Profile Picker dialog",
+                app_name.trim()
+            ));
+        }
+    }
+
+    None
+}
+
+/// Selects a visible window across ALL active monitors to capture & crop for high-precision GUI
+/// grounding when `target` explicitly references that window (e.g. `"URL bar in Brave"` on
+/// `HDMI-A-1` while `DP-1` is focused, or `"Write button in Thunderbird"` on `DP-1`).
+pub fn select_target_window_across_monitors(
+    target: &str,
+    obs: &DesktopObservationSnapshot,
+) -> Option<TargetWindowCrop> {
     let lower = target.to_ascii_lowercase();
     if [
         "taskbar",
@@ -3699,25 +4859,34 @@ pub fn select_target_window_crop(target: &str, obs: &DesktopObservationSnapshot)
         return None;
     }
 
-    let mon = obs.monitor_bounds;
-    let mon_w = mon.width.max(1);
-    let mon_h = mon.height.max(1);
-    let mut best: Option<(u8, Rect)> = None;
+    let candidates = if obs.frame.all_visible_windows.is_empty() {
+        &obs.frame.visible_windows
+    } else {
+        &obs.frame.all_visible_windows
+    };
 
-    for win in &obs.frame.visible_windows {
+    let mut best: Option<(u8, TargetWindowCrop)> = None;
+
+    for win in candidates {
+        if is_excluded_vault_window(&win.app_name, &win.title) {
+            continue;
+        }
         let b = win.bounds;
         if b.width < 200 || b.height < 150 {
             continue;
         }
-        // No benefit cropping a window that already fills >92% of both monitor axes.
-        if u64::from(b.width) * 100 >= u64::from(mon_w) * 92
-            && u64::from(b.height) * 100 >= u64::from(mon_h) * 92
+        let win_mon_bounds = win.monitor_bounds.unwrap_or(obs.monitor_bounds);
+        let cross_monitor = match (&win.monitor_name, &obs.monitor_name) {
+            (Some(wm), Some(om)) => !wm.eq_ignore_ascii_case(om),
+            _ => !rect_contains_point(obs.monitor_bounds, b.center()),
+        };
+
+        // On the SAME monitor, skip cropping a window that already fills >92% of both axes.
+        // On ANOTHER monitor, ALWAYS select it so we capture THAT monitor instead of the wrong one!
+        if !cross_monitor
+            && u64::from(b.width) * 100 >= u64::from(obs.monitor_bounds.width.max(1)) * 92
+            && u64::from(b.height) * 100 >= u64::from(obs.monitor_bounds.height.max(1)) * 92
         {
-            continue;
-        }
-        // Must overlap the captured monitor.
-        let center = b.center();
-        if !rect_contains_point(mon, center) {
             continue;
         }
 
@@ -3744,19 +4913,39 @@ pub fn select_target_window_crop(target: &str, obs: &DesktopObservationSnapshot)
             });
 
         if app_match || title_match {
-            let rank = match (app_match, win.focused) {
-                (true, true) => 0,
-                (true, false) => 1,
-                (false, true) => 2,
-                (false, false) => 3,
+            let is_picker = detect_browser_profile_picker(&win.app_name, &win.title, &[]).is_some();
+            let rank = match (app_match, is_picker, win.focused) {
+                (true, false, true) => 0,
+                (true, false, false) => 1,
+                (true, true, true) => 2,
+                (true, true, false) => 3,
+                (false, false, true) => 4,
+                (false, false, false) => 5,
+                (false, true, _) => 6,
             };
-            if best.is_none_or(|(r, _)| rank < r) {
-                best = Some((rank, b));
+            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                best = Some((
+                    rank,
+                    TargetWindowCrop {
+                        app_name: win.app_name.clone(),
+                        bounds: b,
+                        monitor_name: win.monitor_name.clone(),
+                        monitor_bounds: win_mon_bounds,
+                        cross_monitor,
+                    },
+                ));
             }
         }
     }
 
-    best.map(|(_, rect)| rect)
+    best.map(|(_, crop)| crop)
+}
+
+/// Selects a visible window bounding rectangle on the captured monitor to crop for
+/// high-precision GUI grounding when `target` explicitly references that window (e.g.
+/// `"Write button in Thunderbird"` or `"Symbiosis agent in Orca left sidebar"`).
+pub fn select_target_window_crop(target: &str, obs: &DesktopObservationSnapshot) -> Option<Rect> {
+    select_target_window_across_monitors(target, obs).map(|crop| crop.bounds)
 }
 
 fn rect_contains_point(rect: Rect, pt: Point) -> bool {

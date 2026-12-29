@@ -193,6 +193,7 @@ struct MaskedMacCapture {
     blackout_rects: Vec<Rect>,
     active_window_id: String,
     active_app_name: String,
+    active_window_title: String,
     monitor_bounds: Rect,
     scale_x: f64,
     scale_y: f64,
@@ -391,12 +392,13 @@ impl MacOsCapture {
             &scaled_blackout,
         );
 
-        let (active_window_id, active_app_name) = match active_win {
+        let (active_window_id, active_app_name, active_window_title) = match active_win {
             Some(w) => (
                 format!("cg:{}:pid:{}", w.window_id, w.owner_pid),
                 w.owner_name.clone(),
+                w.title.clone(),
             ),
-            None => ("cg:0".to_owned(), "macOS".to_owned()),
+            None => ("cg:0".to_owned(), "macOS".to_owned(), String::new()),
         };
 
         let focused_window_num = active_win.map(|w| w.window_id);
@@ -414,6 +416,8 @@ impl MacOsCapture {
                 title: w.title.clone(),
                 bounds: w.bounds,
                 focused: Some(w.window_id) == focused_window_num,
+                monitor_name: None,
+                monitor_bounds: None,
             })
             .collect();
 
@@ -433,6 +437,7 @@ impl MacOsCapture {
             blackout_rects: logical_blackout,
             active_window_id,
             active_app_name,
+            active_window_title,
             monitor_bounds,
             scale_x: raw.scale_x,
             scale_y: raw.scale_y,
@@ -472,7 +477,10 @@ impl MacOsCapture {
             blackout_rects: cap.blackout_rects,
             active_window_id: cap.active_window_id,
             active_app_name: cap.active_app_name,
+            active_window_title: cap.active_window_title,
+            monitor_name: None,
             monitor_bounds: Some(cap.monitor_bounds),
+            all_visible_windows: cap.visible_windows.clone(),
             visible_windows: cap.visible_windows,
         })
     }

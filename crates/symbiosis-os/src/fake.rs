@@ -15,8 +15,11 @@ struct FakeState {
     epoch: u64,
     active_window_id: String,
     active_app_name: String,
+    active_window_title: String,
+    monitor_name: Option<String>,
     monitor_bounds: Option<Rect>,
     visible_windows: Vec<VisibleWindowBounds>,
+    all_visible_windows: Vec<VisibleWindowBounds>,
     controls: Vec<ControlNode>,
     executed_actions: Vec<Action>,
     cursor: Point,
@@ -25,6 +28,9 @@ struct FakeState {
     released_count: u32,
     masked_jpeg: Option<Vec<u8>>,
     live_stream_jpeg: Option<Vec<u8>>,
+    monitor_region_jpegs: HashMap<String, Vec<u8>>,
+    captured_monitor_regions: Vec<(Option<String>, Rect)>,
+    simulate_focus_failure: bool,
 }
 
 /// Deterministic in-memory [`DesktopDriver`] + [`SecretStore`] for cross-OS CI testing.
@@ -46,8 +52,11 @@ impl FakeDesktop {
                 epoch: 0,
                 active_window_id: window_id.into(),
                 active_app_name: app_name.into(),
+                active_window_title: String::new(),
+                monitor_name: None,
                 monitor_bounds: None,
                 visible_windows: Vec::new(),
+                all_visible_windows: Vec::new(),
                 controls: Vec::new(),
                 executed_actions: Vec::new(),
                 cursor: Point { x: 0, y: 0 },
@@ -56,8 +65,16 @@ impl FakeDesktop {
                 released_count: 0,
                 masked_jpeg: None,
                 live_stream_jpeg: None,
+                monitor_region_jpegs: HashMap::new(),
+                captured_monitor_regions: Vec::new(),
+                simulate_focus_failure: false,
             }),
         }
+    }
+
+    pub fn set_simulate_focus_failure(&self, fail: bool) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.simulate_focus_failure = fail;
     }
 
     pub fn set_controls(&self, controls: Vec<ControlNode>) {
@@ -75,10 +92,38 @@ impl FakeDesktop {
         guard.visible_windows = windows;
     }
 
+    pub fn set_all_visible_windows(&self, windows: Vec<VisibleWindowBounds>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.all_visible_windows = windows;
+    }
+
+    pub fn set_monitor_name(&self, name: Option<String>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.monitor_name = name;
+    }
+
     pub fn set_active_window(&self, window_id: impl Into<String>, app_name: impl Into<String>) {
         let mut guard = self.state.lock().expect("lock fake state");
         guard.active_window_id = window_id.into();
         guard.active_app_name = app_name.into();
+    }
+
+    pub fn set_active_window_title(&self, title: impl Into<String>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.active_window_title = title.into();
+    }
+
+    pub fn set_monitor_region_jpeg(&self, monitor_name: impl Into<String>, jpeg: Vec<u8>) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard.monitor_region_jpegs.insert(monitor_name.into(), jpeg);
+    }
+
+    pub fn captured_monitor_regions(&self) -> Vec<(Option<String>, Rect)> {
+        self.state
+            .lock()
+            .expect("lock fake state")
+            .captured_monitor_regions
+            .clone()
     }
 
     pub fn set_masked_jpeg(&self, jpeg: Option<Vec<u8>>) {
@@ -133,7 +178,14 @@ impl CaptureDriver for FakeDesktop {
             blackout_rects,
             active_window_id: guard.active_window_id.clone(),
             active_app_name: guard.active_app_name.clone(),
+            active_window_title: guard.active_window_title.clone(),
+            monitor_name: guard.monitor_name.clone(),
             monitor_bounds: guard.monitor_bounds,
+            all_visible_windows: if guard.all_visible_windows.is_empty() {
+                guard.visible_windows.clone()
+            } else {
+                guard.all_visible_windows.clone()
+            },
             visible_windows: guard.visible_windows.clone(),
         })
     }
@@ -154,6 +206,25 @@ impl CaptureDriver for FakeDesktop {
             .clone()
             .or_else(|| guard.masked_jpeg.clone()))
     }
+
+    async fn capture_monitor_region_jpeg(
+        &self,
+        monitor_name: Option<&str>,
+        region: Rect,
+        _max_width: u32,
+        _quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        let mut guard = self.state.lock().expect("lock fake state");
+        guard
+            .captured_monitor_regions
+            .push((monitor_name.map(str::to_owned), region));
+        if let Some(mon) = monitor_name
+            && let Some(bytes) = guard.monitor_region_jpegs.get(mon)
+        {
+            return Ok(Some(bytes.clone()));
+        }
+        Ok(guard.masked_jpeg.clone())
+    }
 }
 
 #[async_trait]
@@ -171,6 +242,49 @@ impl InputDriver for FakeDesktop {
             && let Some(bounds) = target.bounds
         {
             guard.cursor = bounds.center();
+        }
+        if matches!(
+            action.kind,
+            symbiosis_protocol::ActionKind::LaunchApp | symbiosis_protocol::ActionKind::FocusWindow
+        ) && !guard.simulate_focus_failure
+        {
+            let requested = action
+                .payload
+                .as_deref()
+                .or_else(|| action.target.as_ref().map(|t| t.app_name.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(req) = requested {
+                let req_lower = req.to_ascii_lowercase();
+                let matched = guard
+                    .all_visible_windows
+                    .iter()
+                    .chain(guard.visible_windows.iter())
+                    .find(|w| {
+                        let app_l = w.app_name.to_ascii_lowercase();
+                        app_l == req_lower
+                            || app_l.contains(&req_lower)
+                            || req_lower.contains(&app_l)
+                            || app_l
+                                .rsplit('.')
+                                .next()
+                                .is_some_and(|tail| tail == req_lower || tail.contains(&req_lower))
+                    })
+                    .cloned();
+                if let Some(win) = matched {
+                    guard.active_app_name = win.app_name;
+                    guard.active_window_title = win.title;
+                    if win.monitor_name.is_some() {
+                        guard.monitor_name = win.monitor_name;
+                    }
+                    if win.monitor_bounds.is_some() {
+                        guard.monitor_bounds = win.monitor_bounds;
+                    }
+                } else {
+                    req.clone_into(&mut guard.active_app_name);
+                    guard.active_window_id = format!("win-{}", req_lower.replace(' ', "-"));
+                }
+            }
         }
         guard.executed_actions.push(action.clone());
         Ok(())

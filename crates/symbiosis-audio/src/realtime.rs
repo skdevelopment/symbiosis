@@ -49,7 +49,7 @@ Rules: \
 4. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])] or [click_target('Search bar in Brave'), type_text('burgers', submit=true)]) so you complete them in one fast turn. \
 5. When using raw click(x, y) or move_mouse(x, y), screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
 6. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
-7. NEVER claim an action succeeded before the tool confirms it. If a tool returns status 'awaiting_user_approval', pause and briefly ask the user to click Allow on screen. If blocked_by_safety, explain briefly. \
+7. NEVER claim an action succeeded or a site opened before the tool confirms ok=true. If launch_or_focus_app returns status 'focus_failed', tell the user honestly and retry or ask. If open_url returns status 'profile_picker_blocking', look at the fresh screenshot of the browser profile picker, ask the user which profile to use (or click the requested profile with click_target), and only then open the URL — NEVER say the website is already open while the profile picker is showing. If a tool returns status 'awaiting_user_approval', pause and briefly ask the user to click Allow on screen. If blocked_by_safety, explain briefly. \
 8. If the user interrupts or says stop, stop acting immediately.";
 
 /// Structured response payload sent back to Gemini Live via `toolResponse.functionResponses[]`.
@@ -736,10 +736,10 @@ impl GeminiLiveConfig {
         let aad = if self.automatic_activity_detection {
             json!({
                 "disabled": false,
-                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
                 "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                "silenceDurationMs": 280,
-                "prefixPaddingMs": 120
+                "silenceDurationMs": 450,
+                "prefixPaddingMs": 160
             })
         } else {
             json!({

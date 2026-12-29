@@ -937,8 +937,11 @@ impl CaptureDriver for X11DesktopDriver {
             blackout_rects,
             active_window_id: format!("x11:0x{:x}", meta.window),
             active_app_name: meta.app_name,
+            active_window_title: meta.title,
+            monitor_name: None,
             monitor_bounds: None,
             visible_windows: Vec::new(),
+            all_visible_windows: Vec::new(),
         })
     }
 

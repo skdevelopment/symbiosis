@@ -961,8 +961,11 @@ mod tests {
             blackout_rects: vec![],
             active_window_id: "win-dialog".to_owned(),
             active_app_name: "SystemDialog".to_owned(),
+            active_window_title: String::new(),
+            monitor_name: None,
             monitor_bounds: None,
             visible_windows: Vec::new(),
+            all_visible_windows: Vec::new(),
         }
     }
 

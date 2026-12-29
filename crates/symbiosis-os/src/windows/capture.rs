@@ -549,6 +549,7 @@ struct MaskedWinCapture {
     blackout_rects: Vec<Rect>,
     active_window_id: String,
     active_app_name: String,
+    active_window_title: String,
 }
 
 /// Windows 10/11 persistent DXGI/GDI capture engine with calibrated 65,536-entry HDR LUT.
@@ -630,6 +631,7 @@ impl WindowsCapture {
             blackout_rects,
             active_window_id,
             active_app_name,
+            active_window_title: fg_title,
         })
     }
 
@@ -664,6 +666,8 @@ impl WindowsCapture {
             blackout_rects: cap.blackout_rects,
             active_window_id: cap.active_window_id,
             active_app_name: cap.active_app_name,
+            active_window_title: cap.active_window_title,
+            monitor_name: None,
             monitor_bounds: Some(Rect {
                 x: 0,
                 y: 0,
@@ -671,6 +675,7 @@ impl WindowsCapture {
                 height: cap.height.max(1),
             }),
             visible_windows: Vec::new(),
+            all_visible_windows: Vec::new(),
         })
     }
 

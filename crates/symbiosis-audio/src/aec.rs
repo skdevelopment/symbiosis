@@ -524,16 +524,20 @@ impl PbfdafAec {
         let far_or_tail = self.far_end_active || self.far_end_hangover_blocks > 0;
 
         // Genuine human barge-in during playback:
-        // - After filter convergence (`shadow_transfers > 0`): residual error exceeds echo estimate
-        //   AND clears a sensible human-voice RMS floor (~-30 dBFS) so faint echo never trips it.
-        // - Even before initial convergence: very strong near-end speech (`fg_rms > 0.08` and
-        //   `mic_energy > 1.8 * far_energy`) can still break through immediately!
-        let converged_barge_in = self.shadow_transfers > 0
-            && fg_rms > 0.03
-            && (fg_energy > echo_est_energy * 0.55 + 1e-4)
-            && (shadow_energy > 0.42 * mic_energy);
-        let loud_unconverged_barge_in =
-            self.shadow_transfers == 0 && fg_rms > 0.08 && mic_energy > far_energy * 1.8 + 0.02;
+        // - Only trust linear double-talk detection AFTER the filter has achieved real
+        //   cancellation (`erle_db >= 6.0` and `shadow_transfers >= 3`), preventing unconverged
+        //   filters (e.g. separate USB DAC/mic clocks or >192 ms room+buffer lag) from falsely
+        //   marking speaker echo as double-talk and disabling residual suppression!
+        // - When unconverged: require genuinely loud near-field human speech (`fg_rms > 0.14`
+        //   and `mic_energy > 2.4 * far_energy + 0.03`) to break through.
+        let erle_ratio = (self.smooth_mic_energy / self.smooth_err_energy.max(1e-9)).max(1e-6);
+        let current_erle_db = 10.0 * erle_ratio.log10();
+        let converged_barge_in = self.shadow_transfers >= 3
+            && current_erle_db >= 6.0
+            && fg_rms > 0.04
+            && (fg_energy > echo_est_energy * 0.80 + 1e-4)
+            && (shadow_energy > 0.48 * mic_energy);
+        let loud_unconverged_barge_in = fg_rms > 0.14 && mic_energy > far_energy * 2.4 + 0.03;
         let near_end_suspected = far_or_tail && (converged_barge_in || loud_unconverged_barge_in);
 
         if self.far_end_active {

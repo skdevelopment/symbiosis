@@ -63,11 +63,13 @@ pub use instant::{InstantCommand, InstantMatch, InstantMatcher};
 pub use live_tools::{
     DEFAULT_FAST_VISION_MAX_STEPS, DesktopObservationSnapshot, DesktopToolExecutor,
     DesktopToolOutcome, DesktopToolStatus, FAST_VISION_SYSTEM_INSTRUCTION, FastVisionLoopOutcome,
-    ToolCancellationRegistry, ToolTranslationError, UiElementSummary, VisibleWindowSummary,
-    capture_desktop_observation, capture_desktop_observation_for_live_stream,
-    desktop_pixel_to_normalized, extract_jpeg_dimensions, fast_vision_tool_declarations,
+    TargetWindowCrop, ToolCancellationRegistry, ToolTranslationError, UiElementSummary,
+    VisibleWindowSummary, active_window_matches_app_name, capture_desktop_observation,
+    capture_desktop_observation_for_live_stream, desktop_pixel_to_normalized,
+    detect_browser_profile_picker, extract_jpeg_dimensions, fast_vision_tool_declarations,
     normalize_key_chord_array, normalized_to_desktop_pixel, normalized_to_pixel,
-    pixel_to_normalized, run_fast_gemini_vision_loop, validate_http_url,
+    pixel_to_normalized, run_fast_gemini_vision_loop, select_target_window_across_monitors,
+    select_target_window_crop, validate_http_url,
 };
 pub use live_wiring::{
     BrokerLiveExecutionHook, LiveBrokerOptions, LiveBrokerReadyInfo, LiveDriverKind,

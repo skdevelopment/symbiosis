@@ -245,6 +245,12 @@ pub struct LiveVoiceController {
     artefact_filter: WhisperArtefactFilter,
     resampler_to_24k: Resampler,
 
+    // Playback-aware echo guard state (works with both Linux PipeWire WebRTC AEC3
+    // and cross-platform software fallback on Linux/macOS/Windows)
+    hardware_aec_active: bool,
+    echo_barge_streak: usize,
+    echo_barge_hangover: usize,
+
     // Local STT + speculative pipeline
     local_stt: Option<Arc<Mutex<BoxedSttEngine>>>,
     speculative: SpeculativeStt,
@@ -300,6 +306,9 @@ impl LiveVoiceController {
             barge_in: BargeInFilter::new(config.barge_in_min_words),
             artefact_filter: WhisperArtefactFilter::new(),
             resampler_to_24k,
+            hardware_aec_active: false,
+            echo_barge_streak: 0,
+            echo_barge_hangover: 0,
             local_stt,
             speculative: SpeculativeStt::new(),
             active_speculative_gen: None,
@@ -401,6 +410,17 @@ impl LiveVoiceController {
     /// back between `NON_BLOCKING` and conservative `BLOCKING` desktop tool declarations.
     pub fn gemini_non_blocking_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.gemini_non_blocking_active)
+    }
+
+    /// Updates whether an OS/PipeWire hardware-grade AEC (such as `libspa-aec-webrtc`) is
+    /// actively processing the microphone stream ahead of [`LiveVoiceController`].
+    pub const fn set_hardware_aec_active(&mut self, active: bool) {
+        self.hardware_aec_active = active;
+    }
+
+    /// Returns `true` when OS/PipeWire AEC is confirmed active for this session.
+    pub const fn hardware_aec_active(&self) -> bool {
+        self.hardware_aec_active
     }
 
     /// Updates the trigger mode (`PushToTalk` vs `HandsFreeVad`).
@@ -754,6 +774,32 @@ impl LiveVoiceController {
         frame: &Pcm16Frame,
         speaker_ref: Option<&[f32]>,
     ) -> Result<(), AudioError> {
+        let playback_active = speaker_ref.is_some_and(|r| !r.is_empty());
+        self.process_frame_with_playback_state(frame, speaker_ref, playback_active)
+            .await
+    }
+
+    /// Processes one `20 ms` mono [`Pcm16Frame`] with explicit speaker playback state and
+    /// cross-platform playback-aware echo protection:
+    /// - When `playback_active == false`: **100% raw unclipped mic audio** flows straight through
+    ///   (never clipping the start of a spoken user command!).
+    /// - When `playback_active == true` and OS/PipeWire WebRTC AEC3 is confirmed active
+    ///   (`hardware_aec_active == true`): skips redundant software `PbfdafAec` and applies a light
+    ///   residual-echo / convergence-transient gate (`~-28 dBFS` for `60 ms`) so speaker bleed and
+    ///   micro-noises NEVER fire `START_OF_ACTIVITY_INTERRUPTS`, while real near-field human
+    ///   barge-in still passes cleanly!
+    /// - When `playback_active == true` and OS/PipeWire AEC is unavailable (`hardware_aec_active == false`,
+    ///   e.g. Linux fallback, macOS, Windows): runs `PbfdafAec` and suppresses unconverged speaker
+    ///   echo to silence unless `PbfdafAec` achieved real convergence (`ERLE >= 6 dB`) with double-talk
+    ///   OR sustained loud near-field human speech (`>= 0.14` RMS for `80 ms`) is detected!
+    /// - Out-of-band `TripleClapDetector` emergency stop ALWAYS runs on raw mic audio!
+    #[allow(clippy::too_many_lines)]
+    pub async fn process_frame_with_playback_state(
+        &mut self,
+        frame: &Pcm16Frame,
+        speaker_ref: Option<&[f32]>,
+        playback_active: bool,
+    ) -> Result<(), AudioError> {
         if frame.samples.is_empty() {
             return Ok(());
         }
@@ -780,12 +826,64 @@ impl LiveVoiceController {
             return Ok(());
         }
 
-        // 2. Echo cancellation when speaker playback reference is supplied.
-        let clean_pcm = match (self.config.enable_aec, speaker_ref) {
-            (true, Some(ref_pcm)) if !ref_pcm.is_empty() => {
-                self.aec.process_frame(&raw_pcm, ref_pcm)
+        // 2. Playback-aware acoustic echo cancellation & residual echo guard.
+        let clean_pcm = if !playback_active {
+            // Speaker + DAC/room echo tail is completely silent -> 100% raw unclipped mic!
+            self.echo_barge_streak = 0;
+            self.echo_barge_hangover = 0;
+            raw_pcm
+        } else if self.hardware_aec_active {
+            // PipeWire WebRTC AEC3 already cancelled speaker echo (-35 to -48 dB). Guard ONLY
+            // against faint residual echo / initial ~100ms convergence transient (~-47 dBFS)
+            // while allowing real near-field human speech (~-24 to -10 dBFS) to barge in cleanly.
+            let rms = frame_rms_f32(&raw_pcm);
+            if rms >= 0.040 {
+                self.echo_barge_streak = self.echo_barge_streak.saturating_add(1);
+                if self.echo_barge_streak >= 3 {
+                    self.echo_barge_hangover = 12; // 240 ms hold
+                }
+            } else {
+                self.echo_barge_streak = 0;
+                self.echo_barge_hangover = self.echo_barge_hangover.saturating_sub(1);
             }
-            _ => raw_pcm,
+            if self.echo_barge_hangover > 0 {
+                raw_pcm
+            } else {
+                vec![0.0_f32; raw_pcm.len()]
+            }
+        } else {
+            // Cross-platform fallback (Linux without PipeWire WebRTC AEC, macOS, Windows):
+            // run pure-Rust PbfdafAec when reference frames are available, and keep speaker echo
+            // firmly suppressed unless linear AEC converged (>= 6 dB ERLE) with double-talk OR
+            // sustained loud near-field human speech breaks through.
+            let candidate = match (self.config.enable_aec, speaker_ref) {
+                (true, Some(ref_pcm)) if !ref_pcm.is_empty() => {
+                    self.aec.process_frame(&raw_pcm, ref_pcm)
+                }
+                _ => raw_pcm.clone(),
+            };
+            let cand_rms = frame_rms_f32(&candidate);
+            let raw_rms = frame_rms_f32(&raw_pcm);
+            let aec_tel = self.aec.telemetry();
+            let linear_barge = speaker_ref.is_some_and(|r| !r.is_empty())
+                && aec_tel.erle_db >= 6.0
+                && aec_tel.double_talk_detected
+                && cand_rms >= 0.045;
+            let loud_near_field = raw_rms >= 0.14;
+            if linear_barge || loud_near_field {
+                self.echo_barge_streak = self.echo_barge_streak.saturating_add(1);
+                if self.echo_barge_streak >= 4 {
+                    self.echo_barge_hangover = 14; // 280 ms hold
+                }
+            } else {
+                self.echo_barge_streak = 0;
+                self.echo_barge_hangover = self.echo_barge_hangover.saturating_sub(1);
+            }
+            if self.echo_barge_hangover > 0 {
+                candidate
+            } else {
+                vec![0.0_f32; raw_pcm.len()]
+            }
         };
 
         // 3. Speech-band VAD.
@@ -1572,6 +1670,8 @@ impl LiveVoiceController {
         self.vad.reset();
         self.resampler_to_24k.reset();
         self.speech_active = false;
+        self.echo_barge_streak = 0;
+        self.echo_barge_hangover = 0;
     }
 
     fn transition_state(&mut self, next: VoiceControllerState) {
@@ -1593,6 +1693,18 @@ impl Drop for LiveVoiceController {
             cloud.task.abort();
         }
     }
+}
+
+fn frame_rms_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples
+        .iter()
+        .map(|&s| if s.is_finite() { s * s } else { 0.0 })
+        .sum();
+    #[allow(clippy::cast_precision_loss)]
+    (sum_sq / samples.len() as f32).sqrt()
 }
 
 /// Connects to Gemini Live and verifies `setupComplete`, gracefully omitting `sessionResumption`

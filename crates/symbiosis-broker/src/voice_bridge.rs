@@ -15,10 +15,10 @@ use symbiosis_api::{
 use symbiosis_audio::{
     AudioDeviceBackend, AudioDeviceConfig, AudioSpeaker, DEFAULT_GEMINI_LIVE_MODEL, EarconKind,
     GeminiLiveConfig, ListeningTrigger, LiveMicBackendKind, LiveVoiceConfig, LiveVoiceController,
-    LocalWhisperManager, OpenAiRealtimeConfig, PipeWireSubprocessConfig, PipeWireSubprocessMic,
-    SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION, SubprocessCaptureCommand, ToolCallResponse,
-    VoiceControllerState, VoiceEvent, VoiceMode as AudioVoiceMode, list_input_devices_async,
-    run_bounded_mic_test, speak_text_reply,
+    LocalWhisperManager, OpenAiRealtimeConfig, PipeWireAecConfig, PipeWireEchoCancelSession,
+    PipeWireSubprocessConfig, PipeWireSubprocessMic, SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION,
+    SubprocessCaptureCommand, ToolCallResponse, VoiceControllerState, VoiceEvent,
+    VoiceMode as AudioVoiceMode, list_input_devices_async, run_bounded_mic_test, speak_text_reply,
 };
 use symbiosis_os::{DesktopDriver, SecretStore};
 use symbiosis_protocol::Mode;
@@ -358,6 +358,35 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
             controller.begin_push_to_talk();
         }
 
+        // On Linux with PipeWire WebRTC AEC3 (`libpipewire-module-echo-cancel` + `libspa-aec-webrtc`),
+        // spin up a cleanly scoped virtual sink/source pair (priority 0 -> NEVER alters global OS
+        // defaults!) so speaker audio is sample-synchronized and cancelled before reaching Gemini!
+        let mut pw_aec_session: Option<PipeWireEchoCancelSession> = None;
+        if readiness.mic_detected {
+            if let Some(aec) =
+                PipeWireEchoCancelSession::try_start(PipeWireAecConfig::default()).await
+            {
+                self.speaker
+                    .set_target_sink(Some(aec.sink_name().to_owned()));
+                controller.set_hardware_aec_active(true);
+                self.runtime.log_session(
+                    "INFO",
+                    "voice.aec",
+                    &format!(
+                        "backend=pipewire_webrtc_aec3 sink={} source={}",
+                        aec.sink_name(),
+                        aec.source_name()
+                    ),
+                );
+                pw_aec_session = Some(aec);
+            } else {
+                self.speaker.set_target_sink(None);
+                controller.set_hardware_aec_active(false);
+                self.runtime
+                    .log_session("INFO", "voice.aec", "backend=software_playback_guard");
+            }
+        }
+
         // Pre-warm persistent speaker output stream so Turn 1 plays with 0 ms spawn latency.
         if self.runtime.talkback_enabled() {
             self.speaker.warm_up();
@@ -366,17 +395,26 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         // Open real PipeWire/PulseAudio/ffmpeg microphone capture when a real device is present.
         let mut live_mic: Option<PipeWireSubprocessMic> = None;
         if readiness.mic_detected {
+            let preferred_source = pw_aec_session
+                .as_ref()
+                .map(|aec| aec.source_name().to_owned());
             let mut mic = PipeWireSubprocessMic::new(PipeWireSubprocessConfig {
                 device: AudioDeviceConfig {
                     target_sample_rate: 16_000,
+                    input_device_name: preferred_source.clone(),
                     ..AudioDeviceConfig::default()
                 },
                 ..PipeWireSubprocessConfig::default()
             });
             match mic.start().await {
                 Ok(()) => {
+                    let aec_label = if pw_aec_session.is_some() {
+                        " + WebRTC AEC3"
+                    } else {
+                        ""
+                    };
                     readiness.mic_status = format!(
-                        "Live capture active via {} ({})",
+                        "Live capture active via {}{aec_label} ({})",
                         mic.backend_name(),
                         readiness.mic_device.as_deref().unwrap_or("default mic")
                     );
@@ -386,9 +424,40 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                     }
                 }
                 Err(err) => {
-                    tracing::info!(error = %err, "live subprocess mic unavailable; running in headless standby");
-                    readiness.mic_status =
-                        format!("Headless fallback: {err} (use text or /v1/voice/transcript)");
+                    // If scoped AEC capture failed unexpectedly, fall back cleanly to default mic.
+                    if let Some(mut aec) = pw_aec_session.take() {
+                        self.speaker.set_target_sink(None);
+                        controller.set_hardware_aec_active(false);
+                        aec.stop().await;
+                        let mut fallback_mic =
+                            PipeWireSubprocessMic::new(PipeWireSubprocessConfig {
+                                device: AudioDeviceConfig {
+                                    target_sample_rate: 16_000,
+                                    ..AudioDeviceConfig::default()
+                                },
+                                ..PipeWireSubprocessConfig::default()
+                            });
+                        if fallback_mic.start().await.is_ok() {
+                            readiness.mic_status = format!(
+                                "Live capture active via {} ({})",
+                                fallback_mic.backend_name(),
+                                readiness.mic_device.as_deref().unwrap_or("default mic")
+                            );
+                            live_mic = Some(fallback_mic);
+                            if self.runtime.talkback_enabled() {
+                                self.speaker.play_earcon(EarconKind::ListenStart);
+                            }
+                        } else {
+                            tracing::info!(error = %err, "live subprocess mic unavailable; running in headless standby");
+                            readiness.mic_status = format!(
+                                "Headless fallback: {err} (use text or /v1/voice/transcript)"
+                            );
+                        }
+                    } else {
+                        tracing::info!(error = %err, "live subprocess mic unavailable; running in headless standby");
+                        readiness.mic_status =
+                            format!("Headless fallback: {err} (use text or /v1/voice/transcript)");
+                    }
                 }
             }
         }
@@ -422,13 +491,16 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         let task = tokio::spawn(async move {
             // Smart change-detecting masked JPEG live screen streamer for Skydive Gemini Live.
             // Never floods unchanged frames during pure voice chat (checks meaningful dirty pixel
-            // change >= 1.5% or active window switch at a calm 3 s cadence, skipping vault windows,
-            // active assistant speech, and in-flight tool execution!).
+            // change >= 1.5%, active monitor switch, active window switch, or window title change
+            // at a 1.5 s cadence, skipping vault windows, active assistant speech, and in-flight
+            // tool execution!).
             let screen_streamer = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(3));
+                let mut ticker = tokio::time::interval(Duration::from_millis(1_500));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_pixel_hash: Option<String> = None;
                 let mut last_active_window: Option<String> = None;
+                let mut last_window_title: Option<String> = None;
+                let mut last_monitor_bounds: Option<symbiosis_protocol::Rect> = None;
                 loop {
                     tokio::select! {
                         biased;
@@ -457,6 +529,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                             streamer_executor.seed_observation(obs.clone()).await;
                             let window_changed =
                                 last_active_window.as_deref() != Some(obs.active_window.as_str());
+                            let title_changed = last_window_title.as_deref()
+                                != Some(obs.active_window_title.as_str());
+                            let monitor_changed = last_monitor_bounds != Some(obs.monitor_bounds);
                             let total_px = u64::from(obs.frame.signature.width.max(1))
                                 .saturating_mul(u64::from(obs.frame.signature.height.max(1)));
                             let changed_px: u64 = obs
@@ -467,9 +542,11 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 .map(|d| u64::from(d.changed_pixels))
                                 .sum();
                             // Ignore tiny cursor blinks / clock ticks (<1.5% screen area) when
-                            // the active window has not changed!
+                            // the active monitor, window, and window title have not changed!
                             let meaningful_change = last_pixel_hash.is_none()
+                                || monitor_changed
                                 || window_changed
+                                || title_changed
                                 || (last_pixel_hash.as_deref()
                                     != Some(obs.frame.signature.pixel_hash.as_str())
                                     && changed_px.saturating_mul(1000)
@@ -483,6 +560,8 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                             {
                                 last_pixel_hash = Some(obs.frame.signature.pixel_hash);
                                 last_active_window = Some(obs.active_window);
+                                last_window_title = Some(obs.active_window_title);
+                                last_monitor_bounds = Some(obs.monitor_bounds);
                                 *streamer_last_push.lock().await = Some(Instant::now());
                                 let _ = streamer_cmd_tx.try_send(VoiceTaskCmd::SendVideoFrame(jpeg));
                             }
@@ -911,13 +990,25 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         if let Some(res) = frame_res {
                             match res {
                                 Ok(frame) => {
-                                    // Feed synchronized 16 kHz speaker playback reference frames
-                                    // from persistent AudioSpeaker directly into PbfdafAec so
-                                    // acoustic echo is cancelled cleanly without chopping the start
-                                    // of user speech or blocking real full-duplex human barge-in!
-                                    let aec_ref = speaker.take_aec_reference_frame();
+                                    // Playback-aware acoustic echo protection:
+                                    // - With Linux PipeWire WebRTC AEC3 active, speaker echo is
+                                    //   already cancelled inside PipeWire; pass playback state for
+                                    //   light convergence-transient & residual guarding.
+                                    // - On cross-platform fallback (Linux without AEC3 / macOS /
+                                    //   Windows), feed synchronized 16 kHz render reference frames
+                                    //   + real-time playback state so speaker echo NEVER loops!
+                                    let playback_active = speaker.is_playback_active();
+                                    let aec_ref = if controller.hardware_aec_active() {
+                                        None
+                                    } else {
+                                        speaker.take_aec_reference_frame()
+                                    };
                                     if let Err(err) = controller
-                                        .process_frame_with_reference(&frame, aec_ref.as_deref())
+                                        .process_frame_with_playback_state(
+                                            &frame,
+                                            aec_ref.as_deref(),
+                                            playback_active,
+                                        )
                                         .await
                                     {
                                         tracing::debug!(error = %err, "voice frame processing warning");
@@ -938,6 +1029,10 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
 
             if let Some(mut mic) = live_mic.take() {
                 let _ = mic.stop().await;
+            }
+            speaker.set_target_sink(None);
+            if let Some(mut aec) = pw_aec_session.take() {
+                aec.stop().await;
             }
             controller.shutdown().await;
             screen_streamer.abort();
@@ -1076,6 +1171,7 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                 let _ = sess.task.await;
             }
         }
+        self.speaker.set_target_sink(None);
         let mut snap = self.last_readiness.lock().await.clone();
         if snap.mic_detected {
             snap.mic_status = format!(

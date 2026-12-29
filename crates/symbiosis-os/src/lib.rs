@@ -75,13 +75,19 @@ pub struct OsCapabilities {
     pub rejects_plaintext_secret_fallback: bool,
 }
 
-/// Visible non-vault tiled/floating window bounds on the active monitor/workspace.
+/// Visible non-vault tiled/floating window bounds on a monitor's active workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibleWindowBounds {
     pub app_name: String,
     pub title: String,
     pub bounds: Rect,
     pub focused: bool,
+    /// Compositor output/monitor name containing this window (e.g. `"HDMI-A-1"`, `"DP-1"`).
+    #[serde(default)]
+    pub monitor_name: Option<String>,
+    /// Logical desktop bounds of the monitor containing this window.
+    #[serde(default)]
+    pub monitor_bounds: Option<Rect>,
 }
 
 /// Captured frame metadata plus password/vault blackout regions applied before encoding.
@@ -91,6 +97,13 @@ pub struct CapturedFrame {
     pub blackout_rects: Vec<Rect>,
     pub active_window_id: String,
     pub active_app_name: String,
+    /// Human-readable title of the currently focused window (e.g. `"Brave"` for the Brave
+    /// profile picker vs `"Uber Eats - Brave"` for a real browser tab).
+    #[serde(default)]
+    pub active_window_title: String,
+    /// Name of the captured monitor/output when known (e.g. `"HDMI-A-1"`, `"DP-1"`).
+    #[serde(default)]
+    pub monitor_name: Option<String>,
     /// Logical desktop bounds `(origin_x, origin_y, width, height)` of the captured monitor.
     ///
     /// Critical for multi-monitor layouts (e.g., `HDMI-A-1` at `0,0` + `DP-1` at `1920,0`)
@@ -98,9 +111,14 @@ pub struct CapturedFrame {
     /// the captured monitor rather than `(0, 0)`.
     #[serde(default)]
     pub monitor_bounds: Option<Rect>,
-    /// Visible non-vault windows on the active workspace in logical desktop coordinates.
+    /// Visible non-vault windows on the captured monitor's active workspace in logical coordinates.
     #[serde(default)]
     pub visible_windows: Vec<VisibleWindowBounds>,
+    /// Visible non-vault windows across ALL active monitors' active workspaces in logical desktop
+    /// coordinates so cross-monitor targeting (e.g. Brave on `HDMI-A-1` while `DP-1` is focused)
+    /// finds and captures the right monitor accurately!
+    #[serde(default)]
+    pub all_visible_windows: Vec<VisibleWindowBounds>,
 }
 
 impl CapturedFrame {
@@ -176,6 +194,21 @@ pub trait CaptureDriver: Send + Sync {
         _quality: u8,
     ) -> Result<Option<Vec<u8>>, OsError> {
         Ok(None)
+    }
+
+    /// Captures a cropped password- and vault-blacked-out JPEG screenshot for a region located on
+    /// an explicit monitor/output (`monitor_name`, e.g. `"HDMI-A-1"` while `"DP-1"` is focused),
+    /// enabling cross-monitor GUI grounding without mis-clicking the active monitor.
+    async fn capture_monitor_region_jpeg(
+        &self,
+        monitor_name: Option<&str>,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        let _ = monitor_name;
+        self.capture_masked_region_jpeg(region, max_width, quality)
+            .await
     }
 }
 
@@ -270,6 +303,18 @@ impl CaptureDriver for NativeDesktopDriver {
     ) -> Result<Option<Vec<u8>>, OsError> {
         self.inner
             .capture_masked_region_jpeg(region, max_width, quality)
+            .await
+    }
+
+    async fn capture_monitor_region_jpeg(
+        &self,
+        monitor_name: Option<&str>,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        self.inner
+            .capture_monitor_region_jpeg(monitor_name, region, max_width, quality)
             .await
     }
 }
