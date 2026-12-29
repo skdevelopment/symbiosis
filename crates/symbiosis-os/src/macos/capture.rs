@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use symbiosis_protocol::{ControlNode, FrameSignature, Rect};
 
 use crate::imaging::{
-    LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg_scaled, should_exclude_window,
+    LumaGrid, blackout_bgra_rects, encode_bgra_region_to_jpeg_scaled, encode_bgra_to_jpeg_scaled,
+    should_exclude_window,
 };
 use crate::macos::ffi::{
     self, CFArrayCreate, CFArrayGetCount, CFArrayGetValueAtIndex, CFDataGetBytePtr,
@@ -23,7 +24,7 @@ use crate::macos::ffi::{
     CGWindowListCopyWindowInfo, CGWindowListCreateImageFromArray, OwnedCf, cf_number_i32,
     cf_string, cf_string_to_rust,
 };
-use crate::{CapturedFrame, OsError, password_blackout_rects};
+use crate::{CapturedFrame, OsError, VisibleWindowBounds, password_blackout_rects};
 
 /// Window metadata collected from `CGWindowListCopyWindowInfo`.
 #[derive(Debug, Clone)]
@@ -178,6 +179,8 @@ struct RawMacCapture {
     pixels: Vec<u8>,
     origin_x: f64,
     origin_y: f64,
+    logical_width: u32,
+    logical_height: u32,
     scale_x: f64,
     scale_y: f64,
 }
@@ -190,6 +193,10 @@ struct MaskedMacCapture {
     blackout_rects: Vec<Rect>,
     active_window_id: String,
     active_app_name: String,
+    monitor_bounds: Rect,
+    scale_x: f64,
+    scale_y: f64,
+    visible_windows: Vec<VisibleWindowBounds>,
 }
 
 /// macOS screen capture engine excluding self-PID & password-manager windows fail-closed.
@@ -254,6 +261,8 @@ impl MacOsCapture {
                     pixels: black,
                     origin_x: bounds.origin.x,
                     origin_y: bounds.origin.y,
+                    logical_width: w,
+                    logical_height: h,
                     scale_x: 1.0,
                     scale_y: 1.0,
                 });
@@ -319,6 +328,10 @@ impl MacOsCapture {
             };
             let scale_x = f64::from(w) / logical_w;
             let scale_y = f64::from(h) / logical_h;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let logical_width = logical_w.round().max(1.0) as u32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let logical_height = logical_h.round().max(1.0) as u32;
             Ok(RawMacCapture {
                 width: w,
                 height: h,
@@ -326,6 +339,8 @@ impl MacOsCapture {
                 pixels: buf,
                 origin_x: bounds.origin.x,
                 origin_y: bounds.origin.y,
+                logical_width,
+                logical_height,
                 scale_x,
                 scale_y,
             })
@@ -384,14 +399,44 @@ impl MacOsCapture {
             None => ("cg:0".to_owned(), "macOS".to_owned()),
         };
 
+        let active_wid = active_win.map(|w| w.window_id);
+        let visible_windows: Vec<VisibleWindowBounds> = windows
+            .iter()
+            .filter(|w| {
+                w.layer == 0
+                    && w.bounds.width > 0
+                    && w.bounds.height > 0
+                    && !should_exclude_window(w.owner_pid, self_pid, &w.owner_name, &w.title)
+            })
+            .take(16)
+            .map(|w| VisibleWindowBounds {
+                app_name: w.owner_name.clone(),
+                title: w.title.clone(),
+                bounds: w.bounds,
+                focused: Some(w.window_id) == active_wid,
+            })
+            .collect();
+
+        #[allow(clippy::cast_possible_truncation)]
+        let monitor_bounds = Rect {
+            x: raw.origin_x.round() as i32,
+            y: raw.origin_y.round() as i32,
+            width: raw.logical_width.max(1),
+            height: raw.logical_height.max(1),
+        };
+
         Ok(MaskedMacCapture {
             width: raw.width,
             height: raw.height,
             stride: raw.stride,
             pixels: raw.pixels,
-            blackout_rects: scaled_blackout,
+            blackout_rects: logical_blackout,
             active_window_id,
             active_app_name,
+            monitor_bounds,
+            scale_x: raw.scale_x,
+            scale_y: raw.scale_y,
+            visible_windows,
         })
     }
 
@@ -427,8 +472,8 @@ impl MacOsCapture {
             blackout_rects: cap.blackout_rects,
             active_window_id: cap.active_window_id,
             active_app_name: cap.active_app_name,
-            monitor_bounds: None,
-            visible_windows: Vec::new(),
+            monitor_bounds: Some(cap.monitor_bounds),
+            visible_windows: cap.visible_windows,
         })
     }
 
@@ -437,6 +482,33 @@ impl MacOsCapture {
     pub fn capture_masked_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {
         let cap = Self::capture_masked_pixels(controls)?;
         encode_bgra_to_jpeg_scaled(&cap.pixels, cap.width, cap.height, cap.stride, 1920, 75)
+    }
+
+    /// Captures a cropped password- and vault-blacked-out JPEG screenshot for a logical region.
+    pub fn capture_masked_region_jpeg(
+        &self,
+        controls: &[ControlNode],
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Vec<u8>, OsError> {
+        let cap = Self::capture_masked_pixels(controls)?;
+        let phys = scale_logical_rects_to_backing_pixels(
+            &[region],
+            f64::from(cap.monitor_bounds.x),
+            f64::from(cap.monitor_bounds.y),
+            cap.scale_x,
+            cap.scale_y,
+        )[0];
+        encode_bgra_region_to_jpeg_scaled(
+            &cap.pixels,
+            cap.width,
+            cap.height,
+            cap.stride,
+            phys,
+            max_width,
+            quality,
+        )
     }
 
     /// Captures a compact password- and vault-blacked-out JPEG (`<= 1024px` Q65) for live

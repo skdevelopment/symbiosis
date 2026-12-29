@@ -735,6 +735,115 @@ pub fn encode_bgra_to_jpeg_scaled(
     encode_rgb_to_jpeg(&rgb, dst_w, dst_h, quality)
 }
 
+/// Crops `crop` (in pixel coordinates of the source buffer) out of a packed RGB8 frame,
+/// optionally downscaling to `max_width`, and encodes it to JPEG bytes.
+pub fn encode_rgb_region_to_jpeg_scaled(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    crop: Rect,
+    max_width: u32,
+    quality: u8,
+) -> Result<Vec<u8>, OsError> {
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let src_stride = src_w.saturating_mul(3);
+    if src_w == 0 || src_h == 0 || pixels.len() < src_stride.saturating_mul(src_h) {
+        return Err(OsError::Driver(
+            "invalid RGB buffer dimensions for region JPEG encoding".to_owned(),
+        ));
+    }
+    let x0 = usize::try_from(crop.x.max(0)).unwrap_or(0).min(src_w);
+    let y0 = usize::try_from(crop.y.max(0)).unwrap_or(0).min(src_h);
+    let x1 = x0.saturating_add(crop.width as usize).min(src_w);
+    let y1 = y0.saturating_add(crop.height as usize).min(src_h);
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < 4 || ch < 4 {
+        return Err(OsError::Driver(
+            "crop region too small for RGB JPEG encoding".to_owned(),
+        ));
+    }
+    let mut cropped = Vec::with_capacity(cw.saturating_mul(ch).saturating_mul(3));
+    for y in y0..y1 {
+        let start = y * src_stride + x0 * 3;
+        let end = start + cw * 3;
+        cropped.extend_from_slice(&pixels[start..end]);
+    }
+    encode_rgb_to_jpeg_scaled(
+        &cropped,
+        u32::try_from(cw).unwrap_or(1),
+        u32::try_from(ch).unwrap_or(1),
+        max_width,
+        quality,
+    )
+}
+
+/// Crops `crop` (in pixel coordinates of the source buffer) out of a strided BGRA8 frame,
+/// optionally downscaling to `max_width`, and encodes it to JPEG bytes.
+pub fn encode_bgra_region_to_jpeg_scaled(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    crop: Rect,
+    max_width: u32,
+    quality: u8,
+) -> Result<Vec<u8>, OsError> {
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let min_stride = src_w.saturating_mul(4);
+    if src_w == 0
+        || src_h == 0
+        || stride_bytes < min_stride
+        || stride_bytes.saturating_mul(src_h) > pixels.len()
+    {
+        return Err(OsError::Driver(
+            "invalid BGRA dimensions or stride for region JPEG encoding".to_owned(),
+        ));
+    }
+    let x0 = usize::try_from(crop.x.max(0)).unwrap_or(0).min(src_w);
+    let y0 = usize::try_from(crop.y.max(0)).unwrap_or(0).min(src_h);
+    let x1 = x0.saturating_add(crop.width as usize).min(src_w);
+    let y1 = y0.saturating_add(crop.height as usize).min(src_h);
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < 4 || ch < 4 {
+        return Err(OsError::Driver(
+            "crop region too small for BGRA JPEG encoding".to_owned(),
+        ));
+    }
+
+    let crop_w = u32::try_from(cw).unwrap_or(1);
+    let crop_h = u32::try_from(ch).unwrap_or(1);
+    let cap_w = max_width.max(64);
+    let (dst_w, dst_h) = if crop_w <= cap_w {
+        (crop_w, crop_h)
+    } else {
+        let dh = u32::try_from(((u64::from(crop_h) * u64::from(cap_w)) / u64::from(crop_w)).max(1))
+            .unwrap_or(crop_h);
+        (cap_w, dh)
+    };
+
+    let mut rgb = Vec::with_capacity(
+        (dst_w as usize)
+            .saturating_mul(dst_h as usize)
+            .saturating_mul(3),
+    );
+    for dy in 0..(dst_h as usize) {
+        let sy = y0 + ((dy * ch) / (dst_h as usize)).min(ch - 1);
+        let row_start = sy.saturating_mul(stride_bytes);
+        for dx in 0..(dst_w as usize) {
+            let sx = x0 + ((dx * cw) / (dst_w as usize)).min(cw - 1);
+            let off = row_start + sx * 4;
+            rgb.push(pixels[off + 2]);
+            rgb.push(pixels[off + 1]);
+            rgb.push(pixels[off]);
+        }
+    }
+    encode_rgb_to_jpeg(&rgb, dst_w, dst_h, quality)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,5 +982,21 @@ mod tests {
         let jpeg = encode_bgra_to_jpeg(&frame_b, width, height, stride, 75).expect("encode jpeg");
         assert!(jpeg.len() > 100);
         assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "valid JPEG SOI header");
+
+        let crop = Rect {
+            x: 40,
+            y: 20,
+            width: 120,
+            height: 80,
+        };
+        let bgra_crop =
+            encode_bgra_region_to_jpeg_scaled(&frame_b, width, height, stride, crop, 64, 75)
+                .expect("bgra region jpeg");
+        assert_eq!(&bgra_crop[0..2], &[0xFF, 0xD8]);
+
+        let rgb = vec![110u8; (width as usize) * (height as usize) * 3];
+        let rgb_crop = encode_rgb_region_to_jpeg_scaled(&rgb, width, height, crop, 64, 75)
+            .expect("rgb region jpeg");
+        assert_eq!(&rgb_crop[0..2], &[0xFF, 0xD8]);
     }
 }

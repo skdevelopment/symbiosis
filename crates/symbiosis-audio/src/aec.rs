@@ -200,13 +200,15 @@ impl Default for AecConfig {
         Self {
             sample_rate: 16_000,
             block_size: 64,
-            partitions: 24,
+            // 48 partitions x 4 ms = 192 ms adaptive tail covering PipeWire/USB speaker-to-mic loop + room reverb.
+            partitions: 48,
             playback_delay_samples: 0,
             step_size: 0.55,
             regularization: 1e-4,
             headphone_bypass: false,
             residual_suppression: true,
-            residual_floor_gain: 0.10,
+            // -30 dB residual echo floor during far-end single-talk so speaker bleed never false-triggers barge-in.
+            residual_floor_gain: 0.03,
         }
     }
 }
@@ -256,6 +258,9 @@ pub struct PbfdafAec {
     smooth_bg_energy: f32,
     double_talk_detected: bool,
     far_end_active: bool,
+    far_end_hangover_blocks: usize,
+    double_talk_streak: usize,
+    double_talk_hangover_blocks: usize,
     shadow_transfers: u64,
 }
 
@@ -297,6 +302,9 @@ impl PbfdafAec {
             smooth_bg_energy: 1e-6,
             double_talk_detected: false,
             far_end_active: false,
+            far_end_hangover_blocks: 0,
+            double_talk_streak: 0,
+            double_talk_hangover_blocks: 0,
             shadow_transfers: 0,
         }
     }
@@ -358,6 +366,9 @@ impl PbfdafAec {
         self.smooth_bg_energy = 1e-6;
         self.double_talk_detected = false;
         self.far_end_active = false;
+        self.far_end_hangover_blocks = 0;
+        self.double_talk_streak = 0;
+        self.double_talk_hangover_blocks = 0;
         self.shadow_transfers = 0;
     }
 
@@ -404,7 +415,15 @@ impl PbfdafAec {
 
         #[allow(clippy::cast_precision_loss)]
         let inv_b = 1.0_f32 / (b as f32);
-        self.far_end_active = (far_energy * inv_b).sqrt() > 1e-3;
+        let far_rms = (far_energy * inv_b).sqrt();
+        self.far_end_active = far_rms > 1e-3;
+        if self.far_end_active {
+            // 45 blocks x 4 ms = 180 ms acoustic reverb hangover after speaker audio finishes.
+            self.far_end_hangover_blocks = 45;
+        } else if self.far_end_hangover_blocks > 0 {
+            self.far_end_hangover_blocks -= 1;
+        }
+        let far_or_tail_active = self.far_end_active || self.far_end_hangover_blocks > 0;
 
         // 3. Update power spectral density across all partitions.
         self.update_power_psd();
@@ -413,6 +432,7 @@ impl PbfdafAec {
         let echo_est_energy: f32 = (0..b).map(|i| fg_echo_time[b + i].re.powi(2)).sum();
         self.update_two_path_control(
             mic_energy,
+            far_energy,
             echo_est_energy,
             fg_energy,
             shadow_energy,
@@ -425,10 +445,16 @@ impl PbfdafAec {
             self.adapt_shadow_weights(&shadow_err, n);
         }
 
-        // 6. Optional echo-residual suppression (only during single-talk far-end periods).
-        let mut out = fg_err;
-        if self.config.residual_suppression && self.far_end_active && !self.double_talk_detected {
-            self.apply_residual_suppression(&mut out, &fg_echo_spec);
+        // 6. Optional echo-residual suppression (ONLY during far-end speech/reverb tail without
+        //    near-end double-talk; when assistant is silent, mic passes straight through unclipped!).
+        let mut out = if far_or_tail_active {
+            fg_err
+        } else {
+            // Assistant is silent and reverb tail expired -> preserve 100% raw mic audio untouched!
+            mic_block.to_vec()
+        };
+        if self.config.residual_suppression && far_or_tail_active && !self.double_talk_detected {
+            self.apply_residual_suppression(&mut out, &fg_echo_spec, far_energy);
         }
 
         let final_err_energy: f32 = out.iter().map(|&s| s * s).sum();
@@ -478,9 +504,11 @@ impl PbfdafAec {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_two_path_control(
         &mut self,
         mic_energy: f32,
+        far_energy: f32,
         echo_est_energy: f32,
         fg_energy: f32,
         shadow_energy: f32,
@@ -490,10 +518,23 @@ impl PbfdafAec {
         self.smooth_fg_energy = 0.75 * self.smooth_fg_energy + 0.25 * fg_energy;
         self.smooth_bg_energy = 0.75 * self.smooth_bg_energy + 0.25 * shadow_energy;
 
-        let near_end_suspected = self.far_end_active
-            && (fg_energy > echo_est_energy * 0.45 + 1e-4)
-            && (shadow_energy > 0.40 * mic_energy)
-            && (mic_energy > 1e-4);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_b = 1.0_f32 / (self.block_size as f32);
+        let fg_rms = (fg_energy * inv_b).sqrt();
+        let far_or_tail = self.far_end_active || self.far_end_hangover_blocks > 0;
+
+        // Genuine human barge-in during playback:
+        // - After filter convergence (`shadow_transfers > 0`): residual error exceeds echo estimate
+        //   AND clears a sensible human-voice RMS floor (~-30 dBFS) so faint echo never trips it.
+        // - Even before initial convergence: very strong near-end speech (`fg_rms > 0.08` and
+        //   `mic_energy > 1.8 * far_energy`) can still break through immediately!
+        let converged_barge_in = self.shadow_transfers > 0
+            && fg_rms > 0.03
+            && (fg_energy > echo_est_energy * 0.55 + 1e-4)
+            && (shadow_energy > 0.42 * mic_energy);
+        let loud_unconverged_barge_in =
+            self.shadow_transfers == 0 && fg_rms > 0.08 && mic_energy > far_energy * 1.8 + 0.02;
+        let near_end_suspected = far_or_tail && (converged_barge_in || loud_unconverged_barge_in);
 
         if self.far_end_active {
             if self.smooth_bg_energy < 0.90 * self.smooth_fg_energy
@@ -511,7 +552,22 @@ impl PbfdafAec {
             }
         }
 
-        self.double_talk_detected = near_end_suspected && self.shadow_transfers > 0;
+        if near_end_suspected {
+            self.double_talk_streak = self.double_talk_streak.saturating_add(1);
+            if self.double_talk_streak >= 2 {
+                // Hold barge-in open for 140 ms (35 x 4 ms blocks) so user words aren't chopped.
+                self.double_talk_hangover_blocks = 35;
+                self.double_talk_detected = true;
+            }
+        } else {
+            self.double_talk_streak = 0;
+            if self.double_talk_hangover_blocks > 0 {
+                self.double_talk_hangover_blocks -= 1;
+                self.double_talk_detected = far_or_tail;
+            } else {
+                self.double_talk_detected = false;
+            }
+        }
     }
 
     fn adapt_shadow_weights(&mut self, shadow_err: &[f32], n: usize) {
@@ -571,7 +627,7 @@ impl PbfdafAec {
         }
     }
 
-    fn apply_residual_suppression(&self, out: &mut [f32], fg_echo_spec: &[C32]) {
+    fn apply_residual_suppression(&self, out: &mut [f32], fg_echo_spec: &[C32], far_energy: f32) {
         let b = self.block_size;
         let n = self.fft_size;
         let mut err_spec = vec![C32::ZERO; n];
@@ -580,12 +636,21 @@ impl PbfdafAec {
         }
         fft_in_place(&mut err_spec, false);
 
-        let floor = self.config.residual_floor_gain.clamp(0.02, 1.0);
+        let floor = self.config.residual_floor_gain.clamp(0.01, 1.0);
+        // Before the adaptive filter converges (first ~100ms of a new session or reverb tail),
+        // also account for recent far-end spectral PSD so initial speaker syllables never leak
+        // into cloud server VAD and trigger false START_OF_ACTIVITY_INTERRUPTS!
+        let warmup_coupling = if self.shadow_transfers < 4 || far_energy > 1e-5 {
+            0.35_f32
+        } else {
+            0.15_f32
+        };
         let mut filtered = vec![C32::ZERO; n];
         for bin in 0..n {
             let err_pow = err_spec[bin].norm_sq();
             let echo_pow = fg_echo_spec[bin].norm_sq();
-            let echo_leak = 0.25 * echo_pow;
+            let psd_leak = warmup_coupling * self.power_psd[bin];
+            let echo_leak = (0.45 * echo_pow).max(psd_leak);
             let gain = if err_pow <= 1e-10 {
                 floor
             } else {

@@ -44,15 +44,15 @@ pub const ATSPI_ROLE_LINK: u32 = 88;
 const ATSPI_COORD_TYPE_SCREEN: u32 = 0;
 
 /// Maximum tree depth walked per focus query to stay within the Tier-1 budget.
-const MAX_WALK_DEPTH: usize = 8;
+const MAX_WALK_DEPTH: usize = 12;
 /// Maximum control nodes collected per focus query.
-const MAX_WALK_NODES: usize = 160;
+const MAX_WALK_NODES: usize = 200;
 /// Tight per-app / per-call D-Bus timeout so a hung Electron/GTK client cannot freeze capture.
 const PER_APP_PROBE_TIMEOUT: Duration = Duration::from_millis(35);
 /// Per-node pipelined property query timeout.
 const PER_NODE_PROBE_TIMEOUT: Duration = Duration::from_millis(20);
-/// Overall active-window walk budget (strictly <= 80 ms cap for snappy live tools).
-const WALK_TOTAL_TIMEOUT: Duration = Duration::from_millis(75);
+/// Overall active-window walk budget (strictly <= 100 ms cap for snappy live tools).
+const WALK_TOTAL_TIMEOUT: Duration = Duration::from_millis(100);
 
 // Verified AT-SPI2 `AtspiStateType` bit indices from `atspi-constants.h`.
 pub const ATSPI_STATE_ACTIVE: u32 = 1;
@@ -294,6 +294,7 @@ impl AtSpiDriver {
 
                     let role_fut = acc_proxy.call::<_, _, u32>("GetRole", &());
                     let name_fut = acc_proxy.get_property::<String>("Name");
+                    let desc_fut = acc_proxy.get_property::<String>("Description");
                     let state_fut = acc_proxy.call::<_, _, Vec<u32>>("GetState", &());
                     let children_fut = async {
                         if depth < MAX_WALK_DEPTH {
@@ -321,13 +322,14 @@ impl AtSpiDriver {
                     Some(tokio::join!(
                         role_fut,
                         name_fut,
+                        desc_fut,
                         state_fut,
                         children_fut,
                         extents_fut
                     ))
                 };
 
-                let Ok(Some((role_res, name_res, state_res, children, extents))) =
+                let Ok(Some((role_res, name_res, desc_res, state_res, children, extents))) =
                     tokio::time::timeout(PER_NODE_PROBE_TIMEOUT, node_probe).await
                 else {
                     continue;
@@ -335,7 +337,12 @@ impl AtSpiDriver {
 
                 let role_id = role_res.unwrap_or(0);
                 let (role, is_password) = map_atspi_role(role_id);
-                let label = name_res.unwrap_or_default();
+                let raw_name = name_res.unwrap_or_default();
+                let label = if raw_name.trim().is_empty() {
+                    desc_res.unwrap_or_default()
+                } else {
+                    raw_name
+                };
                 let state = state_res.unwrap_or_default();
                 let enabled = atspi_state_has(&state, ATSPI_STATE_ENABLED)
                     || atspi_state_has(&state, ATSPI_STATE_SENSITIVE);

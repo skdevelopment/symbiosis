@@ -10,7 +10,7 @@ pub mod secrets;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use symbiosis_protocol::{Action, ActionKind, ControlNode, Point};
+use symbiosis_protocol::{Action, ActionKind, ControlNode, Point, Rect};
 
 use crate::drivers::windows::capabilities as windows_capabilities;
 use crate::{
@@ -63,6 +63,24 @@ impl CaptureDriver for WindowsDesktopDriver {
             .map_err(|e| {
                 OsError::Driver(format!("Windows live JPEG capture task panicked: {e}"))
             })??;
+        Ok(Some(jpeg))
+    }
+
+    async fn capture_masked_region_jpeg(
+        &self,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        let controls = self.a11y.focused_controls().await.unwrap_or_default();
+        let capture = Arc::clone(&self.capture);
+        let jpeg = tokio::task::spawn_blocking(move || {
+            capture.capture_masked_region_jpeg(&controls, region, max_width, quality)
+        })
+        .await
+        .map_err(|e| {
+            OsError::Driver(format!("Windows region JPEG capture task panicked: {e}"))
+        })??;
         Ok(Some(jpeg))
     }
 }

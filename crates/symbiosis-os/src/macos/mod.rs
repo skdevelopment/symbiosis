@@ -10,7 +10,7 @@ pub mod secrets;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use symbiosis_protocol::{Action, ActionKind, ControlNode, Point};
+use symbiosis_protocol::{Action, ActionKind, ControlNode, Point, Rect};
 
 use crate::drivers::macos::capabilities as macos_capabilities;
 use crate::{
@@ -74,6 +74,23 @@ impl CaptureDriver for MacOsDesktopDriver {
         })
         .await
         .map_err(|e| OsError::Driver(format!("macOS live JPEG capture task panicked: {e}")))??;
+        Ok(Some(jpeg))
+    }
+
+    async fn capture_masked_region_jpeg(
+        &self,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        let a11y = Arc::clone(&self.a11y);
+        let capture = Arc::clone(&self.capture);
+        let jpeg = tokio::task::spawn_blocking(move || {
+            let controls = a11y.walk_focused_controls().unwrap_or_default();
+            capture.capture_masked_region_jpeg(&controls, region, max_width, quality)
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("macOS region JPEG capture task panicked: {e}")))??;
         Ok(Some(jpeg))
     }
 }

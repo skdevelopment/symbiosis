@@ -8,7 +8,7 @@ pub mod x11;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use symbiosis_protocol::{Action, ControlNode, Point};
+use symbiosis_protocol::{Action, ControlNode, Point, Rect};
 
 use crate::{
     A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
@@ -202,6 +202,24 @@ impl CaptureDriver for LinuxDesktopDriver {
         match self {
             Self::Wayland(d) => d.capture_live_stream_jpeg().await,
             Self::X11(d) => d.capture_live_stream_jpeg().await,
+        }
+    }
+
+    async fn capture_masked_region_jpeg(
+        &self,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        match self {
+            Self::Wayland(d) => {
+                d.capture_masked_region_jpeg(region, max_width, quality)
+                    .await
+            }
+            Self::X11(d) => {
+                d.capture_masked_region_jpeg(region, max_width, quality)
+                    .await
+            }
         }
     }
 }

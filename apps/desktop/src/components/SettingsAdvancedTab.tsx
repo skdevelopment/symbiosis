@@ -73,7 +73,7 @@ export function SettingsAdvancedTab({
     grounder?.config.cloud_fallback ?? "gemini_computer_use"
   );
   const [geminiModel, setGeminiModel] = useState(
-    grounder?.config.gemini_model ?? "gemini-3.5-flash-lite"
+    grounder?.config.gemini_model ?? "gemini-3.5-flash"
   );
   const [openaiModel, setOpenaiModel] = useState(
     grounder?.config.openai_model ?? "gpt-4.1-mini"
@@ -198,7 +198,7 @@ export function SettingsAdvancedTab({
                 <Input
                   value={geminiModel}
                   onChange={(e) => setGeminiModel(e.target.value)}
-                  placeholder="gemini-3.5-flash-lite"
+                  placeholder="gemini-3.5-flash"
                   className="h-9 font-mono text-xs"
                 />
               </div>

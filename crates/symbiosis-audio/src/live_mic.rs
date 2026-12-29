@@ -1317,7 +1317,7 @@ pub fn open_best_live_backend(config: AudioDeviceConfig) -> Box<dyn AudioDeviceB
 
     #[cfg(feature = "native-audio")]
     {
-        return Box::new(crate::capture::native::CpalAudioBackend::new(config));
+        Box::new(crate::capture::native::CpalAudioBackend::new(config))
     }
 
     #[cfg(not(feature = "native-audio"))]
