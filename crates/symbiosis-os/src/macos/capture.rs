@@ -230,7 +230,7 @@ impl MacOsCapture {
     /// Security invariant (C7): NEVER falls back to unfiltered `CGDisplayCreateImage` when
     /// excluded windows exist — fails closed with a solid black frame or explicit error so
     /// password-manager vaults and Symbiosis's own windows can never leak in clear pixels!
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, clippy::too_many_lines)]
     fn grab_composite_bgra(
         allowed_window_ids: &[*const c_void],
         has_excluded_windows: bool,
@@ -399,7 +399,7 @@ impl MacOsCapture {
             None => ("cg:0".to_owned(), "macOS".to_owned()),
         };
 
-        let active_wid = active_win.map(|w| w.window_id);
+        let focused_window_num = active_win.map(|w| w.window_id);
         let visible_windows: Vec<VisibleWindowBounds> = windows
             .iter()
             .filter(|w| {
@@ -413,7 +413,7 @@ impl MacOsCapture {
                 app_name: w.owner_name.clone(),
                 title: w.title.clone(),
                 bounds: w.bounds,
-                focused: Some(w.window_id) == active_wid,
+                focused: Some(w.window_id) == focused_window_num,
             })
             .collect();
 
