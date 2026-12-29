@@ -461,7 +461,7 @@ export function createDefaultGrounderStatus(): GrounderStatusResponse {
       openai_model: "gpt-4.1-mini",
       claude_model: "claude-sonnet-4-6",
       openrouter_model: "bytedance/ui-tars-1.5-7b",
-      timeout_ms: 2500,
+      timeout_ms: 4500,
       refine_click_with_label: true,
     },
     local_health: {

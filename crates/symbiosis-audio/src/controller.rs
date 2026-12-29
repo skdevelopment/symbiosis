@@ -1289,6 +1289,7 @@ impl LiveVoiceController {
             let mut awaiting_pong_since: Option<Instant> = None;
             let mut tool_call_paused_since: Option<Instant> = None;
             let mut pending_response_since: Option<Instant> = None;
+            let mut mid_turn_last_activity: Option<Instant> = None;
             let mut watchdog_tick = tokio::time::interval(Duration::from_secs(2));
             watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut consecutive_retries: u32 = 0;
@@ -1344,126 +1345,104 @@ impl LiveVoiceController {
                             }
                         } else if let Some(since) = pending_response_since
                             && !speaking.load(Ordering::Acquire)
-                            && since.elapsed() >= Duration::from_secs(20)
+                            && since.elapsed() >= Duration::from_secs(12)
                         {
                             tracing::warn!(
                                 elapsed_ms = since.elapsed().as_millis(),
                                 "gemini live turn response stall watchdog fired; reconnecting"
                             );
                             DisconnectTrigger::Watchdog {
-                                reason: "server_response_timeout_20s".to_owned(),
+                                reason: "server_response_timeout_12s".to_owned(),
                             }
                         } else if let Some(ping_ts) = awaiting_pong_since
-                            && ping_ts.elapsed() >= Duration::from_secs(10)
+                            && ping_ts.elapsed() >= Duration::from_secs(5)
                         {
                             tracing::warn!(
                                 "gemini live WebSocket ping/pong timeout; reconnecting dead socket"
                             );
                             DisconnectTrigger::Watchdog {
-                                reason: "ws_ping_pong_timeout_10s".to_owned(),
+                                reason: "ws_ping_pong_timeout_5s".to_owned(),
                             }
                         } else if awaiting_pong_since.is_none()
-                            && last_inbound_at.elapsed() >= Duration::from_secs(15)
+                            && mid_turn_last_activity
+                                .is_some_and(|ts| ts.elapsed() >= Duration::from_secs(4))
+                            && !tool_call_paused.load(Ordering::Acquire)
                         {
-                            if let Err(err) = writer.send_ping(b"symb".to_vec()).await {
-                                DisconnectTrigger::Fault {
+                            // Mid-turn stall probe: if server started emitting audio/text (e.g. a
+                            // tiny 160ms prefix) and then went silent for >= 4s without finishing
+                            // the turn or calling a tool, actively probe TCP/WS liveness right away
+                            // instead of sitting silent for 15-25 seconds!
+                            match tokio::time::timeout(
+                                Duration::from_secs(3),
+                                writer.send_ping(b"mid".to_vec()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    awaiting_pong_since = Some(Instant::now());
+                                    continue;
+                                }
+                                Ok(Err(err)) => DisconnectTrigger::Fault {
+                                    code: extract_ws_close_code(&err.to_string()),
+                                    reason: format!("Gemini Live mid-turn ping error: {err}"),
+                                    last_outbound: "ping".to_owned(),
+                                },
+                                Err(_) => DisconnectTrigger::Watchdog {
+                                    reason: "ws_mid_turn_ping_write_timeout".to_owned(),
+                                },
+                            }
+                        } else if awaiting_pong_since.is_none()
+                            && last_inbound_at.elapsed() >= Duration::from_secs(10)
+                        {
+                            match tokio::time::timeout(
+                                Duration::from_secs(3),
+                                writer.send_ping(b"symb".to_vec()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    awaiting_pong_since = Some(Instant::now());
+                                    continue;
+                                }
+                                Ok(Err(err)) => DisconnectTrigger::Fault {
                                     code: extract_ws_close_code(&err.to_string()),
                                     reason: format!("Gemini Live ping error: {err}"),
                                     last_outbound: "ping".to_owned(),
-                                }
-                            } else {
-                                awaiting_pong_since = Some(Instant::now());
-                                continue;
+                                },
+                                Err(_) => DisconnectTrigger::Watchdog {
+                                    reason: "ws_ping_write_timeout".to_owned(),
+                                },
                             }
                         } else {
                             continue;
                         }
                     }
-                    outbound = outbound_rx.recv() => {
-                        let Some(cmd) = outbound else {
-                            tool_call_paused.store(false, Ordering::Release);
-                            let _ = writer.close().await;
-                            break;
-                        };
-                        let paused = tool_call_paused.load(Ordering::Acquire);
-                        let send_res = match cmd {
-                            CloudOutbound::Audio(_)
-                            | CloudOutbound::VideoFrame(_)
-                            | CloudOutbound::ActivityStart
-                            | CloudOutbound::ActivityEnd
-                                if paused =>
-                            {
-                                Ok(())
-                            }
-                            CloudOutbound::Audio(pcm) => writer.send_audio(&pcm).await,
-                            CloudOutbound::VideoFrame(jpeg) => {
-                                writer.send_video_frame("image/jpeg", &jpeg).await
-                            }
-                            CloudOutbound::ToolResponse {
-                                responses,
-                                post_frame_jpeg,
-                            } => {
-                                let all_silent = !responses.is_empty()
-                                    && responses
-                                        .iter()
-                                        .all(|r| r.scheduling.as_deref() == Some("SILENT"));
-                                let res = writer.send_tool_response(&responses).await;
-                                for r in &responses {
-                                    in_flight_tool_ids.remove(&r.id);
-                                }
-                                if in_flight_tool_ids.is_empty() {
-                                    tool_call_paused.store(false, Ordering::Release);
-                                    tool_call_paused_since = None;
-                                    if res.is_ok() && !all_silent {
-                                        pending_response_since = Some(Instant::now());
-                                    }
-                                }
-                                if res.is_ok()
-                                    && in_flight_tool_ids.is_empty()
-                                    && let Some(jpeg) = post_frame_jpeg
-                                {
-                                    writer.send_video_frame("image/jpeg", &jpeg).await
-                                } else {
-                                    res
-                                }
-                            }
-                            CloudOutbound::ActivityStart => {
-                                state.turn_started = Instant::now();
-                                writer.send_activity_start().await
-                            }
-                            CloudOutbound::ActivityEnd => writer.send_activity_end().await,
-                            CloudOutbound::ClientText(text) => writer.send_client_text(&text).await,
-                            CloudOutbound::CommitAudio { .. } | CloudOutbound::ClearAudio => Ok(()),
-                        };
-                        if let Err(err) = send_res {
-                            tracing::warn!(
-                                error = %err,
-                                last_outbound = writer.last_outbound(),
-                                "gemini live send error"
-                            );
-                            DisconnectTrigger::Fault {
-                                code: extract_ws_close_code(&err.to_string()),
-                                reason: format!("Gemini Live send error: {err}"),
-                                last_outbound: writer.last_outbound().to_owned(),
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
+                    // Prioritize INBOUND server audio, tool calls, and interrupts ahead of
+                    // outbound mic audio frames so buffered outbound frames can NEVER starve
+                    // or delay server responses!
                     inbound = reader.next_inbound() => {
                         last_inbound_at = Instant::now();
                         awaiting_pong_since = None;
                         match inbound {
                             Ok(RealtimeInbound::Ping(payload)) => {
-                                if let Err(err) = writer.send_pong(payload).await {
-                                    tracing::warn!(error = %err, "gemini live pong send error");
-                                    DisconnectTrigger::Fault {
-                                        code: extract_ws_close_code(&err.to_string()),
-                                        reason: format!("Gemini Live pong error: {err}"),
-                                        last_outbound: "pong".to_owned(),
+                                match tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    writer.send_pong(payload),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => continue,
+                                    Ok(Err(err)) => {
+                                        tracing::warn!(error = %err, "gemini live pong send error");
+                                        DisconnectTrigger::Fault {
+                                            code: extract_ws_close_code(&err.to_string()),
+                                            reason: format!("Gemini Live pong error: {err}"),
+                                            last_outbound: "pong".to_owned(),
+                                        }
                                     }
-                                } else {
-                                    continue;
+                                    Err(_) => DisconnectTrigger::Watchdog {
+                                        reason: "ws_pong_write_timeout".to_owned(),
+                                    },
                                 }
                             }
                             Ok(RealtimeInbound::Pong(_)) => {
@@ -1472,12 +1451,16 @@ impl LiveVoiceController {
                             Ok(RealtimeInbound::Event(ev)) => {
                                 match &ev {
                                     RealtimeEvent::AudioDelta { .. }
-                                    | RealtimeEvent::TranscriptDelta { .. }
-                                    | RealtimeEvent::ToolCall { .. }
+                                    | RealtimeEvent::TranscriptDelta { .. } => {
+                                        pending_response_since = None;
+                                        mid_turn_last_activity = Some(Instant::now());
+                                    }
+                                    RealtimeEvent::ToolCall { .. }
                                     | RealtimeEvent::TurnComplete
                                     | RealtimeEvent::GenerationComplete
                                     | RealtimeEvent::Interrupted { .. } => {
                                         pending_response_since = None;
+                                        mid_turn_last_activity = None;
                                     }
                                     _ => {}
                                 }
@@ -1548,12 +1531,96 @@ impl LiveVoiceController {
                             }
                         }
                     }
+                    outbound = outbound_rx.recv() => {
+                        let Some(cmd) = outbound else {
+                            tool_call_paused.store(false, Ordering::Release);
+                            let _ = writer.close().await;
+                            break;
+                        };
+                        let paused = tool_call_paused.load(Ordering::Acquire);
+                        let send_fut = async {
+                            match cmd {
+                                CloudOutbound::Audio(_)
+                                | CloudOutbound::VideoFrame(_)
+                                | CloudOutbound::ActivityStart
+                                | CloudOutbound::ActivityEnd
+                                    if paused =>
+                                {
+                                    Ok(())
+                                }
+                                CloudOutbound::Audio(pcm) => writer.send_audio(&pcm).await,
+                                CloudOutbound::VideoFrame(jpeg) => {
+                                    writer.send_video_frame("image/jpeg", &jpeg).await
+                                }
+                                CloudOutbound::ToolResponse {
+                                    responses,
+                                    post_frame_jpeg,
+                                } => {
+                                    let all_silent = !responses.is_empty()
+                                        && responses
+                                            .iter()
+                                            .all(|r| r.scheduling.as_deref() == Some("SILENT"));
+                                    let res = writer.send_tool_response(&responses).await;
+                                    for r in &responses {
+                                        in_flight_tool_ids.remove(&r.id);
+                                    }
+                                    if in_flight_tool_ids.is_empty() {
+                                        tool_call_paused.store(false, Ordering::Release);
+                                        tool_call_paused_since = None;
+                                        if res.is_ok() && !all_silent {
+                                            pending_response_since = Some(Instant::now());
+                                        }
+                                    }
+                                    if res.is_ok()
+                                        && in_flight_tool_ids.is_empty()
+                                        && let Some(jpeg) = post_frame_jpeg
+                                    {
+                                        writer.send_video_frame("image/jpeg", &jpeg).await
+                                    } else {
+                                        res
+                                    }
+                                }
+                                CloudOutbound::ActivityStart => {
+                                    state.turn_started = Instant::now();
+                                    writer.send_activity_start().await
+                                }
+                                CloudOutbound::ActivityEnd => writer.send_activity_end().await,
+                                CloudOutbound::ClientText(text) => writer.send_client_text(&text).await,
+                                CloudOutbound::CommitAudio { .. } | CloudOutbound::ClearAudio => Ok(()),
+                            }
+                        };
+                        match tokio::time::timeout(Duration::from_secs(4), send_fut).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    last_outbound = writer.last_outbound(),
+                                    "gemini live send error"
+                                );
+                                DisconnectTrigger::Fault {
+                                    code: extract_ws_close_code(&err.to_string()),
+                                    reason: format!("Gemini Live send error: {err}"),
+                                    last_outbound: writer.last_outbound().to_owned(),
+                                }
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    last_outbound = writer.last_outbound(),
+                                    "gemini live outbound write timed out after 4s; recovering socket"
+                                );
+                                DisconnectTrigger::Watchdog {
+                                    reason: "ws_outbound_write_timeout_4s".to_owned(),
+                                }
+                            }
+                        }
+                    }
                 };
 
                 in_flight_tool_ids.clear();
                 tool_call_paused.store(false, Ordering::Release);
                 tool_call_paused_since = None;
                 pending_response_since = None;
+                mid_turn_last_activity = None;
                 awaiting_pong_since = None;
                 speaking.store(false, Ordering::Release);
                 let _ = writer.close().await;
@@ -1710,6 +1777,7 @@ impl LiveVoiceController {
                             awaiting_pong_since = None;
                             tool_call_paused_since = None;
                             pending_response_since = None;
+                            mid_turn_last_activity = None;
                             let _ = events_tx.send(VoiceEvent::SessionOpened {
                                 model: current_cfg.model.clone(),
                                 non_blocking: current_cfg.non_blocking_tools,

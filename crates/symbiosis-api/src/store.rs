@@ -1064,7 +1064,8 @@ impl BrokerRuntimeState {
                 m.trim().clone_into(&mut cfg.grounder.openrouter_model);
             }
             if let Some(timeout_ms) = req.timeout_ms {
-                cfg.grounder.timeout_ms = timeout_ms.clamp(200, 5_000);
+                cfg.grounder.timeout_ms =
+                    timeout_ms.clamp(200, symbiosis_providers::MAX_GROUNDER_TIMEOUT_MS);
             }
             if let Some(refine) = req.refine_click_with_label {
                 cfg.grounder.refine_click_with_label = refine;
@@ -1824,7 +1825,7 @@ impl BrokerRuntimeState {
     /// Broadcasts an assistant speech/text reply transcript from full-duplex voice transports
     /// over `/v1/events` without ever dispatching it as a user desktop command.
     pub fn publish_assistant_transcript(&self, text: &str, is_final: bool) {
-        let clean = text.trim().to_owned();
+        let clean = sanitize_assistant_transcript(text);
         if clean.is_empty() {
             return;
         }
@@ -3307,9 +3308,136 @@ pub async fn probe_ollama_loopback() -> bool {
     .is_ok_and(|res| res.is_ok())
 }
 
+/// Sanitizes assistant output transcripts from cloud Live voice models by stripping invisible
+/// zero-width format characters (`\u{200b}`, `\u{feff}`, etc.) and stray bare XML/control tags
+/// (such as `</progress>`, `<progress>`, `<tool_call>`, `<ctrl94>`), collapsing whitespace,
+/// and returning an empty string when no meaningful spoken text remains.
+pub fn sanitize_assistant_transcript(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    // 1. Strip invisible zero-width / BOM / soft-hyphen characters.
+    let no_zw: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200B}'
+                    | '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{2060}'
+                    | '\u{FEFF}'
+                    | '\u{00AD}'
+                    | '\u{180E}'
+            )
+        })
+        .collect();
+
+    // 2. Strip bare XML/HTML control tags like `</progress>`, `<progress>`, `<ctrl94>`, `<thought>`.
+    let mut stripped = String::with_capacity(no_zw.len());
+    let mut chars = no_zw.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '<' {
+            let rest = &no_zw[idx + 1..];
+            if let Some(close_rel) = rest.find('>') {
+                let inside = rest[..close_rel].trim();
+                let tag_body = inside
+                    .strip_prefix('/')
+                    .unwrap_or(inside)
+                    .strip_suffix('/')
+                    .unwrap_or_else(|| inside.strip_prefix('/').unwrap_or(inside))
+                    .trim();
+                let is_xml_tag = !tag_body.is_empty()
+                    && tag_body.len() <= 32
+                    && tag_body
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && tag_body
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'));
+                if is_xml_tag {
+                    let end_byte = idx + 1 + close_rel;
+                    while let Some(&(next_idx, _)) = chars.peek() {
+                        if next_idx <= end_byte {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    stripped.push(' ');
+                    continue;
+                }
+            }
+        }
+        stripped.push(ch);
+    }
+
+    // 3. Collapse whitespace and drop artifacts with zero alphanumeric content.
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !collapsed.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
+    collapsed
+}
+
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod transcript_hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_assistant_transcript_filters_zero_width_and_xml_artifacts() {
+        assert_eq!(sanitize_assistant_transcript("\u{200B}"), "");
+        assert_eq!(sanitize_assistant_transcript("  \u{FEFF}\u{200B}  "), "");
+        assert_eq!(sanitize_assistant_transcript("</progress>"), "");
+        assert_eq!(sanitize_assistant_transcript("<progress></progress>"), "");
+        assert_eq!(sanitize_assistant_transcript("<ctrl94>"), "");
+        assert_eq!(
+            sanitize_assistant_transcript("Sure, opening Brave. </progress>\u{200B}"),
+            "Sure, opening Brave."
+        );
+        assert_eq!(
+            sanitize_assistant_transcript("Opening <b>YouTube</b> now."),
+            "Opening YouTube now."
+        );
+    }
+
+    #[test]
+    fn publish_assistant_transcript_ignores_empty_zero_width_and_xml_tags() {
+        let caps = symbiosis_os::OsCapabilities {
+            target: symbiosis_os::OsTarget::Fake,
+            capture_backend: "fake",
+            a11y_backend: "fake",
+            input_backend: "fake",
+            background_bonus_backend: "none",
+            overlay_backend: "software",
+            secret_store_backend: "fake",
+            supports_foreground_control: true,
+            supports_approval_capture_exclusion: true,
+            rejects_plaintext_secret_fallback: true,
+        };
+        let rt = BrokerRuntimeState::new(Mode::Observe, &caps, None);
+        let mut rx = rt.subscribe();
+
+        rt.publish_assistant_transcript("\u{200B}", true);
+        rt.publish_assistant_transcript("</progress>", true);
+        assert_eq!(rt.voice_status().last_assistant_reply, None);
+        assert!(
+            rx.try_recv().is_err(),
+            "zero-width and bare XML tags must not publish SSE events"
+        );
+
+        rt.publish_assistant_transcript("Switching sender now. </progress>\u{200B}", true);
+        assert_eq!(
+            rt.voice_status().last_assistant_reply.as_deref(),
+            Some("Switching sender now.")
+        );
+    }
 }

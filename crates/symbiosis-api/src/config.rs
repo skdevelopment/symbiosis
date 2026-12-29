@@ -14,7 +14,8 @@ use symbiosis_protocol::{Mode, SafetyPolicyConfig, ThemeSpec};
 use symbiosis_providers::{
     DEFAULT_CLAUDE_GROUNDER_MODEL, DEFAULT_GEMINI_GROUNDER_MODEL, DEFAULT_GROUNDER_TIMEOUT_MS,
     DEFAULT_LOCAL_LLAMA_MODEL, DEFAULT_LOCAL_LLAMA_URL, DEFAULT_OPENAI_GROUNDER_MODEL,
-    DEFAULT_OPENROUTER_GROUNDER_MODEL, ProviderKind, builtin_provider_catalog,
+    DEFAULT_OPENROUTER_GROUNDER_MODEL, MAX_GROUNDER_TIMEOUT_MS, ProviderKind,
+    builtin_provider_catalog,
 };
 use thiserror::Error;
 
@@ -628,10 +629,10 @@ impl SymbiosisConfig {
             self.voice.secret_store_key.as_deref(),
         )?;
 
-        if !(200..=5_000).contains(&self.grounder.timeout_ms) {
+        if !(200..=MAX_GROUNDER_TIMEOUT_MS).contains(&self.grounder.timeout_ms) {
             return Err(ConfigError::Validation {
                 field: "grounder.timeout_ms".to_owned(),
-                reason: "must be between 200 and 5000 ms".to_owned(),
+                reason: format!("must be between 200 and {MAX_GROUNDER_TIMEOUT_MS} ms"),
             });
         }
         validate_optional_url("grounder.local_url", Some(self.grounder.local_url.as_str()))?;

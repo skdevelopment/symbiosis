@@ -356,13 +356,17 @@ impl PlaybackRingState {
         if self.turn_finishing || !self.pcm_24k.is_empty() || self.turn_bytes_written == 0 {
             return None;
         }
-        let push_idle = self
-            .last_audio_pushed_at
-            .is_some_and(|ts| ts.elapsed() >= idle_watchdog);
-        let render_settled = self
-            .last_nonzero_render_at
-            .is_none_or(|ts| ts.elapsed() >= Duration::from_millis(100));
-        if push_idle && render_settled {
+        // Measure idle timeout from the LATER of the last audio push and the last actually
+        // rendered audible frame, so buffered utterances still playing out in real time
+        // never prematurely trigger `watchdog_drain` right after audio finishes playing!
+        let last_activity = match (self.last_audio_pushed_at, self.last_nonzero_render_at) {
+            (Some(p), Some(r)) => Some(p.max(r)),
+            (Some(p), None) => Some(p),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+        let idle_elapsed = last_activity.is_some_and(|ts| ts.elapsed() >= idle_watchdog);
+        if idle_elapsed {
             self.last_nonzero_render_at = None;
             Some(self.take_completion(sink_label, "watchdog_drain"))
         } else {
@@ -793,7 +797,10 @@ impl AudioSpeaker {
             }
         };
 
-        self.mark_speaking_for_ms(dur);
+        let has_nonzero_signal = samples_24k.iter().any(|&s| s != 0);
+        if has_nonzero_signal {
+            self.mark_speaking_for_ms(dur);
+        }
         self.in_flight.store(true, Ordering::Release);
         let started_new = {
             let mut guard = self
@@ -2003,5 +2010,37 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].bytes_written, expected_bytes);
         assert_eq!(events[0].reason, "watchdog_drain");
+    }
+
+    #[tokio::test]
+    async fn idle_watchdog_waits_after_last_render_and_silent_prefix_does_not_gate_mic() {
+        // 1. A 2-byte zero-amplitude PCM prefix from Gemini Live must NOT needlessly keep
+        //    `is_playback_active()` latched via `audio_end_ms` once popped!
+        let speaker = AudioSpeaker::spawn_null();
+        speaker.play_pcm16(vec![0u8, 0u8], SAMPLE_RATE_24K);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !speaker.is_playback_active(),
+            "zero-amplitude 2-byte prefix must not latch playback_echo_guard for 400ms"
+        );
+
+        // 2. If audio was pushed 1.5s ago, yet the last audible sample rendered only 50ms ago,
+        //    `check_idle_watchdog(1200ms)` MUST NOT prematurely fire `watchdog_drain`!
+        let mut ring = PlaybackRingState::new();
+        ring.turn_bytes_written = 87_842;
+        ring.last_audio_pushed_at = Instant::now().checked_sub(Duration::from_millis(1_500));
+        ring.last_nonzero_render_at = Instant::now().checked_sub(Duration::from_millis(50));
+        assert!(
+            ring.check_idle_watchdog(Duration::from_millis(1_200), "pw-cat")
+                .is_none(),
+            "watchdog must measure idle time after last rendered audio, not while buffered audio was playing"
+        );
+
+        // Once both push and render have been idle past `idle_watchdog`, watchdog fires cleanly.
+        ring.last_nonzero_render_at = Instant::now().checked_sub(Duration::from_millis(1_250));
+        let ev = ring
+            .check_idle_watchdog(Duration::from_millis(1_200), "pw-cat")
+            .expect("watchdog must fire once both push and render are idle");
+        assert_eq!(ev.reason, "watchdog_drain");
     }
 }

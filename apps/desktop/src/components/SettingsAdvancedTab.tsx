@@ -85,7 +85,7 @@ export function SettingsAdvancedTab({
     grounder?.config.openrouter_model ?? "bytedance/ui-tars-1.5-7b"
   );
   const [grounderTimeoutMs, setGrounderTimeoutMs] = useState(
-    String(grounder?.config.timeout_ms ?? 2500)
+    String(grounder?.config.timeout_ms ?? 4500)
   );
   const [refineClickWithLabel, setRefineClickWithLabel] = useState(
     grounder?.config.refine_click_with_label ?? true
@@ -184,7 +184,7 @@ export function SettingsAdvancedTab({
                 <Input
                   type="number"
                   min={200}
-                  max={5000}
+                  max={10000}
                   value={grounderTimeoutMs}
                   onChange={(e) => setGrounderTimeoutMs(e.target.value)}
                   className="h-9 font-mono text-xs"
@@ -279,7 +279,7 @@ export function SettingsAdvancedTab({
                   try {
                     const parsedTimeout = Math.max(
                       200,
-                      Math.min(5000, Number(grounderTimeoutMs) || 2500)
+                      Math.min(10000, Number(grounderTimeoutMs) || 4500)
                     );
                     await onUpdateGrounder({
                       local_url: localUrl.trim(),

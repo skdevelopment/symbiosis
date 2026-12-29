@@ -24,7 +24,8 @@ use symbiosis_api::{BrokerRuntimeState, BrokerStreamEvent, LatencyBreakdown, Rep
 use symbiosis_audio::{ToolCallResponse, desktop_tool_declarations};
 use symbiosis_os::{
     CapturedFrame, DesktopDriver, WindowAction, WindowManagementOutcome, WindowManagementRequest,
-    is_excluded_vault_window, is_symbiosis_own_window,
+    is_chromium_pwa_class, is_excluded_vault_window, is_generic_browser_request,
+    is_symbiosis_own_window,
 };
 use symbiosis_overlay::DynamicIslandState;
 use symbiosis_policy::{
@@ -53,7 +54,7 @@ You are Symbiosis, a fast precision desktop vision-to-action operator running on
 You see the user's live desktop screenshot and clickable UI elements, and you execute the user's request step-by-step using your desktop tools. \
 Rules: \
 1. To click any small button, sidebar item, coding agent, tab, menu item, icon, or text field accurately, prefer click_target(target=\"...\", button=\"left\"|\"right\"|\"double\") with a clear visual description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Uber Eats tab in Brave') — Symbiosis resolves it with a dedicated pixel-accurate GUI grounder! \
-2. ALWAYS use manage_window(action, app, target) for moving windows between monitors ('move_to_monitor'), moving/switching workspaces ('move_to_workspace', 'switch_workspace'), closing apps ('close'), fullscreen ('fullscreen'), maximize ('maximize'), floating ('toggle_float'), minimizing ('minimize'), swapping tiles ('swap'), or focusing monitors ('focus_monitor') — NEVER guess OS shortcuts like Alt+F4 or Super+Shift+Left! \
+2. ALWAYS use manage_window(action, app, target) for moving windows between monitors ('move_to_monitor'), moving/switching workspaces ('move_to_workspace', 'switch_workspace'), closing apps ('close'), OS window fullscreen ('fullscreen'), maximize ('maximize'), floating ('toggle_float'), minimizing ('minimize'), swapping tiles ('swap'), or focusing monitors ('focus_monitor') — NEVER guess OS shortcuts like Alt+F4 or Super+Shift+Left! When watching a browser video (YouTube/Vimeo/Netflix/etc.) and the user says 'go full screen', press 'f' via press_keys(['f']) instead of only calling manage_window(fullscreen). \
 3. For 'close all tabs except X' in a browser, right-click the tab to keep via click_target(target='<X> tab in Brave', button='right') and then click 'Close other tabs' from the context menu (or close each named tab specifically — NEVER use generic 'close tab button in Brave'). \
 4. When using raw click(x, y, button) or move_mouse(x, y), use normalized 0..1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
 5. Chain tool calls step-by-step until the user's ENTIRE request is done. Emit 1 to 3 logical steps per turn when safe, or 1 step when you need to see the updated screen before acting. \
@@ -571,6 +572,175 @@ async fn capture_desktop_observation_inner<D: DesktopDriver + ?Sized>(
     })
 }
 
+/// Before-vs-after visual & window-title diff metrics captured around a click or action batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickVisualVerification {
+    pub window_title_before: String,
+    pub window_title_after: String,
+    pub window_title_changed: bool,
+    pub active_window_changed: bool,
+    pub visual_changed: bool,
+    pub visual_diff_pct: f64,
+}
+
+/// Computes before/after visual and window-title verification metrics from pre-click and
+/// post-settle desktop observations.
+pub fn compute_click_visual_verification(
+    before_window: &str,
+    before_title: &str,
+    before_pixel_hash: &str,
+    after: &DesktopObservationSnapshot,
+) -> ClickVisualVerification {
+    let active_window_changed = before_window != after.active_window;
+    let window_title_changed = before_title != after.active_window_title;
+    let hash_changed =
+        !before_pixel_hash.is_empty() && before_pixel_hash != after.frame.signature.pixel_hash;
+
+    let total_px = u64::from(after.frame.signature.width.max(1))
+        .saturating_mul(u64::from(after.frame.signature.height.max(1)));
+    let changed_px: u64 = after
+        .frame
+        .signature
+        .dirty_rects
+        .iter()
+        .map(|d| u64::from(d.changed_pixels))
+        .sum::<u64>()
+        .min(total_px);
+
+    #[allow(clippy::cast_precision_loss)]
+    let raw_pct = if changed_px > 0 {
+        (changed_px as f64 / total_px as f64) * 100.0
+    } else if hash_changed {
+        if active_window_changed || window_title_changed {
+            10.0
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    };
+    let visual_diff_pct = (raw_pct.clamp(0.0, 100.0) * 100.0).round() / 100.0;
+    let visual_changed =
+        changed_px > 0 || hash_changed || active_window_changed || window_title_changed;
+
+    ClickVisualVerification {
+        window_title_before: before_title.to_owned(),
+        window_title_after: after.active_window_title.clone(),
+        window_title_changed,
+        active_window_changed,
+        visual_changed,
+        visual_diff_pct,
+    }
+}
+
+/// Returns `true` when a `click` / `click_target` description denotes an intermediate UI opener
+/// (dropdown, menu, combobox, picker, settings, Products, etc.) that normally requires a follow-up
+/// click once its menu renders on screen.
+pub fn target_looks_like_intermediate_ui_opener(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "dropdown",
+        "drop-down",
+        "drop down",
+        "menu",
+        "submenu",
+        "select",
+        "combobox",
+        "combo box",
+        "picker",
+        "popover",
+        "products",
+        "settings",
+        "more options",
+        "more button",
+        "options",
+        "filter",
+        "sort",
+        "from field",
+        "identity",
+        "account switcher",
+        "profile",
+        "chevron",
+        "caret",
+        "expand",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Returns `true` when a `click` / `click_target` description targets a link, video/episode
+/// thumbnail, play control, or navigation item where an unchanged window title + low visual diff
+/// strongly indicates the click missed or opened an intermediate submenu instead of navigating.
+pub fn target_looks_like_navigation_or_play(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "link",
+        "thumbnail",
+        "video",
+        "episode",
+        "play",
+        "chart",
+        "superchart",
+        "result",
+        "watch",
+        "article",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Returns `true` when the user's current utterance is a compound `launch_or_focus_app` request
+/// that needs a follow-up tool call after opening/focusing the app (e.g. moving it to the other
+/// monitor, composing an email, navigating to a section, etc.) rather than a standalone open/reopen.
+pub fn transcript_looks_compound_for_launch(transcript: &str) -> bool {
+    let lower = transcript.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let padded = format!(" {lower} ");
+    [
+        "other monitor",
+        "other screen",
+        "second monitor",
+        "second screen",
+        "left monitor",
+        "right monitor",
+        "on monitor",
+        "on the monitor",
+        "on my other",
+        "move it",
+        "move to",
+        "workspace",
+        " and ",
+        " then ",
+        "and then",
+        "after that",
+        "compose",
+        "new email",
+        "write ",
+        "search ",
+        "go to ",
+        "play ",
+        "click ",
+        "type ",
+        "send ",
+        "sign in",
+        "log in",
+        "login",
+        "close ",
+        "change ",
+        "select ",
+    ]
+    .iter()
+    .any(|cue| padded.contains(cue))
+}
+
 /// Structured result of executing a single desktop tool call through [`DesktopToolExecutor`].
 #[derive(Debug, Clone)]
 pub struct DesktopToolOutcome {
@@ -603,17 +773,22 @@ impl DesktopToolOutcome {
     /// - Approval / Safety / Preemption -> `"INTERRUPT"` so the user is notified right away.
     /// - Failures -> `"WHEN_IDLE"` so the model adapts or explains cleanly.
     /// - Duplicate skipped `type_text` -> `"SILENT"` so the model never loops or re-speaks.
+    /// - Click verification failure (`!visual_changed`, or navigation/video/play target with
+    ///   `!window_title_changed` and `< 3%` visual diff) -> `"WHEN_IDLE"` so the model inspects
+    ///   the fresh screenshot and recovers autonomously!
     /// - Explicit `more_steps: true` in tool args -> `"WHEN_IDLE"` so multi-step goals continue
     ///   autonomously.
-    /// - Explicit `more_steps: false` + `assistant_already_spoke` -> `"SILENT"` (zero repeat!).
-    /// - Read-only inspections (`read_screen_elements`, `wait_and_look`), `launch_or_focus_app`,
-    ///   and right-clicks (`button="right"`) -> `"WHEN_IDLE"` so the model answers or clicks the
-    ///   opened context menu / app.
+    /// - Profile Picker detected on `launch_or_focus_app` -> `"WHEN_IDLE"` so the model asks or
+    ///   selects a profile.
+    /// - Standalone `launch_or_focus_app` (`ok=true`, `assistant_already_spoke=true`, not compound,
+    ///   no Profile Picker) -> `"SILENT"` (eliminating double-speech on "Open Brave"! ).
+    /// - Read-only inspections (`read_screen_elements`, `wait_and_look`), right-clicks, and
+    ///   intermediate UI openers (dropdowns/menus/pickers/Products/Settings) -> `"WHEN_IDLE"`.
     /// - Completed single-step actions where the assistant already narrated the action in the
-    ///   current turn (and no multi-step cue in the user transcript) -> `"SILENT"` to eliminate
-    ///   duplicate spoken utterances!
+    ///   current turn (and no multi-step cue in the user transcript) -> `"SILENT"`.
     /// - If the assistant has NOT spoken yet in the current turn -> `"WHEN_IDLE"` so the user
     ///   always hears one natural confirmation.
+    #[allow(clippy::too_many_lines)]
     pub fn into_gemini_tool_response_with_context(
         mut self,
         non_blocking: bool,
@@ -633,27 +808,49 @@ impl DesktopToolOutcome {
             .and_then(|a| a.get("button"))
             .and_then(Value::as_str)
             .is_some_and(|b| b.eq_ignore_ascii_case("right"));
+        let click_target_desc = tool_args.and_then(extract_click_target_arg);
+        let is_click_tool = matches!(self.tool_name.as_str(), "click" | "click_target");
+        let profile_picker_detected = self
+            .response_json
+            .get("profile_picker_detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
-        let needs_follow_up_by_tool =
-            matches!(
-                self.tool_name.as_str(),
-                "read_screen_elements" | "wait_and_look" | "launch_or_focus_app"
-            ) || (matches!(self.tool_name.as_str(), "click" | "click_target") && is_right_click);
+        let intermediate_ui_opener = is_click_tool
+            && (is_right_click
+                || click_target_desc.is_some_and(target_looks_like_intermediate_ui_opener));
+
+        // Detect clicks that produced zero visible change (or navigation/video/play targets where
+        // the window title stayed unchanged and visual diff was negligible) so Gemini is ALWAYS
+        // woken with the fresh screenshot to click a submenu or retry accurately!
+        let click_had_no_effect = if is_click_tool {
+            let visual_changed = self
+                .response_json
+                .get("visual_changed")
+                .and_then(Value::as_bool);
+            let title_changed = self
+                .response_json
+                .get("window_title_changed")
+                .and_then(Value::as_bool);
+            let diff_pct = self
+                .response_json
+                .get("visual_diff_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let nav_or_play = click_target_desc.is_some_and(target_looks_like_navigation_or_play);
+            visual_changed == Some(false)
+                || (nav_or_play && title_changed == Some(false) && diff_pct < 3.0)
+        } else {
+            false
+        };
+
+        let needs_follow_up_by_tool = matches!(
+            self.tool_name.as_str(),
+            "read_screen_elements" | "wait_and_look"
+        ) || intermediate_ui_opener;
 
         let multi_step_cue = user_turn_transcript
             .is_some_and(|t| transcript_looks_multi_step_for_tool(&self.tool_name, t));
-
-        if matches!(self.status, DesktopToolStatus::Executed) && assistant_already_spoke {
-            if let Some(obj) = self.response_json.as_object_mut() {
-                obj.insert("already_narrated".to_owned(), json!(true));
-                obj.insert(
-                    "narration_note".to_owned(),
-                    json!(
-                        "You already told the user about this step. If the user's goal is now complete, do NOT repeat yourself. If more steps remain for the user's goal, immediately invoke the next tool."
-                    ),
-                );
-            }
-        }
 
         let scheduling = if non_blocking {
             match self.status {
@@ -664,7 +861,10 @@ impl DesktopToolOutcome {
                 DesktopToolStatus::Executed => {
                     if is_dedup_skip {
                         Some("SILENT".to_owned())
-                    } else if explicit_more_steps == Some(true) {
+                    } else if click_had_no_effect
+                        || profile_picker_detected
+                        || explicit_more_steps == Some(true)
+                    {
                         Some("WHEN_IDLE".to_owned())
                     } else if explicit_more_steps == Some(false) && assistant_already_spoke {
                         Some("SILENT".to_owned())
@@ -677,6 +877,8 @@ impl DesktopToolOutcome {
                                     | "batch_actions"
                                     | "open_url"
                                     | "manage_window"
+                                    | "launch_or_focus_app"
+                                    | "press_keys"
                             ))
                     {
                         Some("WHEN_IDLE".to_owned())
@@ -691,6 +893,46 @@ impl DesktopToolOutcome {
         } else {
             None
         };
+
+        if matches!(self.status, DesktopToolStatus::Executed) {
+            if let Some(obj) = self.response_json.as_object_mut() {
+                if assistant_already_spoke {
+                    obj.insert("already_narrated".to_owned(), json!(true));
+                }
+                if scheduling.as_deref() == Some("WHEN_IDLE")
+                    && (assistant_already_spoke
+                        || click_had_no_effect
+                        || intermediate_ui_opener
+                        || explicit_more_steps == Some(true)
+                        || multi_step_cue)
+                {
+                    obj.insert("continuation_mode".to_owned(), json!("act_or_stay_silent"));
+                    if click_had_no_effect {
+                        obj.insert("click_verification_warning".to_owned(), json!(true));
+                        obj.insert(
+                            "narration_note".to_owned(),
+                            json!(
+                                "Check the fresh screenshot: the click produced little or no visible change and the window title did not change. If a dropdown/submenu opened, or the click missed, or there is another step needed to complete the user's goal, immediately call the next tool WITHOUT repeating your earlier speech. Do NOT claim it is loading if nothing changed. If the goal is ALREADY 100% complete on screen, do NOT speak again (stay silent)."
+                            ),
+                        );
+                    } else if assistant_already_spoke {
+                        obj.insert(
+                            "narration_note".to_owned(),
+                            json!(
+                                "Check the fresh screenshot. If a dropdown/submenu opened, or the click missed, or there is another step needed to complete the user's goal, immediately call the next tool WITHOUT repeating your earlier speech. If the goal is ALREADY 100% complete on screen, do NOT speak again (stay silent)."
+                            ),
+                        );
+                    }
+                } else if assistant_already_spoke {
+                    obj.insert(
+                        "narration_note".to_owned(),
+                        json!(
+                            "You already told the user about this step. If the user's goal is now complete, do NOT repeat yourself. If more steps remain for the user's goal, immediately invoke the next tool."
+                        ),
+                    );
+                }
+            }
+        }
         let resp = ToolCallResponse {
             id: self.call_id,
             name: self.tool_name,
@@ -709,9 +951,18 @@ pub fn transcript_looks_multi_step_for_tool(tool_name: &str, transcript: &str) -
     if lower.is_empty() {
         return false;
     }
+    if tool_name == "launch_or_focus_app" {
+        return transcript_looks_compound_for_launch(&lower);
+    }
     if tool_name == "open_url" {
-        // "Open another tab and go to X" is a single open_url step — NOT multi-step!
-        // Only trigger multi-step continuation for follow-up actions on the opened page.
+        // Strip single-step "open a new/another tab and go to <site>" phrasing so it is NOT
+        // misclassified as multi-step, while "open TradingView and go to charts" IS multi-step!
+        let normalized = lower
+            .replace("open another tab and go to ", "")
+            .replace("open a new tab and go to ", "")
+            .replace("open new tab and go to ", "")
+            .replace("open a tab and go to ", "");
+        let padded = format!(" {normalized} ");
         return [
             "sign in",
             "log in",
@@ -726,35 +977,59 @@ pub fn transcript_looks_multi_step_for_tool(tool_name: &str, transcript: &str) -
             "send ",
             "close ",
             "and then",
-            "then ",
+            " then ",
             "after that",
+            "play ",
+            "chart",
+            " and go to ",
+            " and open ",
+            " and click",
+            " and search",
+            " and play",
+            " and switch",
+            " and change",
+            " and select",
         ]
         .iter()
-        .any(|cue| lower.contains(cue));
+        .any(|cue| padded.contains(cue));
     }
-    [
-        "all tabs",
-        "other tabs",
-        "except",
-        "every ",
-        "all of",
-        "and then",
-        "then ",
-        "sign in",
-        "log in",
-        "login",
-        "compose",
-        "write an email",
-        "new email",
-        "email to",
-        "send an email",
-        "fill ",
-        "clear it and",
-        "clear that and",
-        "delete it and",
-    ]
-    .iter()
-    .any(|cue| lower.contains(cue))
+    let padded = format!(" {lower} ");
+    let has_change_or_switch_to =
+        (padded.contains(" change ") || padded.contains(" switch ")) && padded.contains(" to ");
+    let has_select_or_pick =
+        padded.contains(" select ") || padded.contains(" pick ") || padded.contains(" choose ");
+    has_change_or_switch_to
+        || has_select_or_pick
+        || [
+            "all tabs",
+            "other tabs",
+            "except",
+            "every ",
+            "all of",
+            " and ",
+            "and then",
+            " then ",
+            "after that",
+            "different ",
+            "another episode",
+            "another video",
+            "next episode",
+            "next video",
+            "sign in",
+            "log in",
+            "login",
+            "compose",
+            "write an email",
+            "new email",
+            "email to",
+            "send an email",
+            "fill ",
+            "clear it and",
+            "clear that and",
+            "delete it and",
+        ]
+        .iter()
+        .any(|cue| padded.contains(cue))
 }
 
 /// Formats a concise, PII-safe flight-recorder log line for an incoming Gemini Live `toolCall`.
@@ -2216,11 +2491,65 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             ),
         );
 
-        // 7. Execute OS input(s) with ExecutionPreemptionGuard armed STRICTLY around input!
+        // 7. Snapshot immediate pre-click baseline (primes LumaGrid right before click so
+        //    animated pages do not pollute click visual diff!) and execute OS input(s) with
+        //    pointer preemption strictly around pointer/keyboard ops (WM/app-launch ops arm
+        //    Esc×2 only so compositor focus/cursor warps NEVER falsely preempt the next step!).
+        let is_click_action = matches!(name, "click" | "click_target");
+        let (before_window, before_title, before_pixel_hash) = if is_click_action {
+            let redactor = PrivacyRedactor::new();
+            if let Ok(pre_frame) = self.driver.capture_frame().await {
+                let win = if is_excluded_vault_window(
+                    &pre_frame.active_app_name,
+                    &pre_frame.active_window_id,
+                ) {
+                    "[REDACTED PASSWORD VAULT]".to_owned()
+                } else {
+                    redactor.redact(&pre_frame.active_app_name).redacted_text
+                };
+                let title = if is_excluded_vault_window(
+                    &pre_frame.active_app_name,
+                    &pre_frame.active_window_id,
+                ) {
+                    String::new()
+                } else {
+                    redactor
+                        .redact(&pre_frame.active_window_title)
+                        .redacted_text
+                };
+                (win, title, pre_frame.signature.pixel_hash)
+            } else {
+                (
+                    obs.active_window.clone(),
+                    obs.active_window_title.clone(),
+                    obs.frame.signature.pixel_hash.clone(),
+                )
+            }
+        } else {
+            (
+                obs.active_window.clone(),
+                obs.active_window_title.clone(),
+                obs.frame.signature.pixel_hash.clone(),
+            )
+        };
+
         self.invalidate_observation_cache().await;
+        let uses_pointer_or_keyboard = plan.ops.iter().any(|op| {
+            !matches!(
+                op,
+                ToolOp::ManageWindow { .. }
+                    | ToolOp::DriverAction(Action {
+                        kind: ActionKind::LaunchApp | ActionKind::FocusWindow | ActionKind::Observe,
+                        ..
+                    })
+            )
+        });
         let mut window_outcome: Option<WindowManagementOutcome> = None;
         {
-            let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
+            let _ptr_guard = uses_pointer_or_keyboard
+                .then(|| ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver)));
+            let _esc_guard = (!uses_pointer_or_keyboard)
+                .then(|| ToolEscapePreemptionGuard::arm(Arc::clone(&self.driver)));
             for (idx, op) in plan.ops.iter().enumerate() {
                 if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
                     let _ = self.driver.release_all_owned_inputs().await;
@@ -2282,6 +2611,26 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     }
                 };
                 if let Err(err) = exec_res {
+                    let err_lower = err.to_string().to_ascii_lowercase();
+                    if err_lower.contains("preempted") {
+                        let _ = self.driver.release_all_owned_inputs().await;
+                        return DesktopToolOutcome {
+                            tool_name: name.to_owned(),
+                            call_id: call_id.to_owned(),
+                            status: DesktopToolStatus::Preempted {
+                                reason: "Preempted by physical user input".to_owned(),
+                            },
+                            step_label: format!("Step {step_num}: Stopped"),
+                            response_json: json!({
+                                "ok": false,
+                                "status": "preempted",
+                                "reason": "Preempted by physical user input"
+                            }),
+                            post_frame_jpeg: None,
+                            post_live_stream_jpeg: None,
+                            latency_ms: elapsed_ms(started),
+                        };
+                    }
                     let reason = format!("OS execution failed: {err}");
                     let primary = op.as_policy_action(&obs);
                     self.record_replay_step(
@@ -2292,20 +2641,29 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         "Failed",
                         started,
                     );
+                    let fresh_on_err = if matches!(op, ToolOp::ManageWindow { .. }) {
+                        capture_desktop_observation(self.driver.as_ref(), true)
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let mut resp = fresh_on_err.as_ref().map_or_else(
+                        || json!({}),
+                        DesktopObservationSnapshot::to_observation_json,
+                    );
+                    resp["ok"] = json!(false);
+                    resp["status"] = json!("failed");
+                    resp["reason"] = json!(reason);
+                    resp["latency_ms"] = json!(elapsed_ms(started));
                     return DesktopToolOutcome {
                         tool_name: name.to_owned(),
                         call_id: call_id.to_owned(),
-                        status: DesktopToolStatus::Failed {
-                            reason: reason.clone(),
-                        },
+                        status: DesktopToolStatus::Failed { reason },
                         step_label: plan.step_label,
-                        response_json: json!({
-                            "ok": false,
-                            "status": "failed",
-                            "reason": reason
-                        }),
-                        post_frame_jpeg: None,
-                        post_live_stream_jpeg: None,
+                        response_json: resp,
+                        post_frame_jpeg: fresh_on_err.as_ref().and_then(|f| f.masked_jpeg.clone()),
+                        post_live_stream_jpeg: fresh_on_err.and_then(|f| f.live_stream_jpeg),
                         latency_ms: elapsed_ms(started),
                     };
                 }
@@ -2453,6 +2811,29 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             grounded_info.as_ref(),
         );
 
+        let click_verification = if is_click_action {
+            post_obs.as_ref().ok().map(|fresh| {
+                compute_click_visual_verification(
+                    &before_window,
+                    &before_title,
+                    &before_pixel_hash,
+                    fresh,
+                )
+            })
+        } else {
+            None
+        };
+
+        let profile_picker_detected = name == "launch_or_focus_app"
+            && post_obs.as_ref().is_ok_and(|fresh| {
+                detect_browser_profile_picker(
+                    &fresh.frame.active_app_name,
+                    &fresh.frame.active_window_title,
+                    &fresh.controls,
+                )
+                .is_some()
+            });
+
         let (mut resp_json, post_jpeg, post_live_jpeg) = match post_obs {
             Ok(fresh) => {
                 let mut val = fresh.to_observation_json();
@@ -2472,6 +2853,16 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 None,
             ),
         };
+        if let Some(ref cv) = click_verification {
+            resp_json["window_title_before"] = json!(cv.window_title_before);
+            resp_json["window_title_after"] = json!(cv.window_title_after);
+            resp_json["window_title_changed"] = json!(cv.window_title_changed);
+            resp_json["visual_changed"] = json!(cv.visual_changed);
+            resp_json["visual_diff_pct"] = json!(cv.visual_diff_pct);
+        }
+        if profile_picker_detected {
+            resp_json["profile_picker_detected"] = json!(true);
+        }
         if let Some(ref gr) = grounded_info {
             resp_json["grounder"] = json!({
                 "backend": gr.backend,
@@ -2497,11 +2888,17 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         }
         resp_json["latency_ms"] = json!(elapsed_ms(started));
 
+        let visual_suffix = click_verification.as_ref().map_or_else(String::new, |cv| {
+            format!(
+                " title_changed={} visual_changed={} visual_diff_pct={:.2}",
+                cv.window_title_changed, cv.visual_changed, cv.visual_diff_pct
+            )
+        });
         self.runtime.log_session(
             "INFO",
             "live_tool.done",
             &format!(
-                "step={step_num} id={call_id} tool={name} ok=true status=executed latency_ms={} monitor={} active_window=\"{}\" window_title=\"{}\"",
+                "step={step_num} id={call_id} tool={name} ok=true status=executed latency_ms={} monitor={} active_window=\"{}\" window_title=\"{}\"{visual_suffix}",
                 elapsed_ms(started),
                 resp_json
                     .get("monitor_name")
@@ -2877,8 +3274,10 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         let primary_action = plan.ops[0].as_policy_action(obs);
 
         // 2. Phase 1: Focus / launch the target browser and verify what actually came into focus!
+        // Arm Esc×2 only (not mouse takeover) during compositor focus/launch so Hyprland cursor
+        // warps never falsely preempt Phase 2!
         {
-            let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
+            let _esc_guard = ToolEscapePreemptionGuard::arm(Arc::clone(&self.driver));
             if let ToolOp::DriverAction(ref act) = plan.ops[0]
                 && let Err(err) = self.driver.execute(act).await
             {
@@ -3232,6 +3631,19 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         }
 
         let mut completed: Vec<String> = Vec::with_capacity(steps.len());
+        let batch_pre_obs = self.acquire_pre_exec_observation().await.ok();
+        let batch_before_window = batch_pre_obs
+            .as_ref()
+            .map(|o| o.active_window.clone())
+            .unwrap_or_default();
+        let batch_before_title = batch_pre_obs
+            .as_ref()
+            .map(|o| o.active_window_title.clone())
+            .unwrap_or_default();
+        let batch_before_hash = batch_pre_obs
+            .as_ref()
+            .map(|o| o.frame.signature.pixel_hash.clone())
+            .unwrap_or_default();
 
         for (idx, step_val) in steps.iter().enumerate() {
             if cancel_registry.is_some_and(|reg| reg.is_cancelled(call_id, enqueued_epoch)) {
@@ -3397,12 +3809,21 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             }
         }
 
-        // Single post-batch fresh screen + A11y observation!
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Single post-batch fresh screen + A11y observation (180ms settle so dropdowns/menus/
+        // search results render cleanly before capturing the post-batch screenshot)!
+        tokio::time::sleep(Duration::from_millis(180)).await;
         let post_obs = capture_desktop_observation(self.driver.as_ref(), true).await;
         if let Ok(ref fresh) = post_obs {
             *self.last_observation.lock().await = Some((Instant::now(), fresh.clone()));
         }
+        let batch_verification = post_obs.as_ref().ok().map(|fresh| {
+            compute_click_visual_verification(
+                &batch_before_window,
+                &batch_before_title,
+                &batch_before_hash,
+                fresh,
+            )
+        });
         let batch_label = format!("Step {step_num}: Completed {} actions", completed.len());
         let (mut resp_json, post_jpeg, post_live_jpeg) = match post_obs {
             Ok(fresh) => {
@@ -3424,6 +3845,13 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 None,
             ),
         };
+        if let Some(ref cv) = batch_verification {
+            resp_json["window_title_before"] = json!(cv.window_title_before);
+            resp_json["window_title_after"] = json!(cv.window_title_after);
+            resp_json["window_title_changed"] = json!(cv.window_title_changed);
+            resp_json["visual_changed"] = json!(cv.visual_changed);
+            resp_json["visual_diff_pct"] = json!(cv.visual_diff_pct);
+        }
         resp_json["latency_ms"] = json!(elapsed_ms(started));
         self.runtime.log_session(
             "INFO",
@@ -3839,8 +4267,21 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             ),
         );
 
+        let sub_uses_ptr_or_kbd = plan.ops.iter().any(|op| {
+            !matches!(
+                op,
+                ToolOp::ManageWindow { .. }
+                    | ToolOp::DriverAction(Action {
+                        kind: ActionKind::LaunchApp | ActionKind::FocusWindow | ActionKind::Observe,
+                        ..
+                    })
+            )
+        });
         {
-            let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
+            let _ptr_guard = sub_uses_ptr_or_kbd
+                .then(|| ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver)));
+            let _esc_guard = (!sub_uses_ptr_or_kbd)
+                .then(|| ToolEscapePreemptionGuard::arm(Arc::clone(&self.driver)));
             for (op_idx, op) in plan.ops.iter().enumerate() {
                 if cancel_registry
                     .is_some_and(|reg| reg.is_cancelled(parent_call_id, enqueued_epoch))
@@ -4749,7 +5190,9 @@ fn translate_tool_call(
             Ok(TranslatedToolPlan {
                 step_label,
                 ops: vec![ToolOp::DriverAction(action)],
-                post_settle_ms: 70,
+                // Allow ~200 ms for dropdown menus, submenus, and navigation links to render
+                // before capturing the post-click visual diff and fresh screenshot.
+                post_settle_ms: 200,
             })
         }
         "move_mouse" => {
@@ -5211,6 +5654,11 @@ pub fn active_window_matches_app_name(
     if active_lower.is_empty() || req_lower.is_empty() {
         return false;
     }
+    // Strictly reject Chromium/Brave/Chrome/Edge PWA web-app windows (such as
+    // `brave-<32char>-Default` / `servicebay`) when the user asked for the generic browser!
+    if is_generic_browser_request(requested_app) && is_chromium_pwa_class(active_app) {
+        return false;
+    }
     if active_lower == req_lower {
         return true;
     }
@@ -5460,6 +5908,11 @@ pub fn select_target_window_across_monitors(
             .collect();
 
         let app_match = target_tokens.iter().any(|tok| {
+            // Never match a Chromium/Brave PWA (e.g. `brave-<32char>-Default` / `servicebay`)
+            // on generic browser tokens like `"brave"` or `"chrome"`!
+            if is_chromium_pwa_class(&win.app_name) && is_generic_browser_request(tok) {
+                return false;
+            }
             tok == &app_lower
                 || tok == app_tail
                 || app_parts.iter().any(|p| p == tok)
