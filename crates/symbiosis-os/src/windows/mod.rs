@@ -14,8 +14,9 @@ use symbiosis_protocol::{Action, ActionKind, ControlNode, Point, Rect};
 
 use crate::drivers::windows::capabilities as windows_capabilities;
 use crate::{
-    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    OwnedHeldInput, PreemptionMonitor, PreemptionSignal,
+    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, DesktopEnvironmentInfo, InputDriver,
+    OsCapabilities, OsError, OwnedHeldInput, PreemptionMonitor, PreemptionSignal,
+    WindowManagementOutcome, WindowManagementRequest,
 };
 
 /// Unified Windows 10/11 [`DesktopDriver`].
@@ -120,6 +121,13 @@ impl InputDriver for WindowsDesktopDriver {
     async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
         self.input.release_specific_inputs(inputs).await
     }
+
+    async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        self.input.manage_window(req).await
+    }
 }
 
 #[async_trait]
@@ -140,6 +148,15 @@ impl PreemptionMonitor for WindowsDesktopDriver {
 impl DesktopDriver for WindowsDesktopDriver {
     fn capabilities(&self) -> OsCapabilities {
         windows_capabilities()
+    }
+
+    fn desktop_environment(&self) -> DesktopEnvironmentInfo {
+        DesktopEnvironmentInfo {
+            os_label: "Windows".to_owned(),
+            wm_label: "DWM".to_owned(),
+            is_omarchy: false,
+            monitors: input::enumerate_windows_monitors(),
+        }
     }
 }
 

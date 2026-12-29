@@ -149,6 +149,183 @@ pub enum PreemptionSignal {
     },
 }
 
+/// Cross-OS window-manager / compositor actions exposed to Symbiosis tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowAction {
+    MoveToMonitor,
+    MoveToWorkspace,
+    SwitchWorkspace,
+    Close,
+    Fullscreen,
+    ToggleFloat,
+    Maximize,
+    Minimize,
+    Swap,
+    FocusMonitor,
+}
+
+impl WindowAction {
+    /// Parses a tool `action` string into a typed [`WindowAction`].
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "move_to_monitor" | "move_monitor" | "move_screen" => Some(Self::MoveToMonitor),
+            "move_to_workspace" | "move_workspace" => Some(Self::MoveToWorkspace),
+            "switch_workspace" | "workspace" | "focus_workspace" => Some(Self::SwitchWorkspace),
+            "close" | "close_window" => Some(Self::Close),
+            "fullscreen" | "toggle_fullscreen" => Some(Self::Fullscreen),
+            "toggle_float" | "float" | "toggle_floating" => Some(Self::ToggleFloat),
+            "maximize" | "full_width" | "toggle_maximize" => Some(Self::Maximize),
+            "minimize" | "hide" => Some(Self::Minimize),
+            "swap" | "swap_window" => Some(Self::Swap),
+            "focus_monitor" | "switch_monitor" => Some(Self::FocusMonitor),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MoveToMonitor => "move_to_monitor",
+            Self::MoveToWorkspace => "move_to_workspace",
+            Self::SwitchWorkspace => "switch_workspace",
+            Self::Close => "close",
+            Self::Fullscreen => "fullscreen",
+            Self::ToggleFloat => "toggle_float",
+            Self::Maximize => "maximize",
+            Self::Minimize => "minimize",
+            Self::Swap => "swap",
+            Self::FocusMonitor => "focus_monitor",
+        }
+    }
+}
+
+/// Request payload for cross-OS [`InputDriver::manage_window`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowManagementRequest {
+    pub action: WindowAction,
+    /// Optional target application name (e.g. `"Brave"`, `"Thunderbird"`). When omitted,
+    /// operates on the active non-Symbiosis window (refusing to target `symbiosis-desktop`
+    /// unless explicitly named).
+    #[serde(default)]
+    pub app: Option<String>,
+    /// Optional direction, monitor name, or workspace target (`"left"`, `"right"`, `"up"`,
+    /// `"down"`, `"next"`, `"prev"`, `"other"`, `"HDMI-A-1"`, `"DP-1"`, `"1"`..`"10"`).
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// Verified outcome returned by [`InputDriver::manage_window`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowManagementOutcome {
+    pub ok: bool,
+    pub action: String,
+    pub summary: String,
+    #[serde(default)]
+    pub target_app: Option<String>,
+    #[serde(default)]
+    pub target_window_title: Option<String>,
+    #[serde(default)]
+    pub monitor_before: Option<String>,
+    #[serde(default)]
+    pub monitor_after: Option<String>,
+    #[serde(default)]
+    pub workspace_before: Option<String>,
+    #[serde(default)]
+    pub workspace_after: Option<String>,
+    pub verified: bool,
+}
+
+/// Concise summary of an active physical monitor / display output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorSummary {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub focused: bool,
+    #[serde(default)]
+    pub active_workspace: Option<String>,
+}
+
+/// Live OS, window-manager, and monitor topology injected into Gemini Live's prompt context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopEnvironmentInfo {
+    pub os_label: String,
+    pub wm_label: String,
+    pub is_omarchy: bool,
+    pub monitors: Vec<MonitorSummary>,
+}
+
+impl DesktopEnvironmentInfo {
+    /// Formats a concise environment summary suitable for live assistant system instructions.
+    pub fn format_prompt_context(&self) -> String {
+        let mut mons = self.monitors.clone();
+        mons.sort_by_key(|m| (m.x, m.y));
+        let mon_desc = if mons.is_empty() {
+            "primary monitor".to_owned()
+        } else {
+            let count = mons.len();
+            mons.iter()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let pos = if count == 1 {
+                        "primary"
+                    } else if idx == 0 {
+                        "left"
+                    } else if idx + 1 == count {
+                        "right"
+                    } else {
+                        "middle"
+                    };
+                    let ws = m
+                        .active_workspace
+                        .as_deref()
+                        .map(|w| format!(", ws {w}"))
+                        .unwrap_or_default();
+                    let foc = if m.focused { ", focused" } else { "" };
+                    format!("{} ({pos}, {}x{}{ws}{foc})", m.name, m.width, m.height)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let env_name = if self.is_omarchy {
+            format!("{} ({})", self.os_label, self.wm_label)
+        } else if self.wm_label.is_empty()
+            || self
+                .os_label
+                .to_ascii_lowercase()
+                .contains(&self.wm_label.to_ascii_lowercase())
+        {
+            self.os_label.clone()
+        } else {
+            format!("{} ({})", self.os_label, self.wm_label)
+        };
+        let wm_hint = if self.is_omarchy || self.wm_label.eq_ignore_ascii_case("Hyprland") {
+            "ALWAYS use manage_window for moving windows between monitors/workspaces, closing apps, fullscreen, maximize, toggle_float, minimize, swapping windows, switching workspaces, or focusing monitors — NEVER guess Windows shortcuts like Alt+F4, Alt+F10, or Super+Shift+Left (on Omarchy/Hyprland Super+Shift+Left only swaps tiles on the same workspace!)."
+        } else {
+            "ALWAYS use manage_window for moving windows between monitors/workspaces, closing apps, fullscreen, maximize, toggle_float, minimize, swapping windows, switching workspaces, or focusing monitors instead of guessing OS window-manager shortcuts."
+        };
+        format!("Live desktop environment: {env_name}. Monitors: {mon_desc}. {wm_hint}")
+    }
+}
+
+/// Returns `true` if a window class/title/PID belongs to Symbiosis itself (so window-management
+/// actions without an explicit `app="Symbiosis"` never accidentally close or relocate Symbiosis).
+pub fn is_symbiosis_own_window(class: &str, title: &str, pid: u32, self_pid: u32) -> bool {
+    if pid != 0 && pid == self_pid {
+        return true;
+    }
+    let cls_l = class.trim().to_ascii_lowercase();
+    let title_l = title.trim().to_ascii_lowercase();
+    cls_l.contains("symbiosis-desktop")
+        || cls_l == "symbiosis"
+        || (cls_l.contains("symbiosis") && !cls_l.contains("orca"))
+        || title_l == "symbiosis"
+        || title_l.starts_with("symbiosis —")
+        || title_l.starts_with("symbiosis -")
+}
+
 /// OS driver errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum OsError {
@@ -236,6 +413,18 @@ pub trait InputDriver: Send + Sync {
         }
         self.release_all_owned_inputs().await
     }
+
+    /// Executes a native cross-OS window-manager / compositor operation (move across monitors,
+    /// switch/move workspaces, close, fullscreen, maximize, minimize, float, swap, focus monitor).
+    async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        Err(OsError::Unsupported(format!(
+            "manage_window({}) is not supported by this OS driver",
+            req.action.as_str()
+        )))
+    }
 }
 
 #[async_trait]
@@ -267,6 +456,24 @@ pub trait SecretStore: Send + Sync {
 /// Unified cross-platform desktop driver combining capture, A11y, input, and preemption.
 pub trait DesktopDriver: CaptureDriver + A11yDriver + InputDriver + PreemptionMonitor {
     fn capabilities(&self) -> OsCapabilities;
+
+    /// Returns live OS, window-manager, and monitor topology metadata for assistant prompts.
+    fn desktop_environment(&self) -> DesktopEnvironmentInfo {
+        let caps = self.capabilities();
+        let (os_label, wm_label) = match caps.target {
+            OsTarget::MacOs => ("macOS".to_owned(), "WindowServer".to_owned()),
+            OsTarget::Windows => ("Windows".to_owned(), "DWM".to_owned()),
+            OsTarget::LinuxWayland => ("Linux (Wayland)".to_owned(), "Wayland".to_owned()),
+            OsTarget::LinuxX11 => ("Linux (X11)".to_owned(), "X11".to_owned()),
+            OsTarget::Fake => ("FakeDesktop".to_owned(), "FakeWM".to_owned()),
+        };
+        DesktopEnvironmentInfo {
+            os_label,
+            wm_label,
+            is_omarchy: false,
+            monitors: Vec::new(),
+        }
+    }
 }
 
 /// Platform-native [`DesktopDriver`] wrapper constructed by [`create_native_driver`].
@@ -347,6 +554,13 @@ impl InputDriver for NativeDesktopDriver {
     async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
         self.inner.release_specific_inputs(inputs).await
     }
+
+    async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        self.inner.manage_window(req).await
+    }
 }
 
 #[async_trait]
@@ -371,6 +585,10 @@ impl PreemptionMonitor for NativeDesktopDriver {
 impl DesktopDriver for NativeDesktopDriver {
     fn capabilities(&self) -> OsCapabilities {
         self.inner.capabilities()
+    }
+
+    fn desktop_environment(&self) -> DesktopEnvironmentInfo {
+        self.inner.desktop_environment()
     }
 }
 

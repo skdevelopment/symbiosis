@@ -47,7 +47,8 @@ pub use capture::{
     frame_samples_for_rate,
 };
 pub use controller::{
-    ListeningTrigger, LiveVoiceConfig, LiveVoiceController, VoiceControllerState, VoiceEvent,
+    FrameProcessTelemetry, ListeningTrigger, LiveVoiceConfig, LiveVoiceController, MicGateState,
+    VoiceControllerState, VoiceEvent,
 };
 pub use emergency_stop::{EmergencyStopEvent, TripleClapConfig, TripleClapDetector};
 pub use live_mic::{
@@ -70,10 +71,10 @@ pub use pipewire_aec::{
     render_pipewire_aec_config,
 };
 pub use playback::{
-    AudioSpeaker, DEFAULT_GEMINI_TTS_MODEL, DEFAULT_SELF_HEAR_TAIL_MS, EarconKind,
-    PlaybackCompletion, PlaybackSinkKind, TRAILING_SILENCE_DRAIN_MS, downsample_24k_i16_to_16k_f32,
-    pcm16_duration_ms, speak_text_reply, synthesize_earcon_pcm16, synthesize_gemini_tts_pcm16,
-    trailing_silence_pcm16,
+    AudioSpeaker, DEFAULT_GEMINI_TTS_MODEL, DEFAULT_PLAYBACK_IDLE_WATCHDOG_MS,
+    DEFAULT_SELF_HEAR_TAIL_MS, EarconKind, PlaybackCompletion, PlaybackSinkKind,
+    TRAILING_SILENCE_DRAIN_MS, downsample_24k_i16_to_16k_f32, pcm16_duration_ms, speak_text_reply,
+    synthesize_earcon_pcm16, synthesize_gemini_tts_pcm16, trailing_silence_pcm16,
 };
 pub use realtime::{
     DEFAULT_GEMINI_LIVE_MODEL, FALLBACK_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport,

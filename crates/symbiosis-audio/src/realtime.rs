@@ -43,14 +43,18 @@ pub const SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION: &str = "\
 You are Symbiosis, a warm, natural, snappy voice assistant running directly on the user's computer — talk just like a helpful friend in a real conversation. \
 You see the user's live desktop screen and can control it with your desktop tools whenever they ask you to do something. \
 Rules: \
-1. Keep replies genuinely conversational, warm, and crisp (1 short natural sentence — no robotic narration or filler). When executing a desktop action, reply right away as you act (for example: 'Sure, opening Thunderbird.' or 'On it, starting a new email.'). \
-2. Every toolResponse ALREADY includes the updated active_window, visible_windows, open_windows, clickable ui_elements, and fresh screenshot — NEVER call wait_and_look right after click_target or launch_or_focus_app unless you are explicitly waiting for a slow webpage or download to finish loading. \
-3. To click any button, sidebar item, coding agent, tab, icon, or field accurately, use click_target(target=\"...\") with a clear plain-English description including the app name when visible (for example: 'New Message button in Thunderbird', 'Symbiosis agent in Orca left sidebar', 'Search bar in Discord') — NEVER pass raw numbers to click_target. \
-4. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])] or [click_target('Search bar in Brave'), type_text('burgers', submit=true)]) so you complete them in one fast turn. \
-5. When using raw click(x, y) or move_mouse(x, y), screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
-6. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
-7. NEVER claim an action succeeded or a site opened before the tool confirms ok=true. If launch_or_focus_app returns status 'focus_failed', tell the user honestly and retry or ask. If open_url returns status 'profile_picker_blocking', look at the fresh screenshot of the browser profile picker, ask the user which profile to use (or click the requested profile with click_target), and only then open the URL — NEVER say the website is already open while the profile picker is showing. If a tool returns status 'awaiting_user_approval', pause and briefly ask the user to click Allow on screen. If blocked_by_safety, explain briefly. \
-8. If the user interrupts or says stop, stop acting immediately.";
+1. SPEAK FIRST, THEN CALL TOOLS — NEVER SIT IN SILENCE: Whenever the user asks you to perform a desktop action, ALWAYS speak a brief, natural 2-to-5 word acknowledgement OUT LOUD FIRST (for example: 'Sure, moving Brave over.' or 'On it, signing in now.' or 'Closing the other tabs now.') BEFORE calling the tool in the same turn, so the user hears you immediately while the tool runs instead of waiting in dead silence! \
+2. NEVER REPEAT YOURSELF: After a single-step tool returns ok=true and you ALREADY told the user what you were doing, stay brief or silent — DO NOT repeat the same sentence twice! Only speak again after a toolResponse if (a) something failed or needs user input, (b) you are narrating a genuinely NEW step in a multi-step task, or (c) you had not spoken yet. \
+3. COMPLETE MULTI-STEP GOALS AUTONOMOUSLY: When the user asks for a multi-step goal (e.g. 'close all tabs except Uber Eats', 'open Thunderbird and write an email', 'move Brave to the other monitor and open Uber Eats'), keep inspecting each fresh screenshot and executing the next tool until the ENTIRE goal is verified complete on screen — never stop after just 1 step! \
+4. BROWSER TAB WORKFLOWS: To 'close all tabs except X', prefer right-clicking the tab you want to KEEP using click_target(target=\"<X> tab in Brave\", button=\"right\"), then clicking 'Close other tabs' from the context menu! Otherwise target each SPECIFIC tab to close by name (e.g. 'close button on VicRoads tab in Brave') — NEVER use a generic target like 'close tab button in Brave'. \
+5. NATIVE WINDOW CONTROL: ALWAYS use manage_window(action, app, target) for moving windows between monitors ('move_to_monitor'), moving/switching workspaces ('move_to_workspace', 'switch_workspace'), closing apps ('close'), fullscreen ('fullscreen'), maximize ('maximize'), floating ('toggle_float'), minimizing ('minimize'), swapping tiles ('swap'), or focusing monitors ('focus_monitor'). NEVER guess OS shortcuts like Alt+F4, Alt+F10, or Super+Shift+Left! \
+6. Every toolResponse ALREADY includes the updated active_window, visible_windows, open_windows, clickable ui_elements, and fresh screenshot — NEVER call wait_and_look right after click_target or launch_or_focus_app unless you are explicitly waiting for a slow webpage or download to finish loading. \
+7. To click any button, sidebar item, tab, menu item, icon, or field accurately, use click_target(target=\"...\", button=\"left\"|\"right\"|\"double\") with a clear plain-English description including the app name when visible — NEVER pass raw numbers to click_target. \
+8. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])] or [click_target('Search bar in Brave'), type_text('burgers', submit=true)]). When typing into a field, NEVER call type_text twice with the same text once toolResponse confirms already_typed=true! \
+9. When using raw click(x, y, button) or move_mouse(x, y), screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
+10. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
+11. NEVER claim an action succeeded or a site opened before the tool confirms ok=true. If launch_or_focus_app returns status 'focus_failed', tell the user honestly and retry or ask. If open_url returns status 'profile_picker_blocking', look at the fresh screenshot of the browser profile picker, ask the user which profile to use (or click the requested profile with click_target), and only then open the URL. If a tool returns status 'awaiting_user_approval', pause and briefly ask the user to click Allow on screen. If blocked_by_safety, explain briefly. \
+12. If the user interrupts or says stop, stop acting immediately.";
 
 /// Structured response payload sent back to Gemini Live via `toolResponse.functionResponses[]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,8 +96,46 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
             }
         }),
         json!({
+            "name": "manage_window",
+            "description": "Native cross-OS window-manager control (Omarchy/Hyprland, Sway, X11, macOS, Windows): move a window to another monitor or workspace, switch workspace, close an app cleanly, toggle fullscreen/maximize/float, minimize, swap tiles, or focus another monitor. ALWAYS prefer this over guessing keyboard shortcuts like Alt+F4 or Super+Shift+Left!",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {
+                        "type": "STRING",
+                        "enum": [
+                            "move_to_monitor",
+                            "move_to_workspace",
+                            "switch_workspace",
+                            "close",
+                            "fullscreen",
+                            "toggle_float",
+                            "maximize",
+                            "minimize",
+                            "swap",
+                            "focus_monitor"
+                        ],
+                        "description": "Window management action to execute."
+                    },
+                    "app": {
+                        "type": "STRING",
+                        "description": "Optional target application name (e.g. 'Brave', 'Thunderbird'). If omitted, targets the active non-Symbiosis window."
+                    },
+                    "target": {
+                        "type": "STRING",
+                        "description": "Optional direction, monitor name, or workspace target: for move_to_monitor/focus_monitor use 'other'|'left'|'right'|'next'|'prev'|monitor name (e.g. 'HDMI-A-1', 'DP-1'); for move_to_workspace/switch_workspace use '1'..'10'|'next'|'prev'; for swap use 'left'|'right'|'up'|'down'."
+                    },
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true ONLY if you still need additional tool calls after this step to finish the user's request; omit or set false when this completes the request."
+                    }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
             "name": "click_target",
-            "description": "Resolves a plain-English visual UI element description (e.g. 'New Message button in Thunderbird', 'Symbiosis agent in Orca left sidebar', 'Search bar in Discord') with Symbiosis's pixel-accurate GUI grounder and clicks it. Already returns the updated screen — do not chain wait_and_look afterwards.",
+            "description": "Resolves a plain-English visual UI element description (e.g. 'New Message button in Thunderbird', 'Uber Eats tab in Brave', 'Close other tabs menu item') with Symbiosis's pixel-accurate GUI grounder and clicks it. Supports left, right (for context menus!), and double clicks. Already returns the updated screen — do not chain wait_and_look afterwards.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -103,12 +145,16 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                     },
                     "button": {
                         "type": "STRING",
-                        "enum": ["left", "right", "middle"],
-                        "description": "Mouse button to click (default 'left')."
+                        "enum": ["left", "right", "double", "middle"],
+                        "description": "Mouse click mode: 'left' (default), 'right' (context menu), 'double', or 'middle'."
                     },
                     "double_click": {
                         "type": "BOOLEAN",
-                        "description": "Whether to double-click (default false)."
+                        "description": "Whether to double-click (default false; equivalent to button='double')."
+                    },
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true if you still need additional tool calls after this click (e.g. clicking a context-menu item or continuing a multi-step goal); set false when this finishes the request."
                     }
                 },
                 "required": ["target"]
@@ -116,7 +162,7 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
         }),
         json!({
             "name": "click",
-            "description": "Smoothly moves the visible mouse cursor to normalized screen coordinates (x, y in 0..1000) and clicks.",
+            "description": "Smoothly moves the visible mouse cursor to normalized screen coordinates (x, y in 0..1000) and clicks (left, right, double, or middle).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -130,16 +176,20 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                     },
                     "button": {
                         "type": "STRING",
-                        "enum": ["left", "right", "middle"],
-                        "description": "Mouse button to click (default 'left')."
+                        "enum": ["left", "right", "double", "middle"],
+                        "description": "Mouse click mode: 'left' (default), 'right' (context menu), 'double', or 'middle'."
                     },
                     "double_click": {
                         "type": "BOOLEAN",
-                        "description": "Whether to double-click (default false)."
+                        "description": "Whether to double-click (default false; equivalent to button='double')."
                     },
                     "target_label": {
                         "type": "STRING",
                         "description": "Optional visible label of the button or element being clicked."
+                    },
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true if more tool calls remain after this click; omit or set false if done."
                     }
                 },
                 "required": ["x", "y"]
@@ -176,6 +226,10 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                     "submit": {
                         "type": "BOOLEAN",
                         "description": "If true, press Enter after typing (default false)."
+                    },
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true ONLY if more tool calls remain after typing; omit or set false when done."
                     }
                 },
                 "required": ["text"]
@@ -191,6 +245,10 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                         "type": "ARRAY",
                         "items": { "type": "STRING" },
                         "description": "Ordered list of keys in the chord (modifiers first, e.g. ['Control', 't'])."
+                    },
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true ONLY if more tool calls remain after pressing these keys; omit or set false when done."
                     }
                 },
                 "required": ["keys"]
@@ -218,6 +276,10 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                     "y": {
                         "type": "INTEGER",
                         "description": "Optional normalized vertical coordinate (0..1000) to hover before scrolling."
+                    },
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true ONLY if more tool calls remain after scrolling; omit or set false when done."
                     }
                 },
                 "required": ["direction"]
@@ -236,6 +298,10 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                     "browser": {
                         "type": "STRING",
                         "description": "Optional browser name (e.g. 'Brave', 'Firefox', 'Chrome')."
+                    },
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true ONLY if you still need to click/type on the opened page to finish the user's request; omit or set false when just opening the page."
                     }
                 },
                 "required": ["url"]
@@ -247,6 +313,10 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
+                    "more_steps": {
+                        "type": "BOOLEAN",
+                        "description": "Set true ONLY if more tool calls remain after this batch finishes; omit or set false when this batch completes the user's request."
+                    },
                     "steps": {
                         "type": "ARRAY",
                         "description": "Ordered list of 1 to 5 action steps to execute sequentially.",
@@ -257,6 +327,7 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                                     "type": "STRING",
                                     "enum": [
                                         "launch_or_focus_app",
+                                        "manage_window",
                                         "click_target",
                                         "click",
                                         "move_mouse",
@@ -267,13 +338,15 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
                                     ],
                                     "description": "Action tool name for this step."
                                 },
+                                "action": { "type": "STRING" },
+                                "app": { "type": "STRING" },
                                 "app_name": { "type": "STRING" },
                                 "target": { "type": "STRING" },
                                 "x": { "type": "INTEGER" },
                                 "y": { "type": "INTEGER" },
                                 "button": {
                                     "type": "STRING",
-                                    "enum": ["left", "right", "middle"]
+                                    "enum": ["left", "right", "double", "middle"]
                                 },
                                 "double_click": { "type": "BOOLEAN" },
                                 "target_label": { "type": "STRING" },
@@ -335,6 +408,7 @@ type WsSource = SplitStream<WsStream>;
 pub(crate) enum RealtimeInbound {
     Event(RealtimeEvent),
     Ping(Vec<u8>),
+    Pong(Vec<u8>),
 }
 
 fn sanitize_ws_error(raw: impl std::fmt::Display) -> String {
@@ -394,6 +468,8 @@ pub enum RealtimeEvent {
     },
     /// Current assistant turn completed.
     TurnComplete,
+    /// Server indicated generation finished for the current model output (may precede or substitute `turnComplete`).
+    GenerationComplete,
     /// Server reported a protocol or runtime error.
     Error { message: String },
     /// Underlying WebSocket closed cleanly.
@@ -898,6 +974,15 @@ impl GeminiLiveWriter {
         .await
     }
 
+    pub(crate) async fn send_ping(&mut self, payload: Vec<u8>) -> Result<(), AudioError> {
+        self.ws_sink
+            .send(Message::Ping(payload.into()))
+            .await
+            .map_err(|e| {
+                AudioError::Realtime(format!("gemini live ping failed: {}", sanitize_ws_error(e)))
+            })
+    }
+
     pub(crate) async fn send_pong(&mut self, payload: Vec<u8>) -> Result<(), AudioError> {
         self.ws_sink
             .send(Message::Pong(payload.into()))
@@ -968,6 +1053,7 @@ impl GeminiLiveReader {
                     AudioError::Realtime(format!("gemini live non-utf8 binary frame: {e}"))
                 })?,
                 Message::Ping(p) => return Ok(RealtimeInbound::Ping(p.to_vec())),
+                Message::Pong(p) => return Ok(RealtimeInbound::Pong(p.to_vec())),
                 Message::Close(frame) => {
                     if let Some(cf) = frame {
                         let code: u16 = cf.code.into();
@@ -980,7 +1066,7 @@ impl GeminiLiveReader {
                     }
                     return Ok(RealtimeInbound::Event(RealtimeEvent::Closed));
                 }
-                Message::Pong(_) | Message::Frame(_) => continue,
+                Message::Frame(_) => continue,
             };
 
             let val: Value = serde_json::from_str(&text).map_err(|e| {
@@ -1586,6 +1672,10 @@ fn parse_gemini_server_content(pending_events: &mut VecDeque<RealtimeEvent>, sc:
         });
     }
 
+    if sc.get("generationComplete").and_then(Value::as_bool) == Some(true) {
+        pending_events.push_back(RealtimeEvent::GenerationComplete);
+    }
+
     if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
         pending_events.push_back(RealtimeEvent::TurnComplete);
     }
@@ -1724,6 +1814,19 @@ impl OpenAiRealtimeWriter {
         self.send_json(&msg).await
     }
 
+    #[allow(dead_code)]
+    pub(crate) async fn send_ping(&mut self, payload: Vec<u8>) -> Result<(), AudioError> {
+        self.ws_sink
+            .send(Message::Ping(payload.into()))
+            .await
+            .map_err(|e| {
+                AudioError::Realtime(format!(
+                    "openai realtime ping failed: {}",
+                    sanitize_ws_error(e)
+                ))
+            })
+    }
+
     pub(crate) async fn send_pong(&mut self, payload: Vec<u8>) -> Result<(), AudioError> {
         self.ws_sink
             .send(Message::Pong(payload.into()))
@@ -1791,6 +1894,7 @@ impl OpenAiRealtimeReader {
                     AudioError::Realtime(format!("openai realtime non-utf8 binary frame: {e}"))
                 })?,
                 Message::Ping(p) => return Ok(RealtimeInbound::Ping(p.to_vec())),
+                Message::Pong(p) => return Ok(RealtimeInbound::Pong(p.to_vec())),
                 Message::Close(frame) => {
                     if let Some(cf) = frame {
                         let code: u16 = cf.code.into();
@@ -1803,7 +1907,7 @@ impl OpenAiRealtimeReader {
                     }
                     return Ok(RealtimeInbound::Event(RealtimeEvent::Closed));
                 }
-                Message::Pong(_) | Message::Frame(_) => continue,
+                Message::Frame(_) => continue,
             };
 
             let val: Value = serde_json::from_str(&text).map_err(|e| {

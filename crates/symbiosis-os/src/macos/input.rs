@@ -31,7 +31,10 @@ use crate::macos::ffi::{
     CGEventSetIntegerValueField, CGEventTapCreate, CGEventTapEnable, CGEventTapProxy, CGPoint,
     RetainedRunLoop, activate_application_by_pid, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
 };
-use crate::{OsError, PreemptionSignal};
+use crate::{
+    OsError, PreemptionSignal, WindowAction, WindowManagementOutcome, WindowManagementRequest,
+    is_symbiosis_own_window,
+};
 
 /// macOS virtual keycode for physical Escape (`kVK_Escape`).
 const MAC_VK_ESCAPE: i64 = 0x35;
@@ -603,6 +606,197 @@ impl MacOsInput {
             .map_err(|e| OsError::Driver(format!("macOS release task panicked: {e}")))?;
         Ok(())
     }
+
+    pub async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        let req_owned = req.clone();
+        let core = Arc::clone(&self.core);
+        tokio::task::spawn_blocking(move || manage_macos_window_sync(&core, &req_owned))
+            .await
+            .map_err(|e| OsError::Driver(format!("macOS manage_window task panicked: {e}")))?
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn manage_macos_window_sync(
+    core: &MacOsInputCore,
+    req: &WindowManagementRequest,
+) -> Result<WindowManagementOutcome, OsError> {
+    let windows = enumerate_on_screen_windows();
+    let self_pid = std::process::id();
+    let target_win = if let Some(app) = req.app.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let needle = app.to_ascii_lowercase();
+        windows
+            .iter()
+            .find(|w| {
+                w.layer == 0
+                    && (w.owner_name.to_ascii_lowercase().contains(&needle)
+                        || w.title.to_ascii_lowercase().contains(&needle))
+            })
+            .cloned()
+    } else {
+        windows
+            .iter()
+            .find(|w| w.layer == 0)
+            .cloned()
+            .and_then(|top| {
+                if is_symbiosis_own_window(&top.owner_name, &top.title, top.owner_pid, self_pid) {
+                    if req.action == WindowAction::Close {
+                        None
+                    } else {
+                        windows
+                            .iter()
+                            .find(|w| {
+                                w.layer == 0
+                                    && !is_symbiosis_own_window(
+                                        &w.owner_name,
+                                        &w.title,
+                                        w.owner_pid,
+                                        self_pid,
+                                    )
+                            })
+                            .cloned()
+                    }
+                } else {
+                    Some(top)
+                }
+            })
+    };
+
+    if req.action == WindowAction::Close && req.app.is_none() && target_win.is_none() {
+        return Err(OsError::PermissionDenied(
+            "Refusing to close Symbiosis itself unless explicitly requested; specify app name"
+                .to_owned(),
+        ));
+    }
+
+    if let Some(ref win) = target_win
+        && let Ok(pid) = i32::try_from(win.owner_pid)
+    {
+        let _ = activate_application_by_pid(pid);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let send_chord = |spec: &str| -> Result<(), OsError> {
+        let chord = parse_key_chord(spec)?;
+        let vk = mac_vk_for_logical_key(&chord.key)?;
+        let flags = mac_flags_for_modifiers(&chord.modifiers);
+        core.post_key_sync(vk, spec, flags, true)?;
+        core.post_key_sync(vk, spec, flags, false)
+    };
+
+    let target_app = target_win
+        .as_ref()
+        .map(|w| w.owner_name.clone())
+        .or_else(|| req.app.clone());
+    let target_title = target_win
+        .as_ref()
+        .filter(|w| !w.title.is_empty())
+        .map(|w| w.title.clone());
+
+    let summary = match req.action {
+        WindowAction::Close => {
+            send_chord("Super+W")?;
+            format!(
+                "Closed window for {}",
+                target_app.as_deref().unwrap_or("active app")
+            )
+        }
+        WindowAction::Fullscreen => {
+            send_chord("Ctrl+Super+F")?;
+            format!(
+                "Toggled fullscreen for {}",
+                target_app.as_deref().unwrap_or("active app")
+            )
+        }
+        WindowAction::Minimize => {
+            send_chord("Super+M")?;
+            format!(
+                "Minimized {}",
+                target_app.as_deref().unwrap_or("active app")
+            )
+        }
+        WindowAction::Maximize => {
+            let status = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    r#"tell application "System Events" to tell (first application process whose frontmost is true) to click (first button of front window whose subrole is "AXZoomButton")"#,
+                ])
+                .status();
+            if !status.is_ok_and(|s| s.success()) {
+                send_chord("Ctrl+Super+F")?;
+            }
+            format!(
+                "Maximized {}",
+                target_app.as_deref().unwrap_or("active app")
+            )
+        }
+        WindowAction::SwitchWorkspace => {
+            let spec = match req
+                .target
+                .as_deref()
+                .map_or("next", str::trim)
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "prev" | "previous" | "left" => "Ctrl+Left",
+                _ => "Ctrl+Right",
+            };
+            send_chord(spec)?;
+            format!("Switched Space via {spec}")
+        }
+        WindowAction::MoveToMonitor => {
+            // Move front window via AppleScript across screens if multiple displays exist.
+            let target_dir = req.target.as_deref().unwrap_or("other");
+            let script = r#"
+                use framework "AppKit"
+                set scrList to current application's NSScreen's screens()
+                if (count of scrList) < 2 then error "Only one display connected"
+                set targetFrame to (item 2 of scrList)'s visibleFrame()
+                set tx to (origin of targetFrame)'s x as integer
+                set ty to (origin of targetFrame)'s y as integer
+                tell application "System Events" to tell (first application process whose frontmost is true)
+                    set position of front window to {tx + 40, 60}
+                end tell
+            "#;
+            let out = std::process::Command::new("osascript")
+                .args(["-e", script])
+                .output()
+                .map_err(|e| OsError::Driver(format!("macOS move_to_monitor failed: {e}")))?;
+            if !out.status.success() {
+                return Err(OsError::Driver(format!(
+                    "macOS move_to_monitor({target_dir}) failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            format!(
+                "Moved {} to display ({target_dir})",
+                target_app.as_deref().unwrap_or("active app")
+            )
+        }
+        other => {
+            return Err(OsError::Unsupported(format!(
+                "macOS manage_window({}) is not supported",
+                other.as_str()
+            )));
+        }
+    };
+
+    Ok(WindowManagementOutcome {
+        ok: true,
+        action: req.action.as_str().to_owned(),
+        summary,
+        target_app,
+        target_window_title: target_title,
+        monitor_before: None,
+        monitor_after: None,
+        workspace_before: None,
+        workspace_after: None,
+        verified: true,
+    })
 }
 
 impl Drop for MacOsInput {

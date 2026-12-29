@@ -1807,3 +1807,310 @@ async fn open_url_detects_brave_profile_picker_honestly_and_succeeds_on_tabbed_b
     assert_eq!(ok_actions[3].kind, ActionKind::KeyChord);
     assert_eq!(ok_actions[3].payload.as_deref(), Some("Enter"));
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn manage_window_moves_monitors_closes_apps_blocks_self_close_and_works_in_batch() {
+    let hdmi = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let dp1 = Rect {
+        x: 1920,
+        y: 0,
+        width: 3440,
+        height: 1440,
+    };
+    let driver = Arc::new(FakeDesktop::new("hypr:0xbrv", "brave-browser"));
+    driver.set_monitor_name(Some("HDMI-A-1".to_owned()));
+    driver.set_monitor_bounds(hdmi);
+    driver.set_monitors(vec![
+        symbiosis_os::MonitorSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: hdmi.x,
+            y: hdmi.y,
+            width: hdmi.width,
+            height: hdmi.height,
+            focused: true,
+            active_workspace: Some("1".to_owned()),
+        },
+        symbiosis_os::MonitorSummary {
+            name: "DP-1".to_owned(),
+            x: dp1.x,
+            y: dp1.y,
+            width: dp1.width,
+            height: dp1.height,
+            focused: false,
+            active_workspace: Some("11".to_owned()),
+        },
+    ]);
+    driver.set_all_visible_windows(vec![VisibleWindowBounds {
+        app_name: "brave-browser".to_owned(),
+        title: "Uber Eats - Brave".to_owned(),
+        bounds: Rect {
+            x: 12,
+            y: 38,
+            width: 941,
+            height: 1030,
+        },
+        focused: true,
+        monitor_name: Some("HDMI-A-1".to_owned()),
+        monitor_bounds: Some(hdmi),
+    }]);
+
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let exec = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // 1. Move Brave to the other monitor -> verified on DP-1!
+    let moved = exec
+        .execute_tool_call(
+            "mw-1",
+            "manage_window",
+            &json!({ "action": "move_to_monitor", "app": "Brave", "target": "other" }),
+        )
+        .await;
+    assert_eq!(moved.status, DesktopToolStatus::Executed);
+    assert_eq!(moved.response_json["ok"], json!(true));
+    assert_eq!(
+        moved.response_json["window_result"]["monitor_after"],
+        json!("DP-1")
+    );
+    assert_eq!(
+        moved.response_json["window_result"]["verified"],
+        json!(true)
+    );
+
+    // 2. Toggle float & fullscreen inside batch_actions!
+    let batched = exec
+        .execute_tool_call(
+            "mw-batch",
+            "batch_actions",
+            &json!({
+                "steps": [
+                    { "tool": "manage_window", "action": "toggle_float", "app": "Brave" },
+                    { "tool": "manage_window", "action": "fullscreen", "app": "Brave" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(batched.status, DesktopToolStatus::Executed);
+    assert_eq!(driver.window_actions().len(), 3);
+
+    // 3. Closing Symbiosis itself when active window is symbiosis-desktop and app is omitted MUST fail safely!
+    driver.set_active_window("hypr:0xsym", "symbiosis-desktop");
+    let refused = exec
+        .execute_tool_call("mw-self", "manage_window", &json!({ "action": "close" }))
+        .await;
+    assert!(
+        matches!(
+            refused.status,
+            DesktopToolStatus::Failed { .. } | DesktopToolStatus::BlockedBySafety { .. }
+        ),
+        "closing symbiosis-desktop implicitly must be refused: {:?}",
+        refused.status
+    );
+
+    // 4. Closing named Brave works cleanly!
+    let closed = exec
+        .execute_tool_call(
+            "mw-close",
+            "manage_window",
+            &json!({ "action": "close", "app": "Brave" }),
+        )
+        .await;
+    assert_eq!(closed.status, DesktopToolStatus::Executed);
+    assert_eq!(closed.response_json["ok"], json!(true));
+
+    // Verify safety.decision logs were recorded.
+    let logs = runtime.session_logs(50).entries;
+    assert!(
+        logs.iter().any(|l| l.stage == "safety.decision"),
+        "expected safety.decision log entries in flight recorder"
+    );
+}
+
+#[tokio::test]
+async fn click_supports_right_and_double_buttons_for_context_menus() {
+    let driver = Arc::new(FakeDesktop::new("win:brave", "brave-browser"));
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let exec = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    let right = exec
+        .execute_tool_call(
+            "c-right",
+            "click",
+            &json!({ "x": 200, "y": 40, "button": "right", "target_label": "Uber Eats tab" }),
+        )
+        .await;
+    assert_eq!(right.status, DesktopToolStatus::Executed);
+
+    let dbl = exec
+        .execute_tool_call(
+            "c-double",
+            "click",
+            &json!({ "x": 300, "y": 300, "button": "double" }),
+        )
+        .await;
+    assert_eq!(dbl.status, DesktopToolStatus::Executed);
+
+    let actions = driver.executed_actions();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].kind, ActionKind::RightClick);
+    assert_eq!(actions[1].kind, ActionKind::DoubleClick);
+}
+
+#[tokio::test]
+async fn type_text_dedup_guard_prevents_identical_double_entry_and_masks_phone_in_logs() {
+    let driver = Arc::new(FakeDesktop::new("win:brave", "brave-browser"));
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let exec = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // 1. First type_text executes and returns typed_chars + already_typed=true.
+    let first = exec
+        .execute_tool_call(
+            "tt-1",
+            "type_text",
+            &json!({ "text": "0420478965", "submit": false }),
+        )
+        .await;
+    assert_eq!(first.status, DesktopToolStatus::Executed);
+    assert_eq!(first.response_json["already_typed"], json!(true));
+    assert_eq!(first.response_json["typed_chars"], json!(10));
+    assert_eq!(driver.executed_actions().len(), 1);
+
+    // 2. Immediate identical duplicate type_text into the same window is skipped cleanly!
+    let second = exec
+        .execute_tool_call(
+            "tt-2",
+            "type_text",
+            &json!({ "text": "0420478965", "submit": false }),
+        )
+        .await;
+    assert_eq!(second.status, DesktopToolStatus::Executed);
+    assert_eq!(second.response_json["status"], json!("duplicate_skipped"));
+    assert_eq!(second.response_json["already_typed"], json!(true));
+    assert_eq!(
+        driver.executed_actions().len(),
+        1,
+        "duplicate type_text MUST NOT type into the OS twice!"
+    );
+
+    // Duplicate skipped outcome MUST schedule SILENT so Gemini never loops or re-speaks!
+    let (dedup_resp, _) = second.into_gemini_tool_response_with_context(true, false, None, None);
+    assert_eq!(dedup_resp.scheduling.as_deref(), Some("SILENT"));
+
+    // 3. Resetting step counter (new user turn) allows intentional re-typing.
+    exec.reset_step_counter();
+    let third = exec
+        .execute_tool_call(
+            "tt-3",
+            "type_text",
+            &json!({ "text": "0420478965", "submit": false }),
+        )
+        .await;
+    assert_eq!(third.status, DesktopToolStatus::Executed);
+    assert_eq!(third.response_json["ok"], json!(true));
+    assert_ne!(third.response_json["status"], json!("duplicate_skipped"));
+    assert_eq!(driver.executed_actions().len(), 2);
+
+    // 4. Flight-recorder logs MUST NOT contain the raw 10-digit phone number!
+    let logs = runtime.session_logs(100).entries;
+    assert!(
+        logs.iter().any(|l| l.stage == "live_tool.dedup"),
+        "expected live_tool.dedup log entry"
+    );
+    for entry in &logs {
+        assert!(
+            !entry.message.contains("0420478965"),
+            "phone number leaked into session log: {}",
+            entry.message
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_blocking_scheduling_uses_silent_for_narrated_single_step_and_when_idle_for_multi_step()
+{
+    let driver = Arc::new(FakeDesktop::new("win:brave", "brave-browser"));
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let exec = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // Single-step narrated press_keys -> SILENT (eliminates back-to-back repeated speech!)
+    let out1 = exec
+        .execute_tool_call("s1", "press_keys", &json!({ "keys": ["Control", "t"] }))
+        .await;
+    let (resp1, _) = out1.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&json!({ "keys": ["Control", "t"] })),
+        Some("Open a new tab."),
+    );
+    assert_eq!(resp1.scheduling.as_deref(), Some("SILENT"));
+    assert_eq!(resp1.response["already_narrated"], json!(true));
+
+    // Un-narrated single-step press_keys -> WHEN_IDLE so user hears one confirmation!
+    let out2 = exec
+        .execute_tool_call("s2", "press_keys", &json!({ "keys": ["Control", "t"] }))
+        .await;
+    let (resp2, _) = out2.into_gemini_tool_response_with_context(
+        true,
+        false,
+        Some(&json!({ "keys": ["Control", "t"] })),
+        Some("Open a new tab."),
+    );
+    assert_eq!(resp2.scheduling.as_deref(), Some("WHEN_IDLE"));
+
+    // Right-click (context menu workflow) -> ALWAYS WHEN_IDLE even if assistant already spoke!
+    let out3 = exec
+        .execute_tool_call(
+            "s3",
+            "click",
+            &json!({ "x": 150, "y": 40, "button": "right" }),
+        )
+        .await;
+    let (resp3, _) = out3.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&json!({ "x": 150, "y": 40, "button": "right" })),
+        Some("Close all tabs except Uber Eats."),
+    );
+    assert_eq!(resp3.scheduling.as_deref(), Some("WHEN_IDLE"));
+
+    // Multi-step explicit more_steps=true -> ALWAYS WHEN_IDLE!
+    let out4 = exec
+        .execute_tool_call(
+            "s4",
+            "press_keys",
+            &json!({ "keys": ["Control", "a"], "more_steps": true }),
+        )
+        .await;
+    let (resp4, _) = out4.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&json!({ "keys": ["Control", "a"], "more_steps": true })),
+        Some("Clear it and enter my number."),
+    );
+    assert_eq!(resp4.scheduling.as_deref(), Some("WHEN_IDLE"));
+
+    // Single-step "Open another tab and go to VicRoads" is NOT misclassified as multi-step for open_url!
+    assert!(
+        !symbiosis_broker::live_tools::transcript_looks_multi_step_for_tool(
+            "open_url",
+            "Open another tab and go to VicRoads."
+        )
+    );
+    assert!(
+        symbiosis_broker::live_tools::transcript_looks_multi_step_for_tool(
+            "open_url",
+            "Open Uber Eats and log in."
+        )
+    );
+    assert!(
+        symbiosis_broker::live_tools::transcript_looks_multi_step_for_tool(
+            "click_target",
+            "Close all tabs except Uber Eats."
+        )
+    );
+}

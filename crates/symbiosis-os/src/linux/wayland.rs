@@ -72,8 +72,10 @@ use crate::input_common::{
 use crate::linux::atspi::AtSpiDriver;
 use crate::linux::{LinuxSessionInfo, WaylandCompositor};
 use crate::{
-    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    PreemptionMonitor, PreemptionSignal, VisibleWindowBounds, password_blackout_rects,
+    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, DesktopEnvironmentInfo, InputDriver,
+    MonitorSummary, OsCapabilities, OsError, PreemptionMonitor, PreemptionSignal,
+    VisibleWindowBounds, WindowAction, WindowManagementOutcome, WindowManagementRequest,
+    is_symbiosis_own_window, password_blackout_rects,
 };
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -4523,6 +4525,31 @@ impl InputDriver for WaylandDesktopDriver {
         self.release_portal_inputs(inputs).await;
         Ok(())
     }
+
+    async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        self.invalidate_capture_cache();
+        let req_owned = req.clone();
+        let compositor = self.compositor;
+        let preemption_gate = Arc::clone(&self.preemption_gate);
+        let last_synthetic_cursor = Arc::clone(&self.last_synthetic_cursor);
+        let res = tokio::task::spawn_blocking(move || match compositor {
+            WaylandCompositor::Hyprland => {
+                manage_hyprland_window(&req_owned, &preemption_gate, &last_synthetic_cursor)
+            }
+            WaylandCompositor::Sway => manage_sway_window(&req_owned),
+            other => Err(OsError::Unsupported(format!(
+                "manage_window({}) is not supported on Wayland compositor {other:?}",
+                req_owned.action.as_str()
+            ))),
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("manage_window task panicked: {e}")))?;
+        self.invalidate_capture_cache();
+        res
+    }
 }
 
 #[async_trait]
@@ -4553,6 +4580,34 @@ impl PreemptionMonitor for WaylandDesktopDriver {
 impl DesktopDriver for WaylandDesktopDriver {
     fn capabilities(&self) -> OsCapabilities {
         wayland_capabilities()
+    }
+
+    fn desktop_environment(&self) -> DesktopEnvironmentInfo {
+        let is_omarchy = detect_linux_omarchy();
+        let wm_label = match self.compositor {
+            WaylandCompositor::Hyprland => "Hyprland".to_owned(),
+            WaylandCompositor::Sway => "Sway".to_owned(),
+            WaylandCompositor::Gnome => "GNOME Wayland".to_owned(),
+            WaylandCompositor::Kde => "KDE Plasma Wayland".to_owned(),
+            WaylandCompositor::WlrootsOther => "wlroots Wayland".to_owned(),
+            WaylandCompositor::Unknown => "Wayland".to_owned(),
+        };
+        let os_label = if is_omarchy {
+            "Omarchy (Arch Linux)".to_owned()
+        } else {
+            detect_linux_distro_name().unwrap_or_else(|| "Linux".to_owned())
+        };
+        let monitors = if self.compositor == WaylandCompositor::Hyprland {
+            query_hyprland_monitor_summaries()
+        } else {
+            Vec::new()
+        };
+        DesktopEnvironmentInfo {
+            os_label,
+            wm_label,
+            is_omarchy,
+            monitors,
+        }
     }
 }
 
@@ -5124,6 +5179,1023 @@ fn hyprland_dispatch_focus_selector(selector: &str) -> bool {
     hyprland_ipc_request(&legacy_cmd).is_some_and(|resp| resp.trim().eq_ignore_ascii_case("ok"))
 }
 
+fn detect_linux_omarchy() -> bool {
+    if Path::new("/usr/share/omarchy").is_dir() {
+        return true;
+    }
+    if let Ok(os_rel) = fs::read_to_string("/etc/os-release") {
+        let lower = os_rel.to_ascii_lowercase();
+        if lower.contains("id=omarchy") || lower.contains("name=\"omarchy") {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_linux_distro_name() -> Option<String> {
+    let os_rel = fs::read_to_string("/etc/os-release").ok()?;
+    for line in os_rel.lines() {
+        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+            let trimmed = rest.trim().trim_matches('"').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct HyprMonitorDetailed {
+    id: i64,
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    focused: bool,
+    active_workspace_id: Option<i64>,
+    active_workspace_name: Option<String>,
+}
+
+fn parse_hyprland_monitors_detailed(raw: &str) -> Vec<HyprMonitorDetailed> {
+    let Ok(monitors) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in monitors {
+        if m.get("disabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(name) = m
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = m
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        #[allow(clippy::cast_possible_truncation)]
+        let x = m.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+        #[allow(clippy::cast_possible_truncation)]
+        let y = m.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+        let raw_w = m
+            .get("width")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1920.0);
+        let raw_h = m
+            .get("height")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1080.0);
+        let scale = m
+            .get("scale")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|&s| s > 0.0)
+            .unwrap_or(1.0);
+        let transform = m
+            .get("transform")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let (pw, ph) = if transform % 2 == 1 {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let width = (pw / scale).round().max(1.0) as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let height = (ph / scale).round().max(1.0) as u32;
+        let focused = m
+            .get("focused")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let active_workspace_id = m
+            .get("activeWorkspace")
+            .and_then(|w| w.get("id"))
+            .and_then(serde_json::Value::as_i64);
+        let active_workspace_name = m
+            .get("activeWorkspace")
+            .and_then(|w| w.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        out.push(HyprMonitorDetailed {
+            id,
+            name: name.to_owned(),
+            x,
+            y,
+            width,
+            height,
+            focused,
+            active_workspace_id,
+            active_workspace_name,
+        });
+    }
+    out.sort_by_key(|m| (m.x, m.y, m.id));
+    out
+}
+
+fn query_hyprland_monitor_summaries() -> Vec<MonitorSummary> {
+    let Some(raw) = hyprland_ipc_request("j/monitors") else {
+        return Vec::new();
+    };
+    parse_hyprland_monitors_detailed(&raw)
+        .into_iter()
+        .map(|m| MonitorSummary {
+            name: m.name,
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            focused: m.focused,
+            active_workspace: m
+                .active_workspace_name
+                .or_else(|| m.active_workspace_id.map(|id| id.to_string())),
+        })
+        .collect()
+}
+
+fn resolve_target_hypr_monitor<'a>(
+    monitors: &'a [HyprMonitorDetailed],
+    current_mon_id: Option<i64>,
+    target_spec: Option<&str>,
+) -> Option<&'a HyprMonitorDetailed> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let cur_idx = current_mon_id
+        .and_then(|cid| monitors.iter().position(|m| m.id == cid))
+        .or_else(|| monitors.iter().position(|m| m.focused))
+        .unwrap_or(0);
+    let cur = &monitors[cur_idx];
+    let spec = target_spec.map_or("other", str::trim).to_ascii_lowercase();
+
+    // 1. Explicit monitor name match (e.g. "HDMI-A-1", "DP-1").
+    if let Some(exact) = monitors.iter().find(|m| m.name.eq_ignore_ascii_case(&spec)) {
+        return Some(exact);
+    }
+
+    match spec.as_str() {
+        "" | "other" | "next" | "+1" => {
+            if monitors.len() > 1 {
+                Some(&monitors[(cur_idx + 1) % monitors.len()])
+            } else {
+                Some(cur)
+            }
+        }
+        "prev" | "previous" | "-1" => {
+            if monitors.len() > 1 {
+                Some(&monitors[(cur_idx + monitors.len() - 1) % monitors.len()])
+            } else {
+                Some(cur)
+            }
+        }
+        "left" | "l" => monitors
+            .iter()
+            .filter(|m| m.x < cur.x)
+            .max_by_key(|m| m.x)
+            .or_else(|| (monitors.len() == 2).then(|| &monitors[(cur_idx + 1) % 2])),
+        "right" | "r" => monitors
+            .iter()
+            .filter(|m| m.x > cur.x)
+            .min_by_key(|m| m.x)
+            .or_else(|| (monitors.len() == 2).then(|| &monitors[(cur_idx + 1) % 2])),
+        "up" | "u" => monitors.iter().filter(|m| m.y < cur.y).max_by_key(|m| m.y),
+        "down" | "d" => monitors.iter().filter(|m| m.y > cur.y).min_by_key(|m| m.y),
+        _ => None,
+    }
+}
+
+fn hypr_sanitize_ident(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | ' '))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn hypr_dispatch_lua_or_legacy(lua_expr: &str, legacy_cmd: &str) -> bool {
+    let lua = format!("dispatch {lua_expr}");
+    if hyprland_ipc_request(&lua).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok")) {
+        return true;
+    }
+    if !legacy_cmd.is_empty() {
+        let leg = format!("dispatch {legacy_cmd}");
+        if hyprland_ipc_request(&leg).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn hypr_client_state_by_addr(addr: &str) -> Option<(Option<i64>, Option<i64>, bool, i64)> {
+    let raw = hyprland_ipc_request("j/clients")?;
+    let clients = serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok()?;
+    let target = addr.trim();
+    clients.into_iter().find_map(|c| {
+        let a = c.get("address").and_then(serde_json::Value::as_str)?;
+        if !a.eq_ignore_ascii_case(target) {
+            return None;
+        }
+        let mon = c.get("monitor").and_then(serde_json::Value::as_i64);
+        let ws = c
+            .get("workspace")
+            .and_then(|w| w.get("id"))
+            .and_then(serde_json::Value::as_i64);
+        let floating = c
+            .get("floating")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let fullscreen = c
+            .get("fullscreen")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        Some((mon, ws, floating, fullscreen))
+    })
+}
+
+fn resolve_hypr_target_client(
+    clients_json: &str,
+    monitors_json: Option<&str>,
+    active_json: Option<&str>,
+    req: &WindowManagementRequest,
+) -> Result<HyprlandClientMatch, OsError> {
+    let self_pid = std::process::id();
+    if let Some(app) = req.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if is_excluded_vault_window(app, app) {
+            return Err(OsError::PermissionDenied(format!(
+                "refusing window management on excluded password vault '{app}'"
+            )));
+        }
+        return match_hyprland_client_from_json(clients_json, monitors_json, app).ok_or_else(
+            || OsError::Driver(format!("Hyprland has no open window matching '{app}'")),
+        );
+    }
+
+    let monitors_map = parse_hyprland_monitors_lookup(monitors_json);
+    if let Some(raw_active) = active_json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_active)
+        && let Some(active) = extract_client_match(&val, &monitors_map)
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let active_pid = val
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        if is_excluded_vault_window(&active.class, &active.title) {
+            return Err(OsError::PermissionDenied(format!(
+                "refusing window management on excluded password vault '{}'",
+                active.class
+            )));
+        }
+        if !is_symbiosis_own_window(&active.class, &active.title, active_pid, self_pid) {
+            return Ok(active);
+        }
+        if req.action == WindowAction::Close {
+            return Err(OsError::PermissionDenied(
+                "Refusing to close Symbiosis itself unless explicitly requested; specify the app name (for example app='Brave')".to_owned(),
+            ));
+        }
+    }
+
+    // When `symbiosis-desktop` holds focus and the user issues a non-close window command like
+    // "move it to the other screen", gracefully pick the most recently focused non-Symbiosis window!
+    let clients = serde_json::from_str::<Vec<serde_json::Value>>(clients_json).unwrap_or_default();
+    let mut best: Option<HyprlandClientMatch> = None;
+    for c in clients {
+        let mapped = c
+            .get("mapped")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let hidden = c
+            .get("hidden")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !mapped || hidden {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let pid = c
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        let Some(matched) = extract_client_match(&c, &monitors_map) else {
+            continue;
+        };
+        if is_symbiosis_own_window(&matched.class, &matched.title, pid, self_pid)
+            || is_excluded_vault_window(&matched.class, &matched.title)
+        {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|b| matched.focus_history_id < b.focus_history_id)
+        {
+            best = Some(matched);
+        }
+    }
+    best.ok_or_else(|| {
+        OsError::Driver(
+            "no active non-Symbiosis window found to manage; specify the target app name"
+                .to_owned(),
+        )
+    })
+}
+
+fn resolve_omarchy_workspace_id(
+    monitors: &[HyprMonitorDetailed],
+    current_mon_id: Option<i64>,
+    current_ws_id: Option<i64>,
+    raw_target: &str,
+    is_omarchy: bool,
+) -> Option<String> {
+    let trimmed = raw_target.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "next" | "+1" => return Some("m+1".to_owned()),
+        "prev" | "previous" | "-1" => return Some("m-1".to_owned()),
+        "former" | "back" => return Some("previous_per_monitor".to_owned()),
+        _ => {}
+    }
+    if let Ok(slot) = trimmed.parse::<i64>() {
+        if (1..=10).contains(&slot) && is_omarchy {
+            // Omarchy assigns per-monitor workspace blocks of 10 (monitor 0 -> 1..10,
+            // monitor 1 -> 11..20, etc.) based on the monitor's current workspace block!
+            let base_ws = current_ws_id
+                .or_else(|| {
+                    current_mon_id
+                        .and_then(|id| monitors.iter().find(|m| m.id == id))
+                        .and_then(|m| m.active_workspace_id)
+                })
+                .or_else(|| {
+                    monitors
+                        .iter()
+                        .find(|m| m.focused)
+                        .and_then(|m| m.active_workspace_id)
+                })
+                .unwrap_or(1);
+            let block_base = if base_ws > 0 {
+                ((base_ws - 1) / 10) * 10
+            } else {
+                0
+            };
+            return Some((block_base + slot).to_string());
+        }
+        if slot > 0 {
+            return Some(slot.to_string());
+        }
+    }
+    hypr_sanitize_ident(raw_target)
+}
+
+#[allow(clippy::too_many_lines)]
+fn manage_hyprland_window(
+    req: &WindowManagementRequest,
+    preemption_gate: &PreemptionGate,
+    last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
+) -> Result<WindowManagementOutcome, OsError> {
+    let monitors_raw = hyprland_ipc_request("j/monitors")
+        .ok_or_else(|| OsError::Driver("Hyprland IPC j/monitors unavailable".to_owned()))?;
+    let monitors = parse_hyprland_monitors_detailed(&monitors_raw);
+    let is_omarchy = detect_linux_omarchy();
+
+    // Workspace-only / monitor-focus actions that don't require a target window:
+    match req.action {
+        WindowAction::SwitchWorkspace => {
+            let raw_ws = req
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    OsError::Driver(
+                        "switch_workspace requires target workspace (e.g. '1'..'10', 'next', 'prev')"
+                            .to_owned(),
+                    )
+                })?;
+            let focused_mon = monitors
+                .iter()
+                .find(|m| m.focused)
+                .or_else(|| monitors.first());
+            let ws_before = focused_mon.and_then(|m| m.active_workspace_id);
+            let resolved_ws = resolve_omarchy_workspace_id(
+                &monitors,
+                focused_mon.map(|m| m.id),
+                ws_before,
+                raw_ws,
+                is_omarchy,
+            )
+            .ok_or_else(|| OsError::Driver(format!("invalid workspace target '{raw_ws}'")))?;
+            let ok = hypr_dispatch_lua_or_legacy(
+                &format!(r#"hl.dsp.focus({{workspace="{resolved_ws}"}})"#),
+                &format!("workspace {resolved_ws}"),
+            );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed switching to workspace '{resolved_ws}'"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            if let Some(pt) = query_hyprland_cursor_pos() {
+                record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
+            }
+            let after_mons = hyprland_ipc_request("j/monitors")
+                .map(|r| parse_hyprland_monitors_detailed(&r))
+                .unwrap_or_default();
+            let after_mon = after_mons
+                .iter()
+                .find(|m| m.focused)
+                .or_else(|| after_mons.first());
+            let ws_after = after_mon.and_then(|m| {
+                m.active_workspace_name
+                    .clone()
+                    .or_else(|| m.active_workspace_id.map(|i| i.to_string()))
+            });
+            return Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!(
+                    "Switched to workspace {}",
+                    ws_after.as_deref().unwrap_or(&resolved_ws)
+                ),
+                target_app: None,
+                target_window_title: None,
+                monitor_before: focused_mon.map(|m| m.name.clone()),
+                monitor_after: after_mon.map(|m| m.name.clone()),
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: ws_after,
+                verified: true,
+            });
+        }
+        WindowAction::FocusMonitor => {
+            let focused_mon = monitors
+                .iter()
+                .find(|m| m.focused)
+                .or_else(|| monitors.first());
+            let target_mon = resolve_target_hypr_monitor(
+                &monitors,
+                focused_mon.map(|m| m.id),
+                req.target.as_deref(),
+            )
+            .ok_or_else(|| {
+                OsError::Driver(format!(
+                    "no monitor matched '{}'",
+                    req.target.as_deref().unwrap_or("next")
+                ))
+            })?;
+            let mon_before = focused_mon.map(|m| m.name.clone());
+            let ok = hyprland_dispatch_focus_monitor(&target_mon.name);
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed focusing monitor '{}'",
+                    target_mon.name
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            if let Some(pt) = query_hyprland_cursor_pos() {
+                record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
+            }
+            let after_mons = hyprland_ipc_request("j/monitors")
+                .map(|r| parse_hyprland_monitors_detailed(&r))
+                .unwrap_or_default();
+            let after_focused = after_mons.iter().find(|m| m.focused);
+            let verified =
+                after_focused.is_some_and(|m| m.name.eq_ignore_ascii_case(&target_mon.name));
+            return Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!("Focused monitor {}", target_mon.name),
+                target_app: None,
+                target_window_title: None,
+                monitor_before: mon_before,
+                monitor_after: after_focused
+                    .map(|m| m.name.clone())
+                    .or_else(|| Some(target_mon.name.clone())),
+                workspace_before: focused_mon
+                    .and_then(|m| m.active_workspace_id.map(|w| w.to_string())),
+                workspace_after: after_focused
+                    .and_then(|m| m.active_workspace_id.map(|w| w.to_string())),
+                verified,
+            });
+        }
+        _ => {}
+    }
+
+    // Window-scoped actions: resolve target client cleanly across all monitors!
+    let clients_raw = hyprland_ipc_request("j/clients")
+        .ok_or_else(|| OsError::Driver("Hyprland IPC j/clients unavailable".to_owned()))?;
+    let active_raw = hyprland_ipc_request("j/activewindow");
+    let target = resolve_hypr_target_client(
+        &clients_raw,
+        Some(&monitors_raw),
+        active_raw.as_deref(),
+        req,
+    )?;
+
+    let before_state = hypr_client_state_by_addr(&target.address);
+    let mon_before_id = before_state.and_then(|s| s.0);
+    let mon_before_name = target.monitor_name.clone().or_else(|| {
+        mon_before_id.and_then(|mid| {
+            monitors
+                .iter()
+                .find(|m| m.id == mid)
+                .map(|m| m.name.clone())
+        })
+    });
+    let ws_before = target
+        .workspace_id
+        .or_else(|| before_state.and_then(|s| s.1));
+    let floating_before = before_state.is_some_and(|s| s.2);
+    let fullscreen_before = before_state.map_or(0, |s| s.3);
+
+    match req.action {
+        WindowAction::MoveToMonitor => {
+            if monitors.len() < 2 {
+                return Err(OsError::Driver(
+                    "only one active monitor is connected; cannot move window to another monitor"
+                        .to_owned(),
+                ));
+            }
+            let dest_mon =
+                resolve_target_hypr_monitor(&monitors, mon_before_id, req.target.as_deref())
+                    .ok_or_else(|| {
+                        OsError::Driver(format!(
+                            "no monitor matched target '{}'",
+                            req.target.as_deref().unwrap_or("other")
+                        ))
+                    })?;
+            if mon_before_id == Some(dest_mon.id) {
+                return Ok(WindowManagementOutcome {
+                    ok: true,
+                    action: req.action.as_str().to_owned(),
+                    summary: format!("{} is already on monitor {}", target.class, dest_mon.name),
+                    target_app: Some(target.class),
+                    target_window_title: (!target.title.is_empty()).then_some(target.title),
+                    monitor_before: mon_before_name,
+                    monitor_after: Some(dest_mon.name.clone()),
+                    workspace_before: ws_before.map(|w| w.to_string()),
+                    workspace_after: ws_before.map(|w| w.to_string()),
+                    verified: true,
+                });
+            }
+
+            // Primary Hyprland 0.57+ path: move window directly onto target monitor's active
+            // workspace (or monitor name) via `hl.dsp.window.move` with explicit window address!
+            let dest_ws_id = dest_mon.active_workspace_id;
+            let moved_by_ws = dest_ws_id.is_some_and(|ws_id| {
+                hypr_dispatch_lua_or_legacy(
+                    &format!(
+                        r#"hl.dsp.window.move({{workspace="{ws_id}",follow=true,window="address:{}"}})"#,
+                        target.address
+                    ),
+                    &format!("movetoworkspace {ws_id},address:{}", target.address),
+                )
+            });
+            if !moved_by_ws {
+                let _ = hypr_dispatch_lua_or_legacy(
+                    &format!(
+                        r#"hl.dsp.window.move({{monitor="{}",window="address:{}"}})"#,
+                        dest_mon.name, target.address
+                    ),
+                    &format!("movewindow mon:{}", dest_mon.name),
+                );
+            }
+
+            // Poll up to 240 ms for Hyprland to report the window on `dest_mon.id`.
+            let deadline = Instant::now() + Duration::from_millis(240);
+            let mut after_state = hypr_client_state_by_addr(&target.address);
+            while after_state.and_then(|s| s.0) != Some(dest_mon.id) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+                after_state = hypr_client_state_by_addr(&target.address);
+            }
+
+            // Fallback: focus the window first and dispatch `hl.dsp.window.move({monitor=...})`.
+            if after_state.and_then(|s| s.0) != Some(dest_mon.id) {
+                let _ = focus_hyprland_client_verified(
+                    &target,
+                    &target.class,
+                    preemption_gate,
+                    last_synthetic_cursor,
+                );
+                let _ = hypr_dispatch_lua_or_legacy(
+                    &format!(r#"hl.dsp.window.move({{monitor="{}"}})"#, dest_mon.name),
+                    &format!("movewindow mon:{}", dest_mon.name),
+                );
+                let retry_deadline = Instant::now() + Duration::from_millis(200);
+                while after_state.and_then(|s| s.0) != Some(dest_mon.id)
+                    && Instant::now() < retry_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                    after_state = hypr_client_state_by_addr(&target.address);
+                }
+            }
+
+            if let Some(pt) = query_hyprland_cursor_pos() {
+                record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
+            }
+
+            let actual_mon_id = after_state.and_then(|s| s.0);
+            let actual_mon_name = actual_mon_id
+                .and_then(|mid| monitors.iter().find(|m| m.id == mid))
+                .map(|m| m.name.clone());
+            let verified = actual_mon_id == Some(dest_mon.id);
+            if !verified {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed moving '{}' to monitor {} (still on {})",
+                    target.class,
+                    dest_mon.name,
+                    actual_mon_name.as_deref().unwrap_or("unknown")
+                )));
+            }
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!("Moved {} to monitor {}", target.class, dest_mon.name),
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name,
+                monitor_after: actual_mon_name.or_else(|| Some(dest_mon.name.clone())),
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: after_state.and_then(|s| s.1).map(|w| w.to_string()),
+                verified: true,
+            })
+        }
+        WindowAction::MoveToWorkspace => {
+            let raw_ws = req
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    OsError::Driver(
+                        "move_to_workspace requires target workspace (e.g. '1'..'10', 'next', 'prev')"
+                            .to_owned(),
+                    )
+                })?;
+            let resolved_ws = resolve_omarchy_workspace_id(
+                &monitors,
+                mon_before_id,
+                ws_before,
+                raw_ws,
+                is_omarchy,
+            )
+            .ok_or_else(|| OsError::Driver(format!("invalid workspace target '{raw_ws}'")))?;
+            let ok = hypr_dispatch_lua_or_legacy(
+                &format!(
+                    r#"hl.dsp.window.move({{workspace="{resolved_ws}",follow=true,window="address:{}"}})"#,
+                    target.address
+                ),
+                &format!("movetoworkspace {resolved_ws},address:{}", target.address),
+            );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed moving '{}' to workspace '{resolved_ws}'",
+                    target.class
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            if let Some(pt) = query_hyprland_cursor_pos() {
+                record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
+            }
+            let after_state = hypr_client_state_by_addr(&target.address);
+            let ws_after = after_state.and_then(|s| s.1).map(|w| w.to_string());
+            let verified = ws_after.as_deref() != ws_before.map(|w| w.to_string()).as_deref()
+                || ws_after.as_deref() == Some(resolved_ws.as_str());
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!(
+                    "Moved {} to workspace {}",
+                    target.class,
+                    ws_after.as_deref().unwrap_or(&resolved_ws)
+                ),
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name.clone(),
+                monitor_after: after_state
+                    .and_then(|s| s.0)
+                    .and_then(|mid| monitors.iter().find(|m| m.id == mid))
+                    .map(|m| m.name.clone())
+                    .or(mon_before_name),
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: ws_after,
+                verified,
+            })
+        }
+        WindowAction::Close => {
+            let ok = hypr_dispatch_lua_or_legacy(
+                &format!(
+                    r#"hl.dsp.window.close({{window="address:{}"}})"#,
+                    target.address
+                ),
+                &format!("closewindow address:{}", target.address),
+            );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed closing '{}' ({})",
+                    target.class, target.address
+                )));
+            }
+            let deadline = Instant::now() + Duration::from_millis(450);
+            let mut closed = hypr_client_state_by_addr(&target.address).is_none();
+            while !closed && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(35));
+                closed = hypr_client_state_by_addr(&target.address).is_none();
+            }
+            if let Some(pt) = query_hyprland_cursor_pos() {
+                record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
+            }
+            let summary = if closed {
+                format!("Closed {}", target.class)
+            } else {
+                format!(
+                    "Sent close request to {}, but window is still open (it may be showing an unsaved-changes confirmation dialog)",
+                    target.class
+                )
+            };
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary,
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name,
+                monitor_after: None,
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: None,
+                verified: closed,
+            })
+        }
+        WindowAction::Fullscreen => {
+            let ok = hypr_dispatch_lua_or_legacy(
+                &format!(
+                    r#"hl.dsp.window.fullscreen({{mode="fullscreen",action="toggle",window="address:{}"}})"#,
+                    target.address
+                ),
+                "fullscreen 0",
+            );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed toggling fullscreen on '{}'",
+                    target.class
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let fs_after = hypr_client_state_by_addr(&target.address).map_or(0, |s| s.3);
+            let verified = fs_after != fullscreen_before;
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!(
+                    "Toggled fullscreen on {} (fullscreen={})",
+                    target.class,
+                    fs_after != 0
+                ),
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name.clone(),
+                monitor_after: mon_before_name,
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: ws_before.map(|w| w.to_string()),
+                verified,
+            })
+        }
+        WindowAction::Maximize => {
+            let ok = hypr_dispatch_lua_or_legacy(
+                &format!(
+                    r#"hl.dsp.window.fullscreen({{mode="maximized",action="toggle",window="address:{}"}})"#,
+                    target.address
+                ),
+                "fullscreen 1",
+            );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed toggling maximize on '{}'",
+                    target.class
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let fs_after = hypr_client_state_by_addr(&target.address).map_or(0, |s| s.3);
+            let verified = fs_after != fullscreen_before;
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!(
+                    "Toggled maximize on {} (maximized={})",
+                    target.class,
+                    fs_after != 0
+                ),
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name.clone(),
+                monitor_after: mon_before_name,
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: ws_before.map(|w| w.to_string()),
+                verified,
+            })
+        }
+        WindowAction::ToggleFloat => {
+            let ok = hypr_dispatch_lua_or_legacy(
+                &format!(
+                    r#"hl.dsp.window.float({{action="toggle",window="address:{}"}})"#,
+                    target.address
+                ),
+                &format!("togglefloating address:{}", target.address),
+            );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed toggling float on '{}'",
+                    target.class
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let fl_after = hypr_client_state_by_addr(&target.address).is_some_and(|s| s.2);
+            let verified = fl_after != floating_before;
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!("Toggled floating on {} (floating={fl_after})", target.class),
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name.clone(),
+                monitor_after: mon_before_name,
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: ws_before.map(|w| w.to_string()),
+                verified,
+            })
+        }
+        WindowAction::Minimize => {
+            let minimized_via_omarchy = is_omarchy
+                && Command::new("omarchy-hyprland-window-minimize")
+                    .arg(&target.address)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+            let ok = minimized_via_omarchy
+                || hypr_dispatch_lua_or_legacy(
+                    &format!(
+                        r#"hl.dsp.window.move({{workspace="special:minimized",follow=false,window="address:{}"}})"#,
+                        target.address
+                    ),
+                    &format!(
+                        "movetoworkspacesilent special:minimized,address:{}",
+                        target.address
+                    ),
+                );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed minimizing '{}'",
+                    target.class
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let after_ws = hypr_client_state_by_addr(&target.address).and_then(|s| s.1);
+            let verified = after_ws != ws_before;
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!("Minimized {}", target.class),
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name,
+                monitor_after: None,
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: Some("special:minimized".to_owned()),
+                verified,
+            })
+        }
+        WindowAction::Swap => {
+            let dir = match req
+                .target
+                .as_deref()
+                .map_or("right", str::trim)
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "left" | "l" => "l",
+                "right" | "r" => "r",
+                "up" | "u" => "u",
+                "down" | "d" => "d",
+                other => {
+                    return Err(OsError::Driver(format!(
+                        "invalid swap direction '{other}' (expected left, right, up, or down)"
+                    )));
+                }
+            };
+            let _ = focus_hyprland_client_verified(
+                &target,
+                &target.class,
+                preemption_gate,
+                last_synthetic_cursor,
+            );
+            let ok = hypr_dispatch_lua_or_legacy(
+                &format!(r#"hl.dsp.window.swap({{direction="{dir}"}})"#),
+                &format!("swapwindow {dir}"),
+            );
+            if !ok {
+                return Err(OsError::Driver(format!(
+                    "Hyprland failed swapping '{}' {dir}",
+                    target.class
+                )));
+            }
+            Ok(WindowManagementOutcome {
+                ok: true,
+                action: req.action.as_str().to_owned(),
+                summary: format!("Swapped {} ({dir})", target.class),
+                target_app: Some(target.class),
+                target_window_title: (!target.title.is_empty()).then_some(target.title),
+                monitor_before: mon_before_name.clone(),
+                monitor_after: mon_before_name,
+                workspace_before: ws_before.map(|w| w.to_string()),
+                workspace_after: ws_before.map(|w| w.to_string()),
+                verified: true,
+            })
+        }
+        WindowAction::SwitchWorkspace | WindowAction::FocusMonitor => unreachable!(),
+    }
+}
+
+fn manage_sway_window(req: &WindowManagementRequest) -> Result<WindowManagementOutcome, OsError> {
+    let prefix = req
+        .app
+        .as_deref()
+        .and_then(hypr_sanitize_ident)
+        .map_or_else(String::new, |app| format!("[app_id=\"(?i){app}\"] "));
+    let cmd = match req.action {
+        WindowAction::Close => format!("{prefix}kill"),
+        WindowAction::Fullscreen | WindowAction::Maximize => format!("{prefix}fullscreen toggle"),
+        WindowAction::ToggleFloat => format!("{prefix}floating toggle"),
+        WindowAction::Minimize => format!("{prefix}move scratchpad"),
+        WindowAction::MoveToMonitor => {
+            let dir = req
+                .target
+                .as_deref()
+                .and_then(hypr_sanitize_ident)
+                .unwrap_or_else(|| "next".to_owned());
+            format!("{prefix}move container to output {dir}")
+        }
+        WindowAction::MoveToWorkspace => {
+            let ws = req
+                .target
+                .as_deref()
+                .and_then(hypr_sanitize_ident)
+                .unwrap_or_else(|| "next".to_owned());
+            format!("{prefix}move container to workspace {ws}")
+        }
+        WindowAction::SwitchWorkspace => {
+            let ws = req
+                .target
+                .as_deref()
+                .and_then(hypr_sanitize_ident)
+                .unwrap_or_else(|| "next".to_owned());
+            format!("workspace {ws}")
+        }
+        WindowAction::Swap => {
+            let dir = req
+                .target
+                .as_deref()
+                .and_then(hypr_sanitize_ident)
+                .unwrap_or_else(|| "right".to_owned());
+            format!("{prefix}move {dir}")
+        }
+        WindowAction::FocusMonitor => {
+            let dir = req
+                .target
+                .as_deref()
+                .and_then(hypr_sanitize_ident)
+                .unwrap_or_else(|| "next".to_owned());
+            format!("focus output {dir}")
+        }
+    };
+    if sway_ipc_request(0, &cmd).is_some() {
+        Ok(WindowManagementOutcome {
+            ok: true,
+            action: req.action.as_str().to_owned(),
+            summary: format!("Executed Sway command: {cmd}"),
+            target_app: req.app.clone(),
+            target_window_title: None,
+            monitor_before: None,
+            monitor_after: None,
+            workspace_before: None,
+            workspace_after: None,
+            verified: true,
+        })
+    } else {
+        Err(OsError::Driver(format!("Sway IPC command failed: '{cmd}'")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5480,5 +6552,136 @@ mod tests {
         assert_eq!(matched.address, "0x222");
         assert_eq!(matched.monitor_name.as_deref(), Some("HDMI-A-1"));
         assert_eq!(matched.workspace_id, Some(1));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hyprland_window_management_resolves_monitors_omarchy_workspaces_and_protects_symbiosis() {
+        let monitors_dual = r#"[
+            {"id":0,"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":0,"focused":false,"activeWorkspace":{"id":1}},
+            {"id":1,"name":"DP-1","x":1920,"y":0,"width":3440,"height":1440,"scale":1.0,"transform":0,"focused":true,"activeWorkspace":{"id":11}}
+        ]"#;
+        let active_sym = r#"{"address":"0x5a01","pid":10,"class":"symbiosis-desktop","title":"Symbiosis","focusHistoryID":0,"monitor":1,"workspace":{"id":11,"name":"11"},"at":[2000,100],"size":[900,700]}"#;
+        let clients = r#"[
+            {"address":"0x5a01","mapped":true,"hidden":false,"pid":10,"class":"symbiosis-desktop","title":"Symbiosis","focusHistoryID":0,"monitor":1,"workspace":{"id":11,"name":"11"},"at":[2000,100],"size":[900,700]},
+            {"address":"0xbeef","mapped":true,"hidden":false,"pid":101,"class":"brave-browser","title":"Uber Eats - Brave","focusHistoryID":1,"monitor":0,"workspace":{"id":1,"name":"1"},"at":[12,38],"size":[941,1030]}
+        ]"#;
+        let mons = parse_hyprland_monitors_detailed(monitors_dual);
+        assert_eq!(mons.len(), 2);
+
+        // Moving from HDMI-A-1 ("other" / "right" / "next") resolves to DP-1, and vice versa.
+        assert_eq!(
+            resolve_target_hypr_monitor(&mons, Some(0), Some("other"))
+                .expect("other from HDMI")
+                .name,
+            "DP-1"
+        );
+        assert_eq!(
+            resolve_target_hypr_monitor(&mons, Some(0), Some("right"))
+                .expect("right from HDMI")
+                .name,
+            "DP-1"
+        );
+        assert_eq!(
+            resolve_target_hypr_monitor(&mons, Some(1), Some("left"))
+                .expect("left from DP-1")
+                .name,
+            "HDMI-A-1"
+        );
+        assert_eq!(
+            resolve_target_hypr_monitor(&mons, Some(1), Some("HDMI-A-1"))
+                .expect("named HDMI")
+                .name,
+            "HDMI-A-1"
+        );
+
+        // Omarchy per-monitor workspace blocks: monitor 0 -> 1..10, monitor 1 -> 11..20.
+        assert_eq!(
+            resolve_omarchy_workspace_id(&mons, Some(0), Some(1), "3", true).as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            resolve_omarchy_workspace_id(&mons, Some(1), Some(11), "3", true).as_deref(),
+            Some("13")
+        );
+        assert_eq!(
+            resolve_omarchy_workspace_id(&mons, Some(1), Some(11), "14", true).as_deref(),
+            Some("14")
+        );
+        assert_eq!(
+            resolve_omarchy_workspace_id(&mons, Some(1), Some(11), "3", false).as_deref(),
+            Some("3")
+        );
+
+        // Self-close protection: closing without `app` while Symbiosis is focused MUST be refused!
+        let close_req = WindowManagementRequest {
+            action: WindowAction::Close,
+            app: None,
+            target: None,
+        };
+        assert!(matches!(
+            resolve_hypr_target_client(clients, Some(monitors_dual), Some(active_sym), &close_req),
+            Err(OsError::PermissionDenied(_))
+        ));
+
+        // Non-close window action while Symbiosis holds focus gracefully picks the most recent
+        // non-Symbiosis window (`Brave`)!
+        let move_req = WindowManagementRequest {
+            action: WindowAction::MoveToMonitor,
+            app: None,
+            target: Some("other".to_owned()),
+        };
+        let picked =
+            resolve_hypr_target_client(clients, Some(monitors_dual), Some(active_sym), &move_req)
+                .expect("should fall back to Brave instead of Symbiosis");
+        assert_eq!(picked.address, "0xbeef");
+        assert_eq!(picked.class, "brave-browser");
+
+        // When explicitly requested by app name, Symbiosis can be matched explicitly.
+        let explicit_req = WindowManagementRequest {
+            action: WindowAction::MoveToMonitor,
+            app: Some("Symbiosis".to_owned()),
+            target: Some("other".to_owned()),
+        };
+        let explicit = resolve_hypr_target_client(
+            clients,
+            Some(monitors_dual),
+            Some(active_sym),
+            &explicit_req,
+        )
+        .expect("explicit Symbiosis match");
+        assert_eq!(explicit.address, "0x5a01");
+
+        // Prompt context formatting includes OS, WM, and monitor topology cleanly.
+        let env_info = DesktopEnvironmentInfo {
+            os_label: "Omarchy (Arch Linux)".to_owned(),
+            wm_label: "Hyprland 0.57.2".to_owned(),
+            is_omarchy: true,
+            monitors: vec![
+                MonitorSummary {
+                    name: "HDMI-A-1".to_owned(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    focused: false,
+                    active_workspace: Some("1".to_owned()),
+                },
+                MonitorSummary {
+                    name: "DP-1".to_owned(),
+                    x: 1920,
+                    y: 0,
+                    width: 3440,
+                    height: 1440,
+                    focused: true,
+                    active_workspace: Some("11".to_owned()),
+                },
+            ],
+        };
+        let prompt = env_info.format_prompt_context();
+        assert!(prompt.contains("Omarchy"));
+        assert!(prompt.contains("HDMI-A-1"));
+        assert!(prompt.contains("DP-1"));
+        assert!(prompt.contains("manage_window"));
     }
 }

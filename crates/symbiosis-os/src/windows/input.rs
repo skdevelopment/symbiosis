@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex, RwLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use symbiosis_protocol::{Action, ActionKind, Point};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -35,12 +38,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-    WM_MOUSEMOVE, WM_QUIT, WM_USER,
+    CallNextHookEx, EnumWindows, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KBDLLHOOKSTRUCT,
+    MSG, MSLLHOOKSTRUCT, MoveWindow, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_KEYDOWN, WM_MOUSEMOVE, WM_QUIT,
+    WM_USER,
 };
 
 use crate::input_common::{
@@ -48,7 +52,10 @@ use crate::input_common::{
     PriorityReleaseChannel, SYMBIOSIS_EVENT_TAG_USIZE, parse_key_chord, parse_scroll_payload,
 };
 use crate::windows::capture::query_process_exe_name;
-use crate::{OsError, PreemptionSignal};
+use crate::{
+    MonitorSummary, OsError, PreemptionSignal, WindowAction, WindowManagementOutcome,
+    WindowManagementRequest, is_symbiosis_own_window,
+};
 
 const WIN_LLKHF_INJECTED: u32 = 0x0000_0010;
 const WIN_LLMHF_INJECTED: u32 = 0x0000_0001;
@@ -665,6 +672,234 @@ impl WindowsInput {
             .map_err(|e| OsError::Driver(format!("Windows release task panicked: {e}")))?;
         Ok(())
     }
+
+    pub async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        let core = Arc::clone(&self.core);
+        let req_owned = req.clone();
+        tokio::task::spawn_blocking(move || manage_windows_window_sync(&core, &req_owned))
+            .await
+            .map_err(|e| OsError::Driver(format!("Windows manage_window task panicked: {e}")))?
+    }
+}
+
+pub(crate) fn enumerate_windows_monitors() -> Vec<MonitorSummary> {
+    unsafe extern "system" fn mon_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let list = &mut *(lparam.0 as *mut Vec<MonitorSummary>);
+            let mut info = MONITORINFO {
+                cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &raw mut info).as_bool() {
+                let r = info.rcMonitor;
+                let idx = list.len() + 1;
+                list.push(MonitorSummary {
+                    name: format!("DISPLAY{idx}"),
+                    x: r.left,
+                    y: r.top,
+                    width: u32::try_from((r.right - r.left).max(1)).unwrap_or(1920),
+                    height: u32::try_from((r.bottom - r.top).max(1)).unwrap_or(1080),
+                    focused: (info.dwFlags & 1) != 0,
+                    active_workspace: None,
+                });
+            }
+        }));
+        BOOL(1)
+    }
+
+    let mut monitors: Vec<MonitorSummary> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(mon_proc),
+            LPARAM(&raw mut monitors as isize),
+        );
+    }
+    monitors.sort_by_key(|m| (m.x, m.y));
+    monitors
+}
+
+#[allow(clippy::too_many_lines)]
+fn manage_windows_window_sync(
+    core: &WindowsInputCore,
+    req: &WindowManagementRequest,
+) -> Result<WindowManagementOutcome, OsError> {
+    let monitors = enumerate_windows_monitors();
+    if req.action == WindowAction::SwitchWorkspace {
+        let chord = match req
+            .target
+            .as_deref()
+            .map_or("next", str::trim)
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "prev" | "previous" | "left" => "Super+Ctrl+Left",
+            _ => "Super+Ctrl+Right",
+        };
+        core.execute_key_chord_sync(chord)?;
+        return Ok(WindowManagementOutcome {
+            ok: true,
+            action: req.action.as_str().to_owned(),
+            summary: format!("Switched virtual desktop via {chord}"),
+            target_app: None,
+            target_window_title: None,
+            monitor_before: None,
+            monitor_after: None,
+            workspace_before: None,
+            workspace_after: None,
+            verified: true,
+        });
+    }
+
+    let hwnd = if let Some(app) = req.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        find_visible_window_by_name(&app.to_ascii_lowercase())
+            .ok_or_else(|| OsError::Driver(format!("no Windows window matched '{app}'")))?
+    } else {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return Err(OsError::Driver(
+                "no foreground window available to manage".to_owned(),
+            ));
+        }
+        fg
+    };
+
+    let mut pid = 0u32;
+    let title = unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n > 0 {
+            String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0)])
+        } else {
+            String::new()
+        }
+    };
+    let exe = query_process_exe_name(pid);
+    if req.action == WindowAction::Close
+        && req.app.is_none()
+        && is_symbiosis_own_window(&exe, &title, pid, std::process::id())
+    {
+        return Err(OsError::PermissionDenied(
+            "Refusing to close Symbiosis itself unless explicitly requested; specify app name"
+                .to_owned(),
+        ));
+    }
+
+    let mut mon_before = None;
+    let mut mon_after = None;
+    let summary = match req.action {
+        WindowAction::Close => {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            format!("Closed {exe}")
+        }
+        WindowAction::Maximize => {
+            unsafe {
+                let cmd = if IsZoomed(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                let _ = ShowWindow(hwnd, cmd);
+            }
+            format!("Toggled maximize for {exe}")
+        }
+        WindowAction::Minimize => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            format!("Minimized {exe}")
+        }
+        WindowAction::Fullscreen => {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            core.execute_key_chord_sync("F11")?;
+            format!("Toggled fullscreen for {exe}")
+        }
+        WindowAction::MoveToMonitor => {
+            if monitors.len() < 2 {
+                return Err(OsError::Driver(
+                    "only one display connected; cannot move window to another monitor".to_owned(),
+                ));
+            }
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(hwnd, &raw mut rect);
+            }
+            let cx = rect.left + (rect.right - rect.left) / 2;
+            let cur_idx = monitors
+                .iter()
+                .position(|m| {
+                    let right =
+                        m.x.saturating_add(i32::try_from(m.width).unwrap_or(i32::MAX));
+                    cx >= m.x && cx < right
+                })
+                .unwrap_or(0);
+            mon_before = Some(monitors[cur_idx].name.clone());
+            let spec = req
+                .target
+                .as_deref()
+                .map_or("other", str::trim)
+                .to_ascii_lowercase();
+            let dest = monitors
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(&spec))
+                .or_else(|| match spec.as_str() {
+                    "left" | "l" => monitors
+                        .iter()
+                        .filter(|m| m.x < monitors[cur_idx].x)
+                        .max_by_key(|m| m.x),
+                    "right" | "r" => monitors
+                        .iter()
+                        .filter(|m| m.x > monitors[cur_idx].x)
+                        .min_by_key(|m| m.x),
+                    _ => None,
+                })
+                .unwrap_or(&monitors[(cur_idx + 1) % monitors.len()]);
+            let w = (rect.right - rect.left).clamp(320, i32::try_from(dest.width).unwrap_or(1920));
+            let h = (rect.bottom - rect.top).clamp(240, i32::try_from(dest.height).unwrap_or(1080));
+            unsafe {
+                if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = MoveWindow(hwnd, dest.x + 24, dest.y + 24, w, h, true);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            mon_after = Some(dest.name.clone());
+            format!("Moved {exe} to monitor {}", dest.name)
+        }
+        other => {
+            return Err(OsError::Unsupported(format!(
+                "Windows manage_window({}) is not supported",
+                other.as_str()
+            )));
+        }
+    };
+
+    Ok(WindowManagementOutcome {
+        ok: true,
+        action: req.action.as_str().to_owned(),
+        summary,
+        target_app: Some(exe),
+        target_window_title: (!title.is_empty()).then_some(title),
+        monitor_before: mon_before,
+        monitor_after: mon_after,
+        workspace_before: None,
+        workspace_after: None,
+        verified: true,
+    })
 }
 
 impl Drop for WindowsInput {

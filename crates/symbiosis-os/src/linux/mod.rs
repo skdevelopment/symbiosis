@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use symbiosis_protocol::{Action, ControlNode, Point, Rect};
 
 use crate::{
-    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    PreemptionMonitor, PreemptionSignal,
+    A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, DesktopEnvironmentInfo, InputDriver,
+    OsCapabilities, OsError, PreemptionMonitor, PreemptionSignal, WindowManagementOutcome,
+    WindowManagementRequest,
 };
 
 /// Active Linux display server backend detected at runtime.
@@ -292,6 +293,16 @@ impl InputDriver for LinuxDesktopDriver {
             Self::X11(d) => d.release_specific_inputs(inputs).await,
         }
     }
+
+    async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        match self {
+            Self::Wayland(d) => d.manage_window(req).await,
+            Self::X11(d) => d.manage_window(req).await,
+        }
+    }
 }
 
 #[async_trait]
@@ -330,6 +341,13 @@ impl DesktopDriver for LinuxDesktopDriver {
         match self {
             Self::Wayland(d) => d.capabilities(),
             Self::X11(d) => d.capabilities(),
+        }
+    }
+
+    fn desktop_environment(&self) -> DesktopEnvironmentInfo {
+        match self {
+            Self::Wayland(d) => d.desktop_environment(),
+            Self::X11(d) => d.desktop_environment(),
         }
     }
 }
