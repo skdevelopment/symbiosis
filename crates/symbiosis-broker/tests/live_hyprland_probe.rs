@@ -26,6 +26,7 @@ fn query_hyprctl_cursor() -> Option<Point> {
 
 #[tokio::test]
 #[ignore = "requires live Hyprland Wayland session and PipeWire audio sink"]
+#[allow(clippy::too_many_lines)]
 async fn live_hyprland_cursor_glide_fast_capture_and_pipewire_drain() {
     let driver = create_native_driver().expect("connect native Wayland driver");
 
@@ -130,9 +131,14 @@ async fn live_hyprland_cursor_glide_fast_capture_and_pipewire_drain() {
     assert_eq!(done[0].sink, "pw-cat");
     assert_eq!(done[0].reason, "drained");
     assert!(
-        done[0].drain_duration_ms >= 200,
-        "pw-cat must drain trailing silence cleanly without premature kill (got {}ms)",
+        done[0].drain_duration_ms <= 50,
+        "persistent pw-cat must drain with ~0ms teardown stall (got {}ms)",
         done[0].drain_duration_ms
+    );
+    assert_eq!(
+        speaker.spawn_count(),
+        1,
+        "persistent pw-cat must spawn exactly once"
     );
 }
 
@@ -316,7 +322,7 @@ async fn live_gemini_live_skydive_ws_setup_video_tool_call_and_audio_reply() {
                     assistant_text.trim(),
                     t_prompt.elapsed().as_millis()
                 );
-                if saw_tool_call {
+                if saw_tool_call && (saw_audio_bytes > 0 || !assistant_text.trim().is_empty()) {
                     break;
                 }
             }
@@ -1569,6 +1575,653 @@ async fn live_item277_gemini_live_click_target_resumption_and_port_47795() {
     assert_eq!(st_grounder, 200);
     println!("ITEM277_47795_VOICE: {body_voice}");
     println!("ITEM277_47795_GROUNDER: {body_grounder}");
+
+    broker_task.abort();
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[tokio::test]
+#[ignore = "requires live Hyprland dual-monitor session, PipeWire audio, and GEMINI_API_KEY (port 47796)"]
+#[allow(clippy::too_many_lines)]
+async fn live_dual_monitor_cursor_thunderbird_click_target_persistent_audio_aec_and_60s_gemini_live_port_47796()
+ {
+    use symbiosis_api::BrokerRuntimeState;
+    use symbiosis_audio::{
+        AecConfig, AudioSpeaker, DEFAULT_GEMINI_LIVE_MODEL, EarconKind, EchoCanceller,
+        FRAME_SAMPLES_16K, GeminiLiveConfig, GeminiLiveTransport, PbfdafAec, PlaybackCompletion,
+        RealtimeEvent, SAMPLE_RATE_24K, SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION,
+        synthesize_earcon_pcm16,
+    };
+    use symbiosis_broker::{
+        DesktopToolExecutor, DesktopToolStatus, LiveBrokerOptions, capture_desktop_observation,
+        capture_desktop_observation_for_live_stream, run_live_broker,
+    };
+    use symbiosis_os::{DesktopDriver, FakeDesktop, SecretStore, create_native_secret_store};
+    use symbiosis_protocol::{Action, ActionKind, ApprovalProfile, Mode, Origin, TargetRef};
+    use symbiosis_providers::{
+        DEFAULT_GEMINI_GROUNDER_MODEL, DEFAULT_GROUNDER_TIMEOUT_MS, GeminiComputerUseGrounder,
+        ProviderSecret,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn query_active_window() -> Option<(String, String, String)> {
+        let out = std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+            .ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some((
+            val.get("address")?.as_str()?.to_owned(),
+            val.get("class")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            val.get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+        ))
+    }
+
+    async fn req47796(port: u16, token: &str, method: &str, path: &str) -> (u16, String) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect 47796");
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(raw.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = text
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned());
+        (status, body_str)
+    }
+
+    let orig_cursor = query_hyprctl_cursor().expect("initial cursorpos");
+    let orig_win = query_active_window();
+
+    // =========================================================================
+    // 1. MULTI-MONITOR CURSOR MOVE & CLICK ACCURACY (±1 px) ON HDMI-A-1 & DP-1
+    // =========================================================================
+    let native_driver = Arc::new(create_native_driver().expect("connect native Wayland driver"));
+    let _ = native_driver.capture_frame().await.expect("prime extents");
+
+    let test_points = [
+        ("HDMI-A-1 top-left", Point { x: 120, y: 120 }),
+        ("HDMI-A-1 center", Point { x: 960, y: 540 }),
+        ("HDMI-A-1 bottom-right", Point { x: 1860, y: 1020 }),
+        ("DP-1 top-left", Point { x: 2050, y: 140 }),
+        ("DP-1 center", Point { x: 3640, y: 720 }),
+        ("DP-1 Thunderbird region", Point { x: 4224, y: 166 }),
+        ("DP-1 bottom-right", Point { x: 5280, y: 1380 }),
+    ];
+    let mut max_err_px = 0_u32;
+    for (label, target) in test_points {
+        let mut actual = Point { x: 0, y: 0 };
+        let mut dx = u32::MAX;
+        let mut dy = u32::MAX;
+        // Retry once if the user physically nudged the mouse during the live desktop test.
+        for _attempt in 0..2 {
+            native_driver
+                .move_cursor(target)
+                .await
+                .expect("move_cursor");
+            actual = query_hyprctl_cursor().expect("cursorpos");
+            dx = actual.x.abs_diff(target.x);
+            dy = actual.y.abs_diff(target.y);
+            if dx <= 1 && dy <= 1 {
+                break;
+            }
+        }
+        max_err_px = max_err_px.max(dx).max(dy);
+        println!(
+            "VERIFY_CURSOR[{label}]: target=({},{}) actual=({},{}) err=({dx},{dy})",
+            target.x, target.y, actual.x, actual.y
+        );
+        assert!(
+            dx <= 1 && dy <= 1,
+            "cursor move on {label} exceeded ±1 px: target={target:?} actual={actual:?}"
+        );
+    }
+    println!(
+        "VERIFY_CURSOR_SUMMARY: points={} max_err_px={max_err_px}",
+        test_points.len()
+    );
+
+    // =========================================================================
+    // 2. LIVE `click_target("Write button in Thunderbird")` + EXACT HIT CHECK
+    // =========================================================================
+    let mut api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if api_key.is_none()
+        && let Ok(store) = create_native_secret_store()
+    {
+        for key_name in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+            if let Ok(val) = store.get_secret(key_name).await
+                && !val.trim().is_empty()
+            {
+                api_key = Some(val.trim().to_owned());
+                break;
+            }
+        }
+    }
+    let api_key = api_key.expect("GEMINI_API_KEY or SecretStore key required");
+
+    // Ensure Thunderbird is visible on DP-1 (if already open, focus it; otherwise launch
+    // temporarily on DP-1 and close cleanly afterwards with zero side effects).
+    let mut spawned_thunderbird: Option<std::process::Child> = None;
+    let mut obs = capture_desktop_observation(native_driver.as_ref(), true)
+        .await
+        .expect("capture initial obs");
+    if !obs
+        .frame
+        .visible_windows
+        .iter()
+        .any(|w| w.app_name.to_ascii_lowercase().contains("thunderbird"))
+    {
+        let focus_tb = Action {
+            id: "focus-tb-verify".to_owned(),
+            kind: ActionKind::FocusWindow,
+            target: Some(TargetRef {
+                window_id: String::new(),
+                app_name: "Thunderbird".to_owned(),
+                domain: None,
+                control_id: None,
+                label: None,
+                bounds: None,
+                is_password_field: false,
+            }),
+            payload: Some("Thunderbird".to_owned()),
+            origin: Origin::System,
+            semantic_tags: vec![],
+        };
+        let _ = native_driver.execute(&focus_tb).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        obs = capture_desktop_observation(native_driver.as_ref(), true)
+            .await
+            .expect("capture obs after focus");
+    }
+    if !obs
+        .frame
+        .visible_windows
+        .iter()
+        .any(|w| w.app_name.to_ascii_lowercase().contains("thunderbird"))
+    {
+        // Focus DP-1 (via orca-ide) so Thunderbird opens on DP-1 just like the owner's session.
+        let _ = std::process::Command::new("hyprctl")
+            .args(["dispatch", r#"hl.dsp.focus({window="class:^(orca-ide)$"})"#])
+            .output();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(child) = std::process::Command::new("thunderbird")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            spawned_thunderbird = Some(child);
+            for _ in 0..24 {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                obs = capture_desktop_observation(native_driver.as_ref(), true)
+                    .await
+                    .expect("capture obs while waiting for thunderbird");
+                if obs
+                    .frame
+                    .visible_windows
+                    .iter()
+                    .any(|w| w.app_name.to_ascii_lowercase().contains("thunderbird"))
+                {
+                    // Let Thunderbird finish painting its toolbar & "+ New Message" button.
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    obs = capture_desktop_observation(native_driver.as_ref(), true)
+                        .await
+                        .expect("capture painted thunderbird obs");
+                    break;
+                }
+            }
+        }
+    }
+
+    let tb_win = obs
+        .frame
+        .visible_windows
+        .iter()
+        .find(|w| w.app_name.to_ascii_lowercase().contains("thunderbird"))
+        .cloned()
+        .expect("Thunderbird window must be visible");
+
+    let live_runtime = Arc::new(BrokerRuntimeState::new(
+        Mode::Assist,
+        &native_driver.capabilities(),
+        None,
+    ));
+    let grounder = Arc::new(
+        GeminiComputerUseGrounder::new(
+            "https://generativelanguage.googleapis.com",
+            ProviderSecret::new(api_key.clone()),
+            DEFAULT_GEMINI_GROUNDER_MODEL,
+            DEFAULT_GROUNDER_TIMEOUT_MS,
+        )
+        .expect("gemini grounder"),
+    );
+    let _ = grounder.warm_connection().await;
+    let live_executor =
+        DesktopToolExecutor::new(Arc::clone(&native_driver), Arc::clone(&live_runtime))
+            .with_grounder(Arc::clone(&grounder) as Arc<dyn symbiosis_providers::GuiGrounder>);
+    live_executor.seed_observation(obs.clone()).await;
+
+    let click_outcome = live_executor
+        .execute_tool_call(
+            "verify-tb-write",
+            "click_target",
+            &serde_json::json!({ "target": "Write button in Thunderbird" }),
+        )
+        .await;
+    let post_click_cursor = query_hyprctl_cursor().expect("cursorpos after click_target");
+    println!(
+        "VERIFY_TB_CLICK: status={:?} tb_bounds={:?} grounder={} cursor=({},{}) latency_ms={}",
+        click_outcome.status,
+        tb_win.bounds,
+        click_outcome.response_json["grounder"],
+        post_click_cursor.x,
+        post_click_cursor.y,
+        click_outcome.latency_ms
+    );
+    assert_eq!(click_outcome.status, DesktopToolStatus::Executed);
+    #[allow(clippy::cast_possible_truncation)]
+    let gx = click_outcome.response_json["grounder"]["x"]
+        .as_i64()
+        .expect("grounded x") as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let gy = click_outcome.response_json["grounder"]["y"]
+        .as_i64()
+        .expect("grounded y") as i32;
+    // Verify click landed pixel-exact (±1 px) at grounded target (zero glide-vs-click drift)!
+    assert!(
+        post_click_cursor.x.abs_diff(gx) <= 1 && post_click_cursor.y.abs_diff(gy) <= 1,
+        "glide-vs-click drift! grounded=({gx},{gy}) cursor={post_click_cursor:?}"
+    );
+    // Verify grounded target is in Thunderbird's top-left toolbar where '+ New Message' lives
+    // (NOT 900-1200 px off to the right!).
+    let rel_x = gx - tb_win.bounds.x;
+    let rel_y = gy - tb_win.bounds.y;
+    println!(
+        "VERIFY_TB_LOCAL: rel=({rel_x},{rel_y}) within tb_size={}x{}",
+        tb_win.bounds.width, tb_win.bounds.height
+    );
+    assert!(
+        (40..=320).contains(&rel_x) && (70..=220).contains(&rel_y),
+        "Thunderbird '+ New Message' button must land in top-left sidebar (rel 40..320, 70..220), got rel=({rel_x},{rel_y})"
+    );
+
+    // If Thunderbird opened a Write/Compose window, close it cleanly via Ctrl+W (NEVER send email!).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if let Some((addr, cls, title)) = query_active_window() {
+        println!("VERIFY_TB_AFTER_CLICK_WIN: addr={addr} class={cls} title={title:?}");
+        if title.to_ascii_lowercase().contains("write:")
+            || title.to_ascii_lowercase().contains("compose")
+        {
+            let close_compose = Action {
+                id: "close-tb-compose".to_owned(),
+                kind: ActionKind::KeyChord,
+                target: None,
+                payload: Some("Ctrl+w".to_owned()),
+                origin: Origin::System,
+                semantic_tags: vec![],
+            };
+            let _ = native_driver.execute(&close_compose).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    // If this verification test spawned Thunderbird itself, close it cleanly so zero side effects remain.
+    if let Some(mut child) = spawned_thunderbird {
+        let _ = child.kill();
+        let _ = child.wait();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Restore original window & cursor cleanly.
+    if let Some((ref addr, _, _)) = orig_win {
+        let _ = std::process::Command::new("hyprctl")
+            .args([
+                "dispatch",
+                &format!("hl.dsp.focus({{window=\"address:{addr}\"}})"),
+            ])
+            .output();
+    }
+    let _ = native_driver.move_cursor(orig_cursor).await;
+
+    // =========================================================================
+    // 3. PERSISTENT LOW-LATENCY AUDIO SPEAKER + SYNCHRONIZED REAL AEC PROOF
+    // =========================================================================
+    let speaker = AudioSpeaker::spawn_host();
+    speaker.warm_up();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let completions: Arc<Mutex<Vec<PlaybackCompletion>>> = Arc::new(Mutex::new(Vec::new()));
+    let cb_list = Arc::clone(&completions);
+    speaker.set_completion_listener(move |ev| {
+        cb_list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ev);
+    });
+
+    let chime = synthesize_earcon_pcm16(EarconKind::CommandHeard, SAMPLE_RATE_24K);
+    let mut aec_refs_collected: Vec<Vec<f32>> = Vec::new();
+    for turn in 0..3 {
+        let t_start = Instant::now();
+        speaker.play_pcm16(chime.clone(), SAMPLE_RATE_24K);
+        let enqueue_us = t_start.elapsed().as_micros();
+        speaker.finish_turn();
+        assert!(
+            speaker.wait_drained(Duration::from_secs(3)).await,
+            "persistent speaker turn {turn} must drain cleanly"
+        );
+        while let Some(r) = speaker.take_aec_reference_frame() {
+            aec_refs_collected.push(r);
+        }
+        println!(
+            "VERIFY_AUDIO_TURN[{turn}]: enqueue_us={enqueue_us} spawn_count={}",
+            speaker.spawn_count()
+        );
+    }
+    let done_audio = completions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    println!(
+        "VERIFY_AUDIO_SUMMARY: turns={} spawns={} aec_ref_frames={} completions={done_audio:?}",
+        done_audio.len(),
+        speaker.spawn_count(),
+        aec_refs_collected.len()
+    );
+    assert_eq!(done_audio.len(), 3);
+    assert_eq!(
+        speaker.spawn_count(),
+        1,
+        "persistent speaker MUST spawn pw-cat ONCE across all 3 turns (zero per-turn spawns!)"
+    );
+    for c in &done_audio {
+        assert_eq!(c.reason, "drained");
+        assert_eq!(
+            c.drain_duration_ms, 0,
+            "persistent speaker MUST have 0ms drain stall (got {}ms)",
+            c.drain_duration_ms
+        );
+    }
+    assert!(
+        !aec_refs_collected.is_empty(),
+        "persistent speaker must supply synchronized 16 kHz AEC render reference frames"
+    );
+
+    // Verify PbfdafAec suppresses playback echo cleanly without false self-barge-in!
+    let mut aec = PbfdafAec::new(AecConfig::default());
+    let mut far_stream = Vec::new();
+    for f in &aec_refs_collected {
+        far_stream.extend_from_slice(f);
+    }
+    // Extend to 1.6s of realistic far-end voice signal if earcon was short.
+    while far_stream.len() < FRAME_SAMPLES_16K * 80 {
+        let idx = far_stream.len();
+        #[allow(clippy::cast_precision_loss)]
+        let t = idx as f32 / 16_000.0;
+        let s = 0.45 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+            + 0.25 * (2.0 * std::f32::consts::PI * 1180.0 * t).sin();
+        far_stream.push(s);
+    }
+    let mut mic_echo = vec![0.0_f32; far_stream.len()];
+    for i in 0..far_stream.len() {
+        let mut e = 0.0_f32;
+        if i >= 64 {
+            e += 0.50 * far_stream[i - 64];
+        }
+        if i >= 192 {
+            e -= 0.22 * far_stream[i - 192];
+        }
+        mic_echo[i] = e;
+    }
+    let mut false_dt_count = 0usize;
+    let mut mic_e = 0.0_f64;
+    let mut err_e = 0.0_f64;
+    for (idx, (m, f)) in mic_echo
+        .chunks_exact(FRAME_SAMPLES_16K)
+        .zip(far_stream.chunks_exact(FRAME_SAMPLES_16K))
+        .enumerate()
+    {
+        let out = aec.process_frame(m, f);
+        if idx >= 40 {
+            if aec.telemetry().double_talk_detected {
+                false_dt_count += 1;
+            }
+            mic_e += m.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>();
+            err_e += out
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>();
+        }
+    }
+    let erle_db = 10.0 * (mic_e / err_e.max(1e-12)).log10();
+    println!("VERIFY_AEC: erle_db={erle_db:.1} false_self_barge_in_frames={false_dt_count}");
+    assert!(
+        erle_db > 14.0,
+        "AEC must achieve >14 dB echo rejection during playback, got {erle_db:.1} dB"
+    );
+    assert_eq!(
+        false_dt_count, 0,
+        "playback echo must cause ZERO false double-talk self-barge-in"
+    );
+
+    // =========================================================================
+    // 4. LIVE 60s+ GEMINI LIVE WS STABILITY + PHONE-GRADE TTFA + PORT 47796
+    // =========================================================================
+    let live_obs = capture_desktop_observation_for_live_stream(native_driver.as_ref())
+        .await
+        .expect("capture compact live obs");
+    let live_jpeg = live_obs.live_stream_jpeg.clone().expect("live stream jpeg");
+    let safe_driver = Arc::new(FakeDesktop::new(
+        obs.frame.active_window_id.clone(),
+        obs.frame.active_app_name.clone(),
+    ));
+    safe_driver.set_monitor_bounds(obs.monitor_bounds);
+    safe_driver.set_masked_jpeg(obs.masked_jpeg.clone());
+    safe_driver.set_live_stream_jpeg(Some(live_jpeg.clone()));
+    let safe_rt = Arc::new(BrokerRuntimeState::new(
+        Mode::Assist,
+        &safe_driver.capabilities(),
+        None,
+    ));
+    let safe_exec = DesktopToolExecutor::new(Arc::clone(&safe_driver), Arc::clone(&safe_rt))
+        .with_grounder(Arc::clone(&grounder) as Arc<dyn symbiosis_providers::GuiGrounder>);
+
+    let url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+    let cfg = GeminiLiveConfig::new(url, DEFAULT_GEMINI_LIVE_MODEL)
+        .with_api_key(api_key)
+        .with_system_instruction(SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION)
+        .with_desktop_tools(true)
+        .with_non_blocking_tools(true)
+        .with_thinking_budget(Some(0))
+        .with_context_window_compression(true)
+        .with_session_resumption(true)
+        .with_automatic_activity_detection(true);
+
+    let mut transport = GeminiLiveTransport::connect(cfg)
+        .await
+        .expect("connect live Gemini Live WS");
+    transport
+        .verify_setup(Duration::from_secs(10))
+        .await
+        .expect("Gemini Live setupComplete");
+    let _ = transport
+        .send_video_frame("image/jpeg", &live_jpeg)
+        .await
+        .expect("initial video");
+
+    let start_60s = Instant::now();
+    let silence_40ms = vec![0_i16; FRAME_SAMPLES_16K * 2];
+    let mut last_audio = Instant::now();
+    let mut last_video = Instant::now();
+    let mut turns_sent = 0_u32;
+    let mut turn_t0: Option<Instant> = None;
+    let mut ttfas_ms: Vec<u128> = Vec::new();
+    let mut tool_calls_completed = 0_u32;
+    let mut resumption_updates = 0_u32;
+    let mut ws_error: Option<String> = None;
+
+    while start_60s.elapsed() < Duration::from_secs(62) {
+        if !transport.is_realtime_input_paused()
+            && last_audio.elapsed() >= Duration::from_millis(40)
+        {
+            if let Err(err) = transport.send_pcm16_chunk(&silence_40ms).await {
+                ws_error = Some(err.to_string());
+                break;
+            }
+            last_audio = Instant::now();
+        }
+        if !transport.is_realtime_input_paused() && last_video.elapsed() >= Duration::from_secs(10)
+        {
+            let _ = transport
+                .send_video_frame_immediate("image/jpeg", &live_jpeg)
+                .await;
+            last_video = Instant::now();
+        }
+
+        let elapsed_s = start_60s.elapsed().as_secs();
+        if turns_sent == 0 && elapsed_s >= 2 {
+            turn_t0 = Some(Instant::now());
+            transport
+                .send_client_text("Hey, how are you doing?")
+                .await
+                .expect("turn 1");
+            turns_sent = 1;
+        } else if turns_sent == 1 && elapsed_s >= 18 {
+            turn_t0 = Some(Instant::now());
+            transport
+                .send_client_text(
+                    "Use click_target right now to click the New Message button in Thunderbird.",
+                )
+                .await
+                .expect("turn 2");
+            turns_sent = 2;
+        } else if turns_sent == 2 && elapsed_s >= 42 {
+            turn_t0 = Some(Instant::now());
+            transport
+                .send_client_text("Awesome, thanks! Give me a quick 4-word sign-off.")
+                .await
+                .expect("turn 3");
+            turns_sent = 3;
+        }
+
+        match tokio::time::timeout(Duration::from_millis(35), transport.next_event()).await {
+            Ok(Ok(RealtimeEvent::AudioDelta { .. })) => {
+                if let Some(t0) = turn_t0.take() {
+                    let ms = t0.elapsed().as_millis();
+                    println!(
+                        "VERIFY_60S_WS: TTFA={ms}ms at t={}s",
+                        start_60s.elapsed().as_secs()
+                    );
+                    ttfas_ms.push(ms);
+                }
+            }
+            Ok(Ok(RealtimeEvent::ToolCall {
+                call_id,
+                name,
+                arguments_json,
+            })) => {
+                let args: serde_json::Value =
+                    serde_json::from_str(&arguments_json).unwrap_or_else(|_| serde_json::json!({}));
+                let outcome = safe_exec.execute_tool_call(&call_id, &name, &args).await;
+                let (resp, _) = outcome.into_gemini_tool_response_with_scheduling(true);
+                if let Err(err) = transport.send_tool_response(vec![resp]).await {
+                    ws_error = Some(err.to_string());
+                    break;
+                }
+                tool_calls_completed += 1;
+                println!(
+                    "VERIFY_60S_WS: toolCall={name} completed at t={}s",
+                    start_60s.elapsed().as_secs()
+                );
+            }
+            Ok(Ok(RealtimeEvent::SessionResumptionUpdate { .. })) => {
+                resumption_updates += 1;
+            }
+            Ok(Ok(RealtimeEvent::Error { message })) => {
+                ws_error = Some(message);
+                break;
+            }
+            Ok(Ok(RealtimeEvent::Closed)) => {
+                ws_error = Some("closed prematurely before 62s".to_owned());
+                break;
+            }
+            Ok(Err(e)) => {
+                ws_error = Some(e.to_string());
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = transport.close().await;
+    println!(
+        "VERIFY_60S_WS_SUMMARY: model={DEFAULT_GEMINI_LIVE_MODEL} elapsed_s={} ttfas_ms={ttfas_ms:?} tool_calls={tool_calls_completed} resumption_updates={resumption_updates} ws_error={ws_error:?}",
+        start_60s.elapsed().as_secs()
+    );
+    assert!(
+        ws_error.is_none(),
+        "60s+ Gemini Live session MUST have ZERO WS 1011/1007/1008 errors, got {ws_error:?}"
+    );
+    assert!(
+        !ttfas_ms.is_empty() && ttfas_ms.iter().any(|&ms| ms < 1_000),
+        "expected sub-1000ms mobile-grade TTFA, got {ttfas_ms:?}"
+    );
+
+    // Boot ephemeral live broker on port 47796 (leaving owner's port 47777 untouched!).
+    let temp_root =
+        std::env::temp_dir().join(format!("symbiosis-live-47796-{}", uuid::Uuid::new_v4()));
+    let token = "live-probe-47796-token".to_owned();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<u16>();
+    let opts = LiveBrokerOptions {
+        bind_port: 47796,
+        mode_override: None,
+        safety_profile_override: Some(ApprovalProfile::HandsFreeAuto),
+        bearer_token: Some(symbiosis_policy::SecretString::new(token.clone())),
+        config_dir: Some(temp_root.join("config")),
+        bridge_path: Some(temp_root.join("bridge.json")),
+        fake_desktop: false,
+        spawn_supervisor: false,
+    };
+    let broker_task = tokio::spawn(async move {
+        let mut tx = Some(ready_tx);
+        let _ = run_live_broker(opts, |info| {
+            if let Some(ch) = tx.take() {
+                let _ = ch.send(info.addr.port());
+            }
+        })
+        .await;
+    });
+    let port = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("broker 47796 ready")
+        .expect("port");
+    assert_eq!(port, 47796);
+    let (st_health, _) = req47796(port, &token, "GET", "/v1/health").await;
+    let (st_voice, body_voice) = req47796(port, &token, "GET", "/v1/voice/status").await;
+    let (st_grounder, body_grounder) = req47796(port, &token, "GET", "/v1/grounder").await;
+    assert_eq!(st_health, 200);
+    assert_eq!(st_voice, 200);
+    assert_eq!(st_grounder, 200);
+    println!("VERIFY_47796_VOICE: {body_voice}");
+    println!("VERIFY_47796_GROUNDER: {body_grounder}");
 
     broker_task.abort();
     let _ = std::fs::remove_dir_all(&temp_root);

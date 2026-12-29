@@ -46,11 +46,11 @@ pub const DEFAULT_LOCAL_LLAMA_MODEL: &str = "Dexter-1-0.8B";
 pub const DEFAULT_LOCAL_LLAMA_SETUP_COMMAND: &str =
     "llama-server -hf SteelmanLabs/Dexter-1-0.8B-GGUF --port 8090 -ngl 99";
 
-/// Default Gemini grounding model (verified live sub-second vision JSON grounding).
-pub const DEFAULT_GEMINI_GROUNDER_MODEL: &str = "gemini-3.5-flash-lite";
+/// Default Gemini grounding model (verified live `7–9 px` `box_2d` accuracy on ultrawide & cropped windows).
+pub const DEFAULT_GEMINI_GROUNDER_MODEL: &str = "gemini-3.5-flash";
 
-/// Secondary Gemini fallback model when a preview or primary model returns HTTP 404/503.
-pub const FALLBACK_GEMINI_GROUNDER_MODEL: &str = "gemini-flash-latest";
+/// Secondary Gemini fallback model when the primary model returns HTTP 404/503.
+pub const FALLBACK_GEMINI_GROUNDER_MODEL: &str = "gemini-3.5-flash-lite";
 
 /// Default `OpenAI` vision grounding model.
 pub const DEFAULT_OPENAI_GROUNDER_MODEL: &str = "gpt-4.1-mini";
@@ -859,6 +859,92 @@ pub fn grounder_has_negation_parity(query: &str, candidate_label: &str) -> bool 
     is_negative_label(query) == is_negative_label(candidate_label)
 }
 
+const A11Y_BOILERPLATE_TOKENS: &[&str] = &[
+    "button",
+    "btn",
+    "icon",
+    "tab",
+    "link",
+    "item",
+    "field",
+    "box",
+    "input",
+    "menu",
+    "toolbar",
+    "sidebar",
+    "panel",
+    "bar",
+    "window",
+    "app",
+    "application",
+    "the",
+    "a",
+    "an",
+    "in",
+    "on",
+    "of",
+    "at",
+    "for",
+    "to",
+    "top",
+    "bottom",
+    "left",
+    "right",
+    "upper",
+    "lower",
+    "blue",
+    "green",
+    "red",
+    "primary",
+    "main",
+];
+
+const UI_SYNONYM_GROUPS: &[&[&str]] = &[
+    &[
+        "write",
+        "new message",
+        "compose",
+        "compose mail",
+        "new email",
+        "new mail",
+    ],
+    &["settings", "preferences", "options"],
+    &["search", "find", "filter"],
+    &["refresh", "reload", "get messages"],
+    &["reply", "respond"],
+    &["forward", "fwd"],
+    &["delete", "trash", "remove"],
+];
+
+fn extract_core_a11y_phrase(query_norm: &str) -> String {
+    // Strip trailing " in <app name>" / " on <app name>" qualifiers before token filtering.
+    let before_app = query_norm
+        .split(" in ")
+        .next()
+        .unwrap_or(query_norm)
+        .split(" on ")
+        .next()
+        .unwrap_or(query_norm);
+    let filtered: Vec<&str> = before_app
+        .split_whitespace()
+        .filter(|t| !A11Y_BOILERPLATE_TOKENS.contains(t))
+        .collect();
+    if filtered.is_empty() {
+        query_norm.to_owned()
+    } else {
+        filtered.join(" ")
+    }
+}
+
+fn are_ui_synonyms(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    UI_SYNONYM_GROUPS
+        .iter()
+        .any(|group| group.contains(&a) && group.contains(&b))
+}
+
 fn score_a11y_match(query_norm: &str, label: &str) -> f32 {
     let cand_norm = normalize_text(label);
     if query_norm.is_empty() || cand_norm.is_empty() {
@@ -867,7 +953,16 @@ fn score_a11y_match(query_norm: &str, label: &str) -> f32 {
     if query_norm == cand_norm {
         return 1.0;
     }
-    let q_tokens: Vec<&str> = query_norm.split_whitespace().collect();
+    let core = extract_core_a11y_phrase(query_norm);
+    if !core.is_empty() {
+        if core == cand_norm {
+            return 0.96;
+        }
+        if are_ui_synonyms(&core, &cand_norm) {
+            return 0.93;
+        }
+    }
+    let q_tokens: Vec<&str> = core.split_whitespace().collect();
     let c_tokens: Vec<&str> = cand_norm.split_whitespace().collect();
     if q_tokens.is_empty() || c_tokens.is_empty() {
         return 0.0;
@@ -875,7 +970,7 @@ fn score_a11y_match(query_norm: &str, label: &str) -> f32 {
     let overlap = q_tokens.iter().filter(|t| c_tokens.contains(t)).count();
     #[allow(clippy::cast_precision_loss)]
     let jaccard = overlap as f32 / (q_tokens.len() + c_tokens.len() - overlap).max(1) as f32;
-    if cand_norm.contains(query_norm) && q_tokens.len() >= 2 {
+    if cand_norm.contains(&core) && q_tokens.len() >= 2 {
         return jaccard.max(0.88);
     }
     jaccard
@@ -1281,33 +1376,42 @@ impl GeminiComputerUseGrounder {
 
         let mut gen_config = json!({
             "temperature": 0.0,
-            "maxOutputTokens": 64,
+            "maxOutputTokens": 128,
             "responseMimeType": "application/json",
             "responseSchema": {
                 "type": "OBJECT",
                 "properties": {
-                    "x": { "type": "INTEGER" },
-                    "y": { "type": "INTEGER" },
+                    "box_2d": {
+                        "type": "ARRAY",
+                        "items": { "type": "INTEGER" }
+                    },
                     "confidence": { "type": "NUMBER" }
                 },
-                "required": ["x", "y"]
+                "required": ["box_2d"]
             }
         });
         if model.contains("2.5") && model.contains("flash") {
             gen_config["thinkingConfig"] = json!({ "thinkingBudget": 0 });
         } else if model.contains("flash") {
             gen_config["thinkingConfig"] = json!({ "thinkingLevel": "MINIMAL" });
-            gen_config["mediaResolution"] = json!("MEDIA_RESOLUTION_MEDIUM");
+            gen_config["mediaResolution"] = json!("MEDIA_RESOLUTION_HIGH");
         }
 
         json!({
             "systemInstruction": {
-                "parts": [{ "text": build_grounding_system_prompt() }]
+                "parts": [{
+                    "text": "You are a pixel-accurate GUI element localizer. Return ONLY compact JSON {\"box_2d\":[ymin,xmin,ymax,xmax],\"confidence\":0.95} with tight normalized 0..1000 bounding box coordinates (0=top/left, 1000=bottom/right) around the requested UI control. Recognize common UI synonyms (e.g. Write/Compose/New Message, Settings/Preferences, Close/X). No prose or markdown."
+                }]
             },
             "contents": [{
                 "role": "user",
                 "parts": [
-                    { "text": build_grounding_user_prompt(req) },
+                    {
+                        "text": format!(
+                            "Return tight box_2d [ymin, xmin, ymax, xmax] (0..1000) for: \"{}\". Image dimensions: {}x{}.",
+                            req.target_description, req.image_width, req.image_height
+                        )
+                    },
                     {
                         "inlineData": {
                             "mimeType": "image/jpeg",

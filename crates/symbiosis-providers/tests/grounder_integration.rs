@@ -527,3 +527,52 @@ async fn grounder_enforces_bounded_timeout() {
     assert!(matches!(err, GrounderError::Timeout { .. }), "got {err:?}");
     let _ = Value::Null;
 }
+
+#[test]
+fn a11y_matches_descriptive_queries_and_ui_synonyms_while_preserving_negation_guard() {
+    let dummy_jpeg = [0xFF_u8, 0xD8, 0xFF, 0xD9];
+    let hints = vec![
+        A11yHint {
+            id: "btn-new-msg".to_owned(),
+            role: "Button".to_owned(),
+            label: "New Message".to_owned(),
+            bounds: Rect {
+                x: 4155,
+                y: 150,
+                width: 140,
+                height: 32,
+            },
+            enabled: true,
+            is_password: false,
+        },
+        A11yHint {
+            id: "btn-prefs".to_owned(),
+            role: "Button".to_owned(),
+            label: "Preferences".to_owned(),
+            bounds: Rect {
+                x: 5200,
+                y: 90,
+                width: 90,
+                height: 28,
+            },
+            enabled: true,
+            is_password: false,
+        },
+    ];
+
+    // Descriptive query with boilerplate + app qualifier + synonym ("Write" <-> "New Message")
+    let req1 = dp1_request("Write button in Thunderbird", &dummy_jpeg, &hints);
+    let hit1 = match_a11y_target(&req1)
+        .expect("a11y match")
+        .expect("should match New Message");
+    assert_eq!(hit1.backend, "a11y");
+    assert_eq!(hit1.x, 4225);
+    assert_eq!(hit1.y, 166);
+
+    // Settings <-> Preferences synonym
+    let req2 = dp1_request("Settings icon in Thunderbird", &dummy_jpeg, &hints);
+    let hit2 = match_a11y_target(&req2)
+        .expect("a11y match")
+        .expect("should match Preferences");
+    assert_eq!(hit2.x, 5245);
+}

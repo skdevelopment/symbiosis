@@ -22,9 +22,9 @@ use crate::capture::{
 use crate::emergency_stop::{TripleClapConfig, TripleClapDetector};
 use crate::live_mic::{DEFAULT_WAVEFORM_INTERVAL_MS, WAVEFORM_BAR_COUNT, WaveformMeter};
 use crate::realtime::{
-    GeminiLiveConfig, GeminiLiveTransport, GeminiWsCloseDisposition, OpenAiRealtimeConfig,
-    OpenAiRealtimeTransport, RealtimeEvent, RealtimeInbound, ToolCallResponse,
-    classify_gemini_ws_error, extract_ws_close_code,
+    DEFAULT_GEMINI_LIVE_MODEL, FALLBACK_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport,
+    GeminiWsCloseDisposition, OpenAiRealtimeConfig, OpenAiRealtimeTransport, RealtimeEvent,
+    RealtimeInbound, ToolCallResponse, classify_gemini_ws_error, extract_ws_close_code,
 };
 use crate::resample::{ResampleQuality, Resampler};
 use crate::speculative::{BargeInDecision, BargeInFilter, SpeculativeStt, WhisperArtefactFilter};
@@ -250,6 +250,7 @@ pub struct LiveVoiceController {
     speculative: SpeculativeStt,
     active_speculative_gen: Option<u64>,
     utterance_pcm: Vec<f32>,
+    gemini_audio_accum: Vec<f32>,
     utterance_started_at: Option<Instant>,
     speech_active: bool,
     ptt_pressed: bool,
@@ -303,6 +304,7 @@ impl LiveVoiceController {
             speculative: SpeculativeStt::new(),
             active_speculative_gen: None,
             utterance_pcm: Vec::new(),
+            gemini_audio_accum: Vec::with_capacity(640),
             utterance_started_at: None,
             speech_active: false,
             ptt_pressed: false,
@@ -666,6 +668,10 @@ impl LiveVoiceController {
             }
             VoiceMode::GeminiLive => {
                 if let Some(ref cloud) = self.active_cloud {
+                    if !self.gemini_audio_accum.is_empty() {
+                        let tail = std::mem::take(&mut self.gemini_audio_accum);
+                        let _ = cloud.outbound_tx.try_send(CloudOutbound::Audio(tail));
+                    }
                     let _ = cloud.outbound_tx.try_send(CloudOutbound::ActivityEnd);
                 }
                 Ok(None)
@@ -991,6 +997,7 @@ impl LiveVoiceController {
 
     fn handle_gemini_live_frame(&mut self, clean_pcm: &[f32], vad_event: Option<&VadEvent>) {
         if self.tool_call_paused.load(Ordering::Acquire) {
+            self.gemini_audio_accum.clear();
             return;
         }
         let Some(ref cloud) = self.active_cloud else {
@@ -1012,15 +1019,24 @@ impl LiveVoiceController {
                     let _ = cloud.outbound_tx.try_send(CloudOutbound::ActivityStart);
                 }
                 Some(VadEvent::SpeechEnd { .. }) => {
+                    if !self.gemini_audio_accum.is_empty() {
+                        let tail = std::mem::take(&mut self.gemini_audio_accum);
+                        let _ = cloud.outbound_tx.try_send(CloudOutbound::Audio(tail));
+                    }
                     let _ = cloud.outbound_tx.try_send(CloudOutbound::ActivityEnd);
                 }
                 _ => {}
             }
         }
-        if should_send {
-            let _ = cloud
-                .outbound_tx
-                .try_send(CloudOutbound::Audio(clean_pcm.to_vec()));
+        if should_send && !clean_pcm.is_empty() {
+            // Pace steady 40 ms (640 samples @ 16 kHz) audio chunks to cut WebSocket JSON
+            // framing overhead in half (25 msg/s vs 50 msg/s) while keeping latency snappy.
+            let target_chunk = ((self.config.sample_rate.max(8_000) as usize) * 40) / 1_000;
+            self.gemini_audio_accum.extend_from_slice(clean_pcm);
+            if self.gemini_audio_accum.len() >= target_chunk {
+                let chunk = std::mem::take(&mut self.gemini_audio_accum);
+                let _ = cloud.outbound_tx.try_send(CloudOutbound::Audio(chunk));
+            }
         }
     }
 
@@ -1550,6 +1566,7 @@ impl LiveVoiceController {
 
     fn reset_utterance_buffers(&mut self) {
         self.utterance_pcm.clear();
+        self.gemini_audio_accum.clear();
         self.utterance_started_at = None;
         self.pre_roll.clear();
         self.vad.reset();
@@ -1584,7 +1601,11 @@ impl Drop for LiveVoiceController {
 async fn connect_gemini_live_verified(
     cfg: &mut GeminiLiveConfig,
 ) -> Result<GeminiLiveTransport, AudioError> {
-    if cfg.response_modalities.is_empty() || cfg.model.to_ascii_lowercase().contains("native-audio")
+    let model_lower = cfg.model.to_ascii_lowercase();
+    if cfg.response_modalities.is_empty()
+        || model_lower.contains("native-audio")
+        || model_lower.contains("-live")
+        || model_lower.contains("live-")
     {
         cfg.response_modalities = vec!["AUDIO".to_owned()];
     }
@@ -1601,6 +1622,40 @@ async fn connect_gemini_live_verified(
                 || err_lower.contains("permission_denied");
             if is_hard_auth {
                 return Err(setup_err);
+            }
+
+            // If the default model (`models/gemini-4-live`) is not yet enabled on a user's key,
+            // fall back transparently to `FALLBACK_GEMINI_LIVE_MODEL` (`gemini-2.5-flash-native-audio-latest`).
+            if cfg.model == DEFAULT_GEMINI_LIVE_MODEL
+                && (err_lower.contains("not found")
+                    || err_lower.contains("not supported")
+                    || err_lower.contains("1008"))
+            {
+                tracing::warn!(
+                    model = %cfg.model,
+                    fallback = FALLBACK_GEMINI_LIVE_MODEL,
+                    error = %err_str,
+                    "primary Gemini Live model unavailable on key; switching to fallback model"
+                );
+                FALLBACK_GEMINI_LIVE_MODEL.clone_into(&mut cfg.model);
+                let mut retry = GeminiLiveTransport::connect(cfg.clone()).await?;
+                retry.verify_setup(Duration::from_secs(5)).await?;
+                return Ok(retry);
+            }
+
+            if cfg.enable_context_window_compression
+                && (err_lower.contains("contextwindowcompression")
+                    || err_lower.contains("context_window_compression")
+                    || err_lower.contains("slidingwindow"))
+            {
+                tracing::warn!(
+                    error = %err_str,
+                    "Gemini Live setup rejected contextWindowCompression; retrying without it"
+                );
+                cfg.enable_context_window_compression = false;
+                let mut retry = GeminiLiveTransport::connect(cfg.clone()).await?;
+                retry.verify_setup(Duration::from_secs(5)).await?;
+                return Ok(retry);
             }
 
             if cfg.enable_session_resumption

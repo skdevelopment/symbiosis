@@ -358,6 +358,11 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
             controller.begin_push_to_talk();
         }
 
+        // Pre-warm persistent speaker output stream so Turn 1 plays with 0 ms spawn latency.
+        if self.runtime.talkback_enabled() {
+            self.speaker.warm_up();
+        }
+
         // Open real PipeWire/PulseAudio/ffmpeg microphone capture when a real device is present.
         let mut live_mic: Option<PipeWireSubprocessMic> = None;
         if readiness.mic_detected {
@@ -409,17 +414,21 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
         let streamer_driver = Arc::clone(&driver);
         let streamer_runtime = Arc::clone(&runtime);
         let streamer_executor = Arc::clone(&tool_executor);
+        let streamer_speaker = Arc::clone(&speaker);
         let mut streamer_shutdown = shutdown_rx.clone();
         let last_video_push = Arc::new(Mutex::new(None::<Instant>));
         let streamer_last_push = Arc::clone(&last_video_push);
 
         let task = tokio::spawn(async move {
-            // 1 FPS change-detecting masked JPEG live screen streamer for Skydive Gemini Live.
-            // Skips unchanged frames, password vault windows, and pauses while toolCall is in flight!
+            // Smart change-detecting masked JPEG live screen streamer for Skydive Gemini Live.
+            // Never floods unchanged frames during pure voice chat (checks meaningful dirty pixel
+            // change >= 1.5% or active window switch at a calm 3 s cadence, skipping vault windows,
+            // active assistant speech, and in-flight tool execution!).
             let screen_streamer = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                let mut ticker = tokio::time::interval(Duration::from_secs(3));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_pixel_hash: Option<String> = None;
+                let mut last_active_window: Option<String> = None;
                 loop {
                     tokio::select! {
                         biased;
@@ -431,12 +440,11 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         _ = ticker.tick() => {
                             if !streamer_tools_active.load(Ordering::Acquire)
                                 || streamer_paused.load(Ordering::Acquire)
+                                || streamer_speaker.is_playback_active()
                                 || streamer_runtime.mode() == Mode::Preempted
                             {
                                 continue;
                             }
-                            // Stream compact <= 1024px Q65 frames over Gemini Live WS while
-                            // GuiGrounder still gets crisp 1920px Q75 via capture_masked_jpeg()!
                             let Ok(obs) =
                                 capture_desktop_observation_for_live_stream(streamer_driver.as_ref())
                                     .await
@@ -447,7 +455,26 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 continue;
                             }
                             streamer_executor.seed_observation(obs.clone()).await;
-                            if last_pixel_hash.as_deref() == Some(obs.frame.signature.pixel_hash.as_str()) {
+                            let window_changed =
+                                last_active_window.as_deref() != Some(obs.active_window.as_str());
+                            let total_px = u64::from(obs.frame.signature.width.max(1))
+                                .saturating_mul(u64::from(obs.frame.signature.height.max(1)));
+                            let changed_px: u64 = obs
+                                .frame
+                                .signature
+                                .dirty_rects
+                                .iter()
+                                .map(|d| u64::from(d.changed_pixels))
+                                .sum();
+                            // Ignore tiny cursor blinks / clock ticks (<1.5% screen area) when
+                            // the active window has not changed!
+                            let meaningful_change = last_pixel_hash.is_none()
+                                || window_changed
+                                || (last_pixel_hash.as_deref()
+                                    != Some(obs.frame.signature.pixel_hash.as_str())
+                                    && changed_px.saturating_mul(1000)
+                                        >= total_px.saturating_mul(15));
+                            if !meaningful_change {
                                 continue;
                             }
                             if let Some(jpeg) = obs.live_stream_jpeg
@@ -455,6 +482,7 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 && !streamer_paused.load(Ordering::Acquire)
                             {
                                 last_pixel_hash = Some(obs.frame.signature.pixel_hash);
+                                last_active_window = Some(obs.active_window);
                                 *streamer_last_push.lock().await = Some(Instant::now());
                                 let _ = streamer_cmd_tx.try_send(VoiceTaskCmd::SendVideoFrame(jpeg));
                             }
@@ -697,14 +725,15 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                 Ok(VoiceEvent::PartialTranscript { text, .. }) => {
                                     event_runtime.publish_partial_transcript(&text);
                                     // Proactively push a fresh live screen frame at speech onset
-                                    // so Gemini ALREADY sees the current screen when the user finishes!
+                                    // (if > 1.5s stale) so Gemini ALREADY sees the current screen!
                                     if event_tools_active.load(Ordering::Acquire)
                                         && !event_paused.load(Ordering::Acquire)
+                                        && !event_speaker.is_playback_active()
                                         && event_runtime.mode() != Mode::Preempted
                                     {
                                         let should_push = {
                                             let guard = event_last_push.lock().await;
-                                            guard.is_none_or(|ts| ts.elapsed() > Duration::from_millis(450))
+                                            guard.is_none_or(|ts| ts.elapsed() > Duration::from_millis(1_500))
                                         };
                                         if should_push {
                                             *event_last_push.lock().await = Some(Instant::now());
@@ -882,11 +911,13 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                         if let Some(res) = frame_res {
                             match res {
                                 Ok(frame) => {
-                                    // Suppress uploading mic frames to STT/Gemini Live while our own
-                                    // speaker is playing audio so Symbiosis NEVER hears itself!
-                                    let suppress = speaker.is_playback_active();
+                                    // Feed synchronized 16 kHz speaker playback reference frames
+                                    // from persistent AudioSpeaker directly into PbfdafAec so
+                                    // acoustic echo is cancelled cleanly without chopping the start
+                                    // of user speech or blocking real full-duplex human barge-in!
+                                    let aec_ref = speaker.take_aec_reference_frame();
                                     if let Err(err) = controller
-                                        .process_frame_with_suppression(&frame, suppress)
+                                        .process_frame_with_reference(&frame, aec_ref.as_deref())
                                         .await
                                     {
                                         tracing::debug!(error = %err, "voice frame processing warning");
@@ -1105,7 +1136,9 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                 .with_system_instruction(sys_instruction)
                 .with_desktop_tools(desktop_tools)
                 .with_non_blocking_tools(desktop_tools)
-                .with_thinking_budget(Some(128))
+                // Zero thinking overhead for instant mobile-grade conversational latency!
+                .with_thinking_budget(Some(0))
+                .with_context_window_compression(true)
                 // Use Gemini's neural server-side VAD in Hands-Free VAD mode for reliable
                 // endpointing across accents/rooms; keep manual activityStart/End for PTT.
                 .with_automatic_activity_detection(input_mode == VoiceInputMode::HandsFreeVad),

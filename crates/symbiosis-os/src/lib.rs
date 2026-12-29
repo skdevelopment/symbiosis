@@ -34,7 +34,8 @@ pub use diagnostics::{
 pub use fake::FakeDesktop;
 pub use imaging::{
     HdrToSdrLut, LUMA_GRID_HEIGHT, LUMA_GRID_LEN, LUMA_GRID_WIDTH, LumaGrid, blackout_bgra_rects,
-    blackout_rgb_rects, blackout_rgba_rects, encode_bgra_to_jpeg, encode_bgra_to_jpeg_scaled,
+    blackout_rgb_rects, blackout_rgba_rects, encode_bgra_region_to_jpeg_scaled,
+    encode_bgra_to_jpeg, encode_bgra_to_jpeg_scaled, encode_rgb_region_to_jpeg_scaled,
     encode_rgb_to_jpeg, encode_rgb_to_jpeg_scaled, is_excluded_vault_window, should_exclude_window,
 };
 pub use input_common::{
@@ -164,6 +165,18 @@ pub trait CaptureDriver: Send + Sync {
     async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
         self.capture_masked_jpeg().await
     }
+
+    /// Captures a cropped password- and vault-blacked-out JPEG screenshot for a specific
+    /// global logical desktop region (e.g. a single visible window on an ultrawide monitor),
+    /// enabling high-precision GUI grounding without re-capturing the screen when cached.
+    async fn capture_masked_region_jpeg(
+        &self,
+        _region: Rect,
+        _max_width: u32,
+        _quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -247,6 +260,17 @@ impl CaptureDriver for NativeDesktopDriver {
 
     async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
         self.inner.capture_live_stream_jpeg().await
+    }
+
+    async fn capture_masked_region_jpeg(
+        &self,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        self.inner
+            .capture_masked_region_jpeg(region, max_width, quality)
+            .await
     }
 }
 

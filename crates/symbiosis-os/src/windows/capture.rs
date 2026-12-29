@@ -51,7 +51,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, PWSTR};
 
 use crate::imaging::{
-    HdrToSdrLut, LumaGrid, blackout_bgra_rects, encode_bgra_to_jpeg_scaled, should_exclude_window,
+    HdrToSdrLut, LumaGrid, blackout_bgra_rects, encode_bgra_region_to_jpeg_scaled,
+    encode_bgra_to_jpeg_scaled, should_exclude_window,
 };
 use crate::{CapturedFrame, OsError, password_blackout_rects};
 
@@ -663,7 +664,12 @@ impl WindowsCapture {
             blackout_rects: cap.blackout_rects,
             active_window_id: cap.active_window_id,
             active_app_name: cap.active_app_name,
-            monitor_bounds: None,
+            monitor_bounds: Some(Rect {
+                x: 0,
+                y: 0,
+                width: cap.width.max(1),
+                height: cap.height.max(1),
+            }),
             visible_windows: Vec::new(),
         })
     }
@@ -672,6 +678,26 @@ impl WindowsCapture {
         let cap = self.capture_masked_pixels(controls)?;
         let stride = (cap.width as usize).saturating_mul(4);
         encode_bgra_to_jpeg_scaled(&cap.pixels, cap.width, cap.height, stride, 1920, 75)
+    }
+
+    pub fn capture_masked_region_jpeg(
+        &self,
+        controls: &[ControlNode],
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Vec<u8>, OsError> {
+        let cap = self.capture_masked_pixels(controls)?;
+        let stride = (cap.width as usize).saturating_mul(4);
+        encode_bgra_region_to_jpeg_scaled(
+            &cap.pixels,
+            cap.width,
+            cap.height,
+            stride,
+            region,
+            max_width,
+            quality,
+        )
     }
 
     pub fn capture_live_stream_jpeg(&self, controls: &[ControlNode]) -> Result<Vec<u8>, OsError> {

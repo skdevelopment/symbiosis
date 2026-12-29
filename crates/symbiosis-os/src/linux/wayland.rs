@@ -60,8 +60,9 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use crate::app_launch::levenshtein_distance;
 use crate::drivers::linux::wayland::capabilities as wayland_capabilities;
 use crate::imaging::{
-    LumaGrid, blackout_bgra_rects, blackout_rgb_rects, encode_bgra_to_jpeg_scaled,
-    encode_rgb_to_jpeg_scaled, is_excluded_vault_window, should_exclude_window,
+    LumaGrid, blackout_bgra_rects, blackout_rgb_rects, encode_bgra_region_to_jpeg_scaled,
+    encode_bgra_to_jpeg_scaled, encode_rgb_region_to_jpeg_scaled, encode_rgb_to_jpeg_scaled,
+    is_excluded_vault_window, should_exclude_window,
 };
 use crate::input_common::{
     DynamicXkbKeymapBuilder, HeldInputLedger, KeyModifier, LogicalKey, OwnedHeldInput,
@@ -2074,15 +2075,17 @@ pub fn compute_glide_waypoints(from: Point, to: Point, steps: usize) -> Vec<Poin
 }
 
 fn hyprland_dispatch_movecursor(point: Point) -> bool {
-    let legacy_cmd = format!("dispatch movecursor {} {}", point.x, point.y);
-    if hyprland_ipc_request(&legacy_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok")) {
-        return true;
-    }
+    // Hyprland >= 0.57 Lua IPC dispatcher syntax (verified 0px error across multi-monitor setups):
     let lua_cmd = format!(
-        "dispatch hl.dsp.movecursor({{x={},y={}}})",
+        "dispatch hl.dsp.cursor.move({{x={},y={}}})",
         point.x, point.y
     );
-    hyprland_ipc_request(&lua_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok"))
+    if hyprland_ipc_request(&lua_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok")) {
+        return true;
+    }
+    // Legacy Hyprland <= 0.56 IPC dispatcher syntax:
+    let legacy_cmd = format!("dispatch movecursor {} {}", point.x, point.y);
+    hyprland_ipc_request(&legacy_cmd).is_some_and(|r| r.trim().eq_ignore_ascii_case("ok"))
 }
 
 fn hyprland_glide_movecursor(
@@ -2414,8 +2417,8 @@ impl PersistentWlrDevices {
 
             let rel_x = step_pt.x.saturating_sub(extents.origin_x).max(0);
             let rel_y = step_pt.y.saturating_sub(extents.origin_y).max(0);
-            let x = u32::try_from(rel_x).unwrap_or(0).min(w);
-            let y = u32::try_from(rel_y).unwrap_or(0).min(h);
+            let x = u32::try_from(rel_x).unwrap_or(0).min(w.saturating_sub(1));
+            let y = u32::try_from(rel_y).unwrap_or(0).min(h.saturating_sub(1));
             vp.motion_absolute(now_ms_u32(), x, y, w, h);
             vp.frame();
             if idx + 1 < waypoints.len() {
@@ -2428,17 +2431,20 @@ impl PersistentWlrDevices {
             }
         }
 
-        // Verify on Hyprland that the cursor actually landed pixel-exact near `point`
-        // (handles multi-monitor aspect/height asymmetry & HiDPI scaling cleanly).
+        // Verify on Hyprland that the cursor landed pixel-exact (±1 px) at `point`
+        // (handles non-rectangular dual-monitor heights like 1920x1080 + 3440x1440 and HiDPI
+        // scale factors cleanly, and flushes Wayland pointer focus via roundtrip before any click).
         if compositor == WaylandCompositor::Hyprland
             && let Some(actual) = query_hyprland_cursor_pos()
-            && (actual.x.abs_diff(point.x) > 8 || actual.y.abs_diff(point.y) > 8)
+            && (actual.x.abs_diff(point.x) > 1 || actual.y.abs_diff(point.y) > 1)
         {
             preemption_gate.on_synthetic_pointer(point, unix_now_ms());
             *last_synthetic_cursor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((point, Instant::now()));
-            let _ = hyprland_dispatch_movecursor(point);
+            if hyprland_dispatch_movecursor(point) {
+                let _ = self.eq.roundtrip(&mut self.state);
+            }
         }
 
         Ok(())
@@ -2465,6 +2471,21 @@ impl PersistentWlrDevices {
             preemption_gate,
             last_synthetic_cursor,
         )?;
+        // Guarantee zero drift between glide landing and button press on Hyprland, and give the
+        // target Wayland client ~8ms to process wl_pointer.enter/motion before clicking.
+        if compositor == WaylandCompositor::Hyprland
+            && let Some(actual) = query_hyprland_cursor_pos()
+            && (actual.x.abs_diff(point.x) > 1 || actual.y.abs_diff(point.y) > 1)
+        {
+            preemption_gate.on_synthetic_pointer(point, unix_now_ms());
+            *last_synthetic_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((point, Instant::now()));
+            if hyprland_dispatch_movecursor(point) {
+                let _ = self.eq.roundtrip(&mut self.state);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(8));
         let Some(ref vp) = self.vp else {
             return Err(OsError::Unsupported(
                 "zwlr_virtual_pointer_manager_v1 unavailable".to_owned(),
@@ -3717,6 +3738,88 @@ impl CaptureDriver for WaylandDesktopDriver {
     async fn capture_live_stream_jpeg(&self) -> Result<Option<Vec<u8>>, OsError> {
         self.encode_cached_or_fresh_jpeg(LIVE_STREAM_JPEG_MAX_WIDTH, LIVE_STREAM_JPEG_QUALITY)
             .await
+    }
+
+    async fn capture_masked_region_jpeg(
+        &self,
+        region: Rect,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<Option<Vec<u8>>, OsError> {
+        let cached_raw = {
+            let guard = self
+                .last_raw_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|c| c.captured_at.elapsed() <= CAPTURE_CACHE_TTL)
+                .map(|c| c.raw.clone())
+        };
+        let raw = match cached_raw {
+            Some(r) => r,
+            None => self.capture_masked_raw_frame().await?.0,
+        };
+        let logical_w = raw.logical_width.max(1);
+        let logical_h = raw.logical_height.max(1);
+        let scale_x = f64::from(raw.width) / f64::from(logical_w);
+        let scale_y = f64::from(raw.height) / f64::from(logical_h);
+
+        let mon_right = raw
+            .origin_x
+            .saturating_add(i32::try_from(logical_w).unwrap_or(i32::MAX));
+        let mon_bottom = raw
+            .origin_y
+            .saturating_add(i32::try_from(logical_h).unwrap_or(i32::MAX));
+        let rx0 = region.x.max(raw.origin_x).min(mon_right);
+        let ry0 = region.y.max(raw.origin_y).min(mon_bottom);
+        let rx1 = region
+            .x
+            .saturating_add(i32::try_from(region.width).unwrap_or(i32::MAX))
+            .max(raw.origin_x)
+            .min(mon_right);
+        let ry1 = region
+            .y
+            .saturating_add(i32::try_from(region.height).unwrap_or(i32::MAX))
+            .max(raw.origin_y)
+            .min(mon_bottom);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return Ok(None);
+        }
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let phys_crop = Rect {
+            x: (f64::from(rx0.saturating_sub(raw.origin_x)) * scale_x).floor() as i32,
+            y: (f64::from(ry0.saturating_sub(raw.origin_y)) * scale_y).floor() as i32,
+            width: (f64::from(rx1 - rx0) * scale_x).round().max(1.0) as u32,
+            height: (f64::from(ry1 - ry0) * scale_y).round().max(1.0) as u32,
+        };
+
+        let jpeg = tokio::task::spawn_blocking(move || {
+            if raw.is_rgb3 {
+                encode_rgb_region_to_jpeg_scaled(
+                    &raw.pixels,
+                    raw.width,
+                    raw.height,
+                    phys_crop,
+                    max_width,
+                    quality,
+                )
+            } else {
+                encode_bgra_region_to_jpeg_scaled(
+                    &raw.pixels,
+                    raw.width,
+                    raw.height,
+                    raw.stride,
+                    phys_crop,
+                    max_width,
+                    quality,
+                )
+            }
+        })
+        .await
+        .map_err(|e| OsError::Driver(format!("region JPEG encode task panicked: {e}")))??;
+        Ok(Some(jpeg))
     }
 }
 

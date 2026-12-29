@@ -1049,7 +1049,28 @@ fn gemini_live_non_blocking_thinking_budget_fast_vad_and_scheduling_payload() {
     );
     assert_eq!(
         setup.pointer("/setup/realtimeInputConfig/automaticActivityDetection/silenceDurationMs"),
-        Some(&json!(350))
+        Some(&json!(280))
+    );
+    assert_eq!(
+        setup.pointer("/setup/realtimeInputConfig/automaticActivityDetection/prefixPaddingMs"),
+        Some(&json!(120))
+    );
+    assert_eq!(
+        setup.pointer("/setup/contextWindowCompression/slidingWindow"),
+        Some(&json!({}))
+    );
+
+    // Gemini 4 Live uses `thinkingLevel: "MINIMAL"` instead of `thinkingBudget` (preventing 1007).
+    let g4_setup = GeminiLiveConfig::new("wss://example.test/ws", "models/gemini-4-live")
+        .with_thinking_budget(Some(0))
+        .build_setup_payload();
+    assert_eq!(
+        g4_setup.pointer("/setup/generationConfig/thinkingConfig/thinkingLevel"),
+        Some(&json!("MINIMAL"))
+    );
+    assert_eq!(
+        g4_setup.pointer("/setup/generationConfig/thinkingConfig/thinkingBudget"),
+        None
     );
     assert_eq!(
         setup.pointer(

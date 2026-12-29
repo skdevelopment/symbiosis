@@ -457,7 +457,7 @@ export function createDefaultGrounderStatus(): GrounderStatusResponse {
       local_url: "http://127.0.0.1:8090",
       local_model: "Dexter-1-0.8B",
       cloud_fallback: "gemini_computer_use",
-      gemini_model: "gemini-3.5-flash-lite",
+      gemini_model: "gemini-3.5-flash",
       openai_model: "gpt-4.1-mini",
       claude_model: "claude-sonnet-4-6",
       openrouter_model: "bytedance/ui-tars-1.5-7b",

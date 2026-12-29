@@ -664,69 +664,45 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
 
         // Security invariant: ONLY redacted masked JPEGs (password boxes blacked out +4px) may
         // EVER be sent to a local or cloud grounder!
-        let masked_jpeg = match obs.masked_jpeg.as_ref() {
-            Some(bytes) if !bytes.is_empty() => bytes.clone(),
-            _ => self
-                .driver
-                .capture_masked_jpeg()
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-        };
-
-        let (img_w, img_h) = extract_jpeg_dimensions(&masked_jpeg)
-            .unwrap_or((obs.screen_width.max(1), obs.screen_height.max(1)));
         let a11y_hints: Vec<A11yHint> = obs.controls.iter().map(A11yHint::from).collect();
-        let req = GuiGroundingRequest {
+
+        // Fast Tier-A A11y check first (<5ms, $0) before doing any JPEG crop/encode or cloud call.
+        let a11y_only_req = GuiGroundingRequest {
             target_description: trimmed,
-            jpeg_frame: &masked_jpeg,
-            image_width: img_w,
-            image_height: img_h,
+            jpeg_frame: &[],
+            image_width: obs.screen_width.max(1),
+            image_height: obs.screen_height.max(1),
             monitor_origin_x: obs.monitor_bounds.x,
             monitor_origin_y: obs.monitor_bounds.y,
             monitor_width: obs.monitor_bounds.width.max(1),
             monitor_height: obs.monitor_bounds.height.max(1),
             a11y_candidates: &a11y_hints,
         };
-
-        let mut res = if let Some(grounder) = self.current_grounder() {
-            match grounder.ground(&req).await {
-                Ok(r) => r,
-                Err(GrounderError::PasswordTargetForbidden(lbl)) => {
-                    let msg = format!("grounder refused password control '{lbl}'");
-                    self.runtime.log_session(
-                        "WARN",
-                        "grounder.error",
-                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
-                    );
-                    return Err(ToolTranslationError::SecurityBlocked(msg));
-                }
-                Err(GrounderError::NegationMismatch { target, matched }) => {
-                    let msg = format!(
-                        "negation guard refused grounding '{target}' onto opposite control '{matched}'"
-                    );
-                    self.runtime.log_session(
-                        "WARN",
-                        "grounder.error",
-                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
-                    );
-                    return Err(ToolTranslationError::SecurityBlocked(msg));
-                }
-                Err(err) => {
-                    let msg = format!("GUI grounder could not locate '{trimmed}': {err}");
-                    self.runtime.log_session(
-                        "WARN",
-                        "grounder.error",
-                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
-                    );
-                    return Err(ToolTranslationError::InvalidArgs(msg));
-                }
+        let mut used_window_crop = false;
+        let mut res = match match_a11y_target(&a11y_only_req) {
+            Ok(Some(hit)) => hit,
+            Err(GrounderError::PasswordTargetForbidden(lbl)) => {
+                let msg = format!("grounder refused password control '{lbl}'");
+                self.runtime.log_session(
+                    "WARN",
+                    "grounder.error",
+                    &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                );
+                return Err(ToolTranslationError::SecurityBlocked(msg));
             }
-        } else {
-            match match_a11y_target(&req) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
+            Err(GrounderError::NegationMismatch { target, matched }) => {
+                let msg = format!(
+                    "negation guard refused grounding '{target}' onto opposite control '{matched}'"
+                );
+                self.runtime.log_session(
+                    "WARN",
+                    "grounder.error",
+                    &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                );
+                return Err(ToolTranslationError::SecurityBlocked(msg));
+            }
+            Ok(None) | Err(_) => {
+                let Some(grounder) = self.current_grounder() else {
                     let msg = format!(
                         "no GUI grounder configured and no exact A11y match for '{trimmed}'"
                     );
@@ -736,35 +712,139 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                         &format!("target=\"{trimmed}\" reason=\"{msg}\""),
                     );
                     return Err(ToolTranslationError::InvalidArgs(msg));
+                };
+
+                // Window-cropped grounding: when the target names a visible window on a multi-window
+                // or ultrawide monitor (e.g. "Write button in Thunderbird" on 3440x1440 DP-1),
+                // crop the cached masked frame to that window's exact bounds so controls are 2x-4x
+                // larger and aspect-undistorted, then map normalized coords cleanly back to global px!
+                let mut cropped_res: Option<GuiGroundingResult> = None;
+                if let Some(win_rect) = select_target_window_crop(trimmed, obs)
+                    && let Ok(Some(crop_jpeg)) = self
+                        .driver
+                        .capture_masked_region_jpeg(win_rect, 1280, 80)
+                        .await
+                    && !crop_jpeg.is_empty()
+                {
+                    let (cw, ch) = extract_jpeg_dimensions(&crop_jpeg)
+                        .unwrap_or((win_rect.width.max(1), win_rect.height.max(1)));
+                    let crop_hints: Vec<A11yHint> = a11y_hints
+                        .iter()
+                        .filter(|h| rect_contains_point(win_rect, h.bounds.center()))
+                        .cloned()
+                        .collect();
+                    let crop_req = GuiGroundingRequest {
+                        target_description: trimmed,
+                        jpeg_frame: &crop_jpeg,
+                        image_width: cw,
+                        image_height: ch,
+                        monitor_origin_x: win_rect.x,
+                        monitor_origin_y: win_rect.y,
+                        monitor_width: win_rect.width.max(1),
+                        monitor_height: win_rect.height.max(1),
+                        a11y_candidates: &crop_hints,
+                    };
+                    match grounder.ground(&crop_req).await {
+                        Ok(mut r) => {
+                            let (norm_x, norm_y) = desktop_pixel_to_normalized(
+                                Point { x: r.x, y: r.y },
+                                obs.monitor_bounds,
+                            );
+                            r.normalized_x = u16::try_from(norm_x.clamp(0, 1000)).unwrap_or(0);
+                            r.normalized_y = u16::try_from(norm_y.clamp(0, 1000)).unwrap_or(0);
+                            used_window_crop = true;
+                            cropped_res = Some(r);
+                        }
+                        Err(GrounderError::PasswordTargetForbidden(lbl)) => {
+                            let msg = format!("grounder refused password control '{lbl}'");
+                            self.runtime.log_session(
+                                "WARN",
+                                "grounder.error",
+                                &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                            );
+                            return Err(ToolTranslationError::SecurityBlocked(msg));
+                        }
+                        Err(GrounderError::NegationMismatch { target, matched }) => {
+                            let msg = format!(
+                                "negation guard refused grounding '{target}' onto opposite control '{matched}'"
+                            );
+                            self.runtime.log_session(
+                                "WARN",
+                                "grounder.error",
+                                &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                            );
+                            return Err(ToolTranslationError::SecurityBlocked(msg));
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                target = trimmed,
+                                error = %err,
+                                "window-cropped grounding fell back to full monitor"
+                            );
+                        }
+                    }
                 }
-                Err(GrounderError::PasswordTargetForbidden(lbl)) => {
-                    let msg = format!("grounder refused password control '{lbl}'");
-                    self.runtime.log_session(
-                        "WARN",
-                        "grounder.error",
-                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
-                    );
-                    return Err(ToolTranslationError::SecurityBlocked(msg));
-                }
-                Err(GrounderError::NegationMismatch { target, matched }) => {
-                    let msg = format!(
-                        "negation guard refused grounding '{target}' onto opposite control '{matched}'"
-                    );
-                    self.runtime.log_session(
-                        "WARN",
-                        "grounder.error",
-                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
-                    );
-                    return Err(ToolTranslationError::SecurityBlocked(msg));
-                }
-                Err(err) => {
-                    let msg = format!("A11y grounding failed for '{trimmed}': {err}");
-                    self.runtime.log_session(
-                        "WARN",
-                        "grounder.error",
-                        &format!("target=\"{trimmed}\" reason=\"{msg}\""),
-                    );
-                    return Err(ToolTranslationError::InvalidArgs(msg));
+
+                if let Some(hit) = cropped_res {
+                    hit
+                } else {
+                    let masked_jpeg = match obs.masked_jpeg.as_ref() {
+                        Some(bytes) if !bytes.is_empty() => bytes.clone(),
+                        _ => self
+                            .driver
+                            .capture_masked_jpeg()
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                    };
+
+                    let (img_w, img_h) = extract_jpeg_dimensions(&masked_jpeg)
+                        .unwrap_or((obs.screen_width.max(1), obs.screen_height.max(1)));
+                    let req = GuiGroundingRequest {
+                        target_description: trimmed,
+                        jpeg_frame: &masked_jpeg,
+                        image_width: img_w,
+                        image_height: img_h,
+                        monitor_origin_x: obs.monitor_bounds.x,
+                        monitor_origin_y: obs.monitor_bounds.y,
+                        monitor_width: obs.monitor_bounds.width.max(1),
+                        monitor_height: obs.monitor_bounds.height.max(1),
+                        a11y_candidates: &a11y_hints,
+                    };
+
+                    match grounder.ground(&req).await {
+                        Ok(r) => r,
+                        Err(GrounderError::PasswordTargetForbidden(lbl)) => {
+                            let msg = format!("grounder refused password control '{lbl}'");
+                            self.runtime.log_session(
+                                "WARN",
+                                "grounder.error",
+                                &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                            );
+                            return Err(ToolTranslationError::SecurityBlocked(msg));
+                        }
+                        Err(GrounderError::NegationMismatch { target, matched }) => {
+                            let msg = format!(
+                                "negation guard refused grounding '{target}' onto opposite control '{matched}'"
+                            );
+                            self.runtime.log_session(
+                                "WARN",
+                                "grounder.error",
+                                &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                            );
+                            return Err(ToolTranslationError::SecurityBlocked(msg));
+                        }
+                        Err(err) => {
+                            let msg = format!("GUI grounder could not locate '{trimmed}': {err}");
+                            self.runtime.log_session(
+                                "WARN",
+                                "grounder.error",
+                                &format!("target=\"{trimmed}\" reason=\"{msg}\""),
+                            );
+                            return Err(ToolTranslationError::InvalidArgs(msg));
+                        }
+                    }
                 }
             }
         };
@@ -854,8 +934,9 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             "INFO",
             "grounder",
             &format!(
-                "[grounder] backend={} target=\"{}\" px=({}, {}) norm=({}, {}) latency_ms={:.0}",
+                "[grounder] backend={} cropped={} target=\"{}\" px=({}, {}) norm=({}, {}) latency_ms={:.0}",
                 res.backend,
+                used_window_crop,
                 trimmed,
                 res.x,
                 res.y,
@@ -3583,6 +3664,99 @@ fn parse_int_arg(args: &Value, key: &str) -> Option<i32> {
             v.as_f64().map(|f| f.round() as i32)
         })
     })
+}
+
+/// Selects a visible window bounding rectangle on the captured monitor to crop for
+/// high-precision GUI grounding when `target` explicitly references that window (e.g.
+/// `"Write button in Thunderbird"` or `"Symbiosis agent in Orca left sidebar"`).
+///
+/// Skips tiny/fullscreen windows and global desktop-bar targets so only genuine sub-monitor
+/// window crops are returned.
+pub fn select_target_window_crop(target: &str, obs: &DesktopObservationSnapshot) -> Option<Rect> {
+    let lower = target.to_ascii_lowercase();
+    if [
+        "taskbar",
+        "top bar",
+        "status bar",
+        "dock",
+        "desktop",
+        "system tray",
+        "waybar",
+        "workspace",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return None;
+    }
+
+    let target_tokens: Vec<String> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.len() >= 3)
+        .map(str::to_owned)
+        .collect();
+    if target_tokens.is_empty() {
+        return None;
+    }
+
+    let mon = obs.monitor_bounds;
+    let mon_w = mon.width.max(1);
+    let mon_h = mon.height.max(1);
+    let mut best: Option<(u8, Rect)> = None;
+
+    for win in &obs.frame.visible_windows {
+        let b = win.bounds;
+        if b.width < 200 || b.height < 150 {
+            continue;
+        }
+        // No benefit cropping a window that already fills >92% of both monitor axes.
+        if u64::from(b.width) * 100 >= u64::from(mon_w) * 92
+            && u64::from(b.height) * 100 >= u64::from(mon_h) * 92
+        {
+            continue;
+        }
+        // Must overlap the captured monitor.
+        let center = b.center();
+        if !rect_contains_point(mon, center) {
+            continue;
+        }
+
+        let app_lower = win.app_name.to_ascii_lowercase();
+        let app_tail = app_lower.rsplit('.').next().unwrap_or(&app_lower);
+        let app_parts: Vec<&str> = app_tail
+            .split(['-', '_', ' '])
+            .filter(|s| s.len() >= 3 && !matches!(*s, "ide" | "app" | "browser" | "org" | "com"))
+            .collect();
+
+        let app_match = target_tokens.iter().any(|tok| {
+            tok == &app_lower
+                || tok == app_tail
+                || app_parts.iter().any(|p| p == tok)
+                || (tok.len() >= 4 && app_tail.contains(tok.as_str()))
+        });
+        let title_lower = win.title.to_ascii_lowercase();
+        let title_match = !app_match
+            && target_tokens.iter().any(|tok| {
+                tok.len() >= 5
+                    && title_lower
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|wt| wt == tok)
+            });
+
+        if app_match || title_match {
+            let rank = match (app_match, win.focused) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            };
+            if best.is_none_or(|(r, _)| rank < r) {
+                best = Some((rank, b));
+            }
+        }
+    }
+
+    best.map(|(_, rect)| rect)
 }
 
 fn rect_contains_point(rect: Rect, pt: Point) -> bool {

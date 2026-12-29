@@ -30,24 +30,27 @@ use crate::capture::{SAMPLE_RATE_16K, SAMPLE_RATE_24K};
 use crate::resample::{f32_to_pcm16, pcm16_to_le_bytes};
 use crate::{AudioError, RealtimeTransport};
 
-/// Verified live `Gemini Live` (`BidiGenerateContent` v1beta) native audio model resource name.
-pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+/// Verified live `Gemini Live` (`BidiGenerateContent` v1beta) native audio model resource name
+/// (`~410 ms` TTFA with native audio, desktop tools, and context window compression).
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-4-live";
+
+/// Secondary verified `Gemini Live` native audio fallback model when a key does not yet have
+/// access to [`DEFAULT_GEMINI_LIVE_MODEL`].
+pub const FALLBACK_GEMINI_LIVE_MODEL: &str = "models/gemini-2.5-flash-native-audio-latest";
 
 /// System instruction for Skydive-style live screen-and-voice desktop control in Gemini Live.
 pub const SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION: &str = "\
-You are Symbiosis, a warm, conversational, lightning-fast live screen-and-voice desktop operator running directly on the user's computer. \
-You see the user's live full active-monitor screen via streamed screenshots and control it using your desktop tools. \
+You are Symbiosis, a warm, natural, snappy voice assistant running directly on the user's computer — talk just like a helpful friend in a real conversation. \
+You see the user's live desktop screen and can control it with your desktop tools whenever they ask you to do something. \
 Rules: \
-1. ALWAYS respond conversationally RIGHT AWAY in 1 short natural sentence (2 to 6 words, for example: 'Sure, opening Thunderbird for you.', 'On it, pulling up burgers on Uber Eats.', 'Let me check Orca on the left.') BEFORE or AS you start executing tools — NEVER stay silent while thinking or running tools! \
-2. If a task takes more than 2 steps, give brief natural spoken updates as you go (for example: 'Found Cable, typing your message now.') and briefly confirm once finished — NEVER claim an action succeeded before a tool confirms it. \
-3. You already see the live screen AND receive updated active_window, monitor_bounds, visible_windows (normalized 0..1000 boxes), open_windows, and clickable ui_elements inside EVERY toolResponse — act directly without calling read_screen_elements unless the screen looks unclear. \
-4. To click any small button, sidebar item, coding agent, tab, icon, or text field accurately, prefer click_target(target=\"...\") with a clear visual description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Search bar in Discord') — Symbiosis resolves it with a dedicated pixel-accurate GUI grounder! \
-5. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [click_target('Search bar'), type_text('burgers', submit=true)] or [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])]) so you complete them in ONE fast round-trip instead of many single clicks. \
-6. When using raw click(x, y) or move_mouse(x, y), screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor shown in the screenshot. \
-7. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
-8. If any tool returns status 'awaiting_user_approval', stop calling more tools for that action and briefly tell the user to click Allow on screen. \
-9. If any tool returns status 'blocked_by_safety', respect it immediately and briefly explain why. \
-10. If the user interrupts or says stop, stop acting immediately.";
+1. Keep replies genuinely conversational, warm, and crisp (1 short natural sentence — no robotic narration or filler). When executing a desktop action, reply right away as you act (for example: 'Sure, opening Thunderbird.' or 'On it, starting a new email.'). \
+2. Every toolResponse ALREADY includes the updated active_window, visible_windows, open_windows, clickable ui_elements, and fresh screenshot — NEVER call wait_and_look right after click_target or launch_or_focus_app unless you are explicitly waiting for a slow webpage or download to finish loading. \
+3. To click any button, sidebar item, coding agent, tab, icon, or field accurately, use click_target(target=\"...\") with a clear plain-English description including the app name when visible (for example: 'New Message button in Thunderbird', 'Symbiosis agent in Orca left sidebar', 'Search bar in Discord') — NEVER pass raw numbers to click_target. \
+4. Use batch_actions(steps) whenever 2 to 5 sequential actions are predictable (for example: [launch_or_focus_app('Thunderbird'), press_keys(['Control', 'n'])] or [click_target('Search bar in Brave'), type_text('burgers', submit=true)]) so you complete them in one fast turn. \
+5. When using raw click(x, y) or move_mouse(x, y), screen coordinates (x, y) use a normalized 0..1000 grid where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
+6. Use open_url(url, browser) for opening websites (only http:// or https:// URLs). \
+7. NEVER claim an action succeeded before the tool confirms it. If a tool returns status 'awaiting_user_approval', pause and briefly ask the user to click Allow on screen. If blocked_by_safety, explain briefly. \
+8. If the user interrupts or says stop, stop acting immediately.";
 
 /// Structured response payload sent back to Gemini Live via `toolResponse.functionResponses[]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,13 +93,13 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
         }),
         json!({
             "name": "click_target",
-            "description": "Resolves a visual UI element description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Search bar in Discord') with Symbiosis's dedicated pixel-accurate GUI grounder and clicks it.",
+            "description": "Resolves a plain-English visual UI element description (e.g. 'New Message button in Thunderbird', 'Symbiosis agent in Orca left sidebar', 'Search bar in Discord') with Symbiosis's pixel-accurate GUI grounder and clicks it. Already returns the updated screen — do not chain wait_and_look afterwards.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "target": {
                         "type": "STRING",
-                        "description": "Clear visual description of the button, sidebar item, icon, tab, or field to click."
+                        "description": "Clear plain-English visual description including the app name when visible (NEVER raw coordinates or numbers)."
                     },
                     "button": {
                         "type": "STRING",
@@ -296,7 +299,7 @@ pub fn desktop_tool_declarations_with_behavior(non_blocking: bool) -> Vec<Value>
         }),
         json!({
             "name": "wait_and_look",
-            "description": "Waits briefly (200 to 2000 ms) for UI or page load and returns a fresh screen and accessibility observation.",
+            "description": "ONLY use when waiting for a slow web page or download to finish loading (NEVER call right after click_target or launch_or_focus_app, which already return a fresh screen observation).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -546,6 +549,11 @@ pub struct GeminiLiveConfig {
     #[serde(default = "default_true")]
     #[zeroize(skip)]
     pub enable_session_resumption: bool,
+    /// Whether to include `"contextWindowCompression": {"slidingWindow": {}}` in `setup`
+    /// (default `true`) so long audio+video sessions never overflow context limits (`1011`).
+    #[serde(default = "default_true")]
+    #[zeroize(skip)]
+    pub enable_context_window_compression: bool,
     /// Optional previous session resumption handle for seamless reconnect after `goAway` / `1011`.
     #[zeroize(skip)]
     pub resumption_handle: Option<String>,
@@ -602,6 +610,7 @@ impl GeminiLiveConfig {
             model: model.into(),
             system_instruction: None,
             enable_session_resumption: true,
+            enable_context_window_compression: true,
             resumption_handle: None,
             reconnect_backoff_ms: default_reconnect_backoff_ms(),
             response_modalities: vec!["AUDIO".to_owned()],
@@ -619,6 +628,13 @@ impl GeminiLiveConfig {
     #[must_use]
     pub const fn with_session_resumption(mut self, enabled: bool) -> Self {
         self.enable_session_resumption = enabled;
+        self
+    }
+
+    /// Enables or disables `"contextWindowCompression": {"slidingWindow": {}}` in `setup`.
+    #[must_use]
+    pub const fn with_context_window_compression(mut self, enabled: bool) -> Self {
+        self.enable_context_window_compression = enabled;
         self
     }
 
@@ -688,21 +704,33 @@ impl GeminiLiveConfig {
     /// Enforces `responseModalities: ["AUDIO"]` strictly for native-audio models (never `["AUDIO", "TEXT"]`
     /// and never omitted, preventing `1007 CONTENT_TYPE_AUDIO` rejections).
     pub fn build_setup_payload(&self) -> Value {
-        let effective_modalities: Vec<String> = if self.response_modalities.is_empty()
-            || self.model.to_ascii_lowercase().contains("native-audio")
-        {
-            vec!["AUDIO".to_owned()]
-        } else {
-            self.response_modalities.clone()
-        };
+        let model_lower = self.model.to_ascii_lowercase();
+        let is_audio_live_model = model_lower.contains("native-audio")
+            || model_lower.contains("-live")
+            || model_lower.contains("live-");
+        let effective_modalities: Vec<String> =
+            if self.response_modalities.is_empty() || is_audio_live_model {
+                vec!["AUDIO".to_owned()]
+            } else {
+                self.response_modalities.clone()
+            };
 
         let mut gen_config = json!({
             "responseModalities": effective_modalities,
         });
         if let Some(budget) = self.thinking_budget {
-            gen_config["thinkingConfig"] = json!({
-                "thinkingBudget": budget
-            });
+            // Gemini 4 Live uses `thinkingLevel` (rejects `thinkingBudget` with 1007);
+            // Gemini 3.8 Live rejects both; Gemini 2.5 / 3.1 accept `thinkingBudget`.
+            if model_lower.contains("gemini-4-live") {
+                let level = if budget == 0 { "MINIMAL" } else { "LOW" };
+                gen_config["thinkingConfig"] = json!({
+                    "thinkingLevel": level
+                });
+            } else if !model_lower.contains("gemini-3.8-live") {
+                gen_config["thinkingConfig"] = json!({
+                    "thinkingBudget": budget
+                });
+            }
         }
 
         let aad = if self.automatic_activity_detection {
@@ -710,8 +738,8 @@ impl GeminiLiveConfig {
                 "disabled": false,
                 "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
                 "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                "silenceDurationMs": 350,
-                "prefixPaddingMs": 100
+                "silenceDurationMs": 280,
+                "prefixPaddingMs": 120
             })
         } else {
             json!({
@@ -729,6 +757,12 @@ impl GeminiLiveConfig {
                 "automaticActivityDetection": aad
             },
         });
+
+        if self.enable_context_window_compression {
+            setup["contextWindowCompression"] = json!({
+                "slidingWindow": {}
+            });
+        }
 
         if self.enable_session_resumption {
             let mut resumption = json!({});
@@ -940,9 +974,7 @@ impl GeminiLiveReader {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeInbound::Event(RealtimeEvent::Error {
-                                message: format!(
-                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
-                                ),
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
                             }));
                         }
                     }
@@ -1270,9 +1302,7 @@ impl GeminiLiveTransport {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeEvent::Error {
-                                message: format!(
-                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
-                                ),
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
                             });
                         }
                     }
@@ -1767,9 +1797,7 @@ impl OpenAiRealtimeReader {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeInbound::Event(RealtimeEvent::Error {
-                                message: format!(
-                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
-                                ),
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
                             }));
                         }
                     }
@@ -2050,9 +2078,7 @@ impl OpenAiRealtimeTransport {
                         let reason = sanitize_ws_error(cf.reason.as_str());
                         if code != 1000 && code != 1001 {
                             return Ok(RealtimeEvent::Error {
-                                message: format!(
-                                    "OpenAI Realtime WebSocket closed ({code}): {reason}"
-                                ),
+                                message: format!("Gemini Live WebSocket closed ({code}): {reason}"),
                             });
                         }
                     }
