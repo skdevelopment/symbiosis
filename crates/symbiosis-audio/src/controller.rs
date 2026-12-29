@@ -65,10 +65,48 @@ pub enum VoiceControllerState {
     Error,
 }
 
+/// Current microphone upload gate state reported by [`LiveVoiceController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicGateState {
+    /// Raw live microphone audio is flowing freely to STT / cloud Live transport.
+    Open,
+    /// Speaker output / echo tail is active; echo guard is actively filtering mic audio.
+    PlaybackEchoGuard,
+    /// Outbound `realtimeInput` is temporarily paused while a Gemini Live `toolCall` executes.
+    RealtimeInputPaused,
+}
+
+impl MicGateState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::PlaybackEchoGuard => "playback_echo_guard",
+            Self::RealtimeInputPaused => "realtime_input_paused",
+        }
+    }
+}
+
+/// Per-frame mic gate & RMS summary returned by [`LiveVoiceController::process_frame_with_telemetry`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameProcessTelemetry {
+    pub gate_state: MicGateState,
+    pub sent_to_cloud: bool,
+    pub gated: bool,
+    pub raw_rms: f32,
+}
+
 /// Typed voice pipeline events broadcast to the desktop UI, Floating Dynamic Island, and broker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceEvent {
+    /// Cloud full-duplex Live session connected and acknowledged `setupComplete`.
+    SessionOpened {
+        model: String,
+        non_blocking: bool,
+        vad_mode: String,
+        thinking_budget: Option<u32>,
+    },
     /// 16-bar smoothed spectrum & loudness emitted every `40 ms` for the Dynamic Island.
     Waveform {
         bars: [f32; WAVEFORM_BAR_COUNT],
@@ -98,6 +136,8 @@ pub enum VoiceEvent {
     EmergencyStopTriggered { source: String },
     /// Assistant output audio delta streamed from a cloud full-duplex Live WebSocket.
     AssistantAudioDelta { pcm16_le: Vec<u8>, sample_rate: u32 },
+    /// Assistant finished generating model output for the current turn.
+    AssistantGenerationComplete,
     /// Assistant finished streaming audio for the current turn (drain cleanly to EOF, NEVER kill!).
     AssistantTurnComplete,
     /// Native desktop tool call emitted by a multimodal cloud Live transport (e.g. Gemini Live).
@@ -115,6 +155,8 @@ pub enum VoiceEvent {
         reason: String,
         last_outbound: String,
     },
+    /// WebSocket / tool-pause liveness watchdog triggered automatic session recovery.
+    WatchdogRecovery { reason: String },
     /// Automatic background reconnection attempt for a transient Gemini Live disconnect
     /// (`goAway`, `1011`, `1006`, `1012`, `1013`, EOF, or mid-session `1007 CONTENT_TYPE_AUDIO`).
     Reconnecting {
@@ -173,7 +215,7 @@ impl Default for LiveVoiceConfig {
             aec: AecConfig::default(),
             triple_clap: TripleClapConfig::default(),
             barge_in_min_words: 2,
-            broadcast_capacity: 256,
+            broadcast_capacity: 2_048,
             waveform_interval_ms: DEFAULT_WAVEFORM_INTERVAL_MS,
             enable_aec: true,
             local_whisper: None,
@@ -599,6 +641,16 @@ impl LiveVoiceController {
                 self.config.gemini_live = Some(cfg.clone());
                 self.gemini_non_blocking_active
                     .store(cfg.non_blocking_tools, Ordering::Release);
+                self.emit(VoiceEvent::SessionOpened {
+                    model: cfg.model.clone(),
+                    non_blocking: cfg.non_blocking_tools,
+                    vad_mode: if cfg.automatic_activity_detection {
+                        "server_aad".to_owned()
+                    } else {
+                        "manual_vad".to_owned()
+                    },
+                    thinking_budget: cfg.thinking_budget,
+                });
                 self.active_cloud = Some(self.spawn_gemini_pump(transport, cfg));
                 self.mode = VoiceMode::GeminiLive;
                 if emit_mode_event {
@@ -800,11 +852,31 @@ impl LiveVoiceController {
         speaker_ref: Option<&[f32]>,
         playback_active: bool,
     ) -> Result<(), AudioError> {
+        self.process_frame_with_telemetry(frame, speaker_ref, playback_active)
+            .await
+            .map(|_| ())
+    }
+
+    /// Same as [`Self::process_frame_with_playback_state`], returning concise per-frame mic gate
+    /// and RMS telemetry for flight-recorder logging (state transitions + 10 s heartbeats).
+    #[allow(clippy::too_many_lines)]
+    pub async fn process_frame_with_telemetry(
+        &mut self,
+        frame: &Pcm16Frame,
+        speaker_ref: Option<&[f32]>,
+        playback_active: bool,
+    ) -> Result<FrameProcessTelemetry, AudioError> {
         if frame.samples.is_empty() {
-            return Ok(());
+            return Ok(FrameProcessTelemetry {
+                gate_state: MicGateState::Open,
+                sent_to_cloud: false,
+                gated: false,
+                raw_rms: 0.0,
+            });
         }
 
         let raw_pcm = frame.to_f32();
+        let raw_rms = frame_rms_f32(&raw_pcm);
 
         // 1. Out-of-band triple-clap emergency stop runs on RAW 10 ms sub-frames AHEAD of VAD & STT.
         if let Some(stop_ev) = self
@@ -823,10 +895,16 @@ impl LiveVoiceController {
                 ),
             });
             self.transition_state(VoiceControllerState::Idle);
-            return Ok(());
+            return Ok(FrameProcessTelemetry {
+                gate_state: MicGateState::Open,
+                sent_to_cloud: false,
+                gated: true,
+                raw_rms,
+            });
         }
 
         // 2. Playback-aware acoustic echo cancellation & residual echo guard.
+        let mut echo_gated = false;
         let clean_pcm = if !playback_active {
             // Speaker + DAC/room echo tail is completely silent -> 100% raw unclipped mic!
             self.echo_barge_streak = 0;
@@ -836,7 +914,7 @@ impl LiveVoiceController {
             // PipeWire WebRTC AEC3 already cancelled speaker echo (-35 to -48 dB). Guard ONLY
             // against faint residual echo / initial ~100ms convergence transient (~-47 dBFS)
             // while allowing real near-field human speech (~-24 to -10 dBFS) to barge in cleanly.
-            let rms = frame_rms_f32(&raw_pcm);
+            let rms = raw_rms;
             if rms >= 0.040 {
                 self.echo_barge_streak = self.echo_barge_streak.saturating_add(1);
                 if self.echo_barge_streak >= 3 {
@@ -849,6 +927,7 @@ impl LiveVoiceController {
             if self.echo_barge_hangover > 0 {
                 raw_pcm
             } else {
+                echo_gated = true;
                 vec![0.0_f32; raw_pcm.len()]
             }
         } else {
@@ -863,7 +942,6 @@ impl LiveVoiceController {
                 _ => raw_pcm.clone(),
             };
             let cand_rms = frame_rms_f32(&candidate);
-            let raw_rms = frame_rms_f32(&raw_pcm);
             let aec_tel = self.aec.telemetry();
             let linear_barge = speaker_ref.is_some_and(|r| !r.is_empty())
                 && aec_tel.erle_db >= 6.0
@@ -882,6 +960,7 @@ impl LiveVoiceController {
             if self.echo_barge_hangover > 0 {
                 candidate
             } else {
+                echo_gated = true;
                 vec![0.0_f32; raw_pcm.len()]
             }
         };
@@ -908,22 +987,39 @@ impl LiveVoiceController {
             });
         }
 
+        let paused_for_tool = self.tool_call_paused.load(Ordering::Acquire);
+        let gate_state = if paused_for_tool {
+            MicGateState::RealtimeInputPaused
+        } else if echo_gated {
+            MicGateState::PlaybackEchoGuard
+        } else {
+            MicGateState::Open
+        };
+
         // 5. Mode-specific voice pipeline dispatch.
-        match self.mode {
+        let sent_to_cloud = match self.mode {
             VoiceMode::LocalWhisper | VoiceMode::HybridLocal => {
                 self.handle_local_whisper_frame(frame, &clean_pcm, vad_decision.event)
                     .await?;
+                false
             }
             VoiceMode::GeminiLive => {
                 self.handle_gemini_live_frame(&clean_pcm, vad_decision.event.as_ref());
+                !paused_for_tool && self.has_active_cloud_transport()
             }
             VoiceMode::OpenAiRealtime => {
                 self.handle_openai_realtime_frame(&clean_pcm, vad_decision.event.as_ref());
+                self.has_active_cloud_transport()
             }
-            VoiceMode::Disabled | VoiceMode::FullDuplexCloud => {}
-        }
+            VoiceMode::Disabled | VoiceMode::FullDuplexCloud => false,
+        };
 
-        Ok(())
+        Ok(FrameProcessTelemetry {
+            gate_state,
+            sent_to_cloud,
+            gated: paused_for_tool || echo_gated,
+            raw_rms,
+        })
     }
 
     fn max_utterance_samples(&self) -> usize {
@@ -1189,6 +1285,12 @@ impl LiveVoiceController {
             let (mut writer, mut reader) = transport.into_split();
             let mut current_cfg = base_config;
             let mut connected_at = Instant::now();
+            let mut last_inbound_at = Instant::now();
+            let mut awaiting_pong_since: Option<Instant> = None;
+            let mut tool_call_paused_since: Option<Instant> = None;
+            let mut pending_response_since: Option<Instant> = None;
+            let mut watchdog_tick = tokio::time::interval(Duration::from_secs(2));
+            watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut consecutive_retries: u32 = 0;
             let mut consecutive_1011_count: u32 = 0;
             let backoff_schedule: Vec<u64> = if current_cfg.reconnect_backoff_ms.is_empty() {
@@ -1209,6 +1311,9 @@ impl LiveVoiceController {
                         reason: String,
                         last_outbound: String,
                     },
+                    Watchdog {
+                        reason: String,
+                    },
                     CleanStop,
                 }
 
@@ -1219,6 +1324,57 @@ impl LiveVoiceController {
                             tool_call_paused.store(false, Ordering::Release);
                             let _ = writer.close().await;
                             DisconnectTrigger::CleanStop
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ = watchdog_tick.tick() => {
+                        if let Some(since) = tool_call_paused_since
+                            && since.elapsed() >= Duration::from_secs(30)
+                        {
+                            tracing::warn!(
+                                elapsed_ms = since.elapsed().as_millis(),
+                                in_flight = in_flight_tool_ids.len(),
+                                "gemini live tool_call_paused watchdog fired; clearing pause and recovering session"
+                            );
+                            in_flight_tool_ids.clear();
+                            tool_call_paused.store(false, Ordering::Release);
+                            DisconnectTrigger::Watchdog {
+                                reason: "tool_call_pause_timeout_30s".to_owned(),
+                            }
+                        } else if let Some(since) = pending_response_since
+                            && !speaking.load(Ordering::Acquire)
+                            && since.elapsed() >= Duration::from_secs(20)
+                        {
+                            tracing::warn!(
+                                elapsed_ms = since.elapsed().as_millis(),
+                                "gemini live turn response stall watchdog fired; reconnecting"
+                            );
+                            DisconnectTrigger::Watchdog {
+                                reason: "server_response_timeout_20s".to_owned(),
+                            }
+                        } else if let Some(ping_ts) = awaiting_pong_since
+                            && ping_ts.elapsed() >= Duration::from_secs(10)
+                        {
+                            tracing::warn!(
+                                "gemini live WebSocket ping/pong timeout; reconnecting dead socket"
+                            );
+                            DisconnectTrigger::Watchdog {
+                                reason: "ws_ping_pong_timeout_10s".to_owned(),
+                            }
+                        } else if awaiting_pong_since.is_none()
+                            && last_inbound_at.elapsed() >= Duration::from_secs(15)
+                        {
+                            if let Err(err) = writer.send_ping(b"symb".to_vec()).await {
+                                DisconnectTrigger::Fault {
+                                    code: extract_ws_close_code(&err.to_string()),
+                                    reason: format!("Gemini Live ping error: {err}"),
+                                    last_outbound: "ping".to_owned(),
+                                }
+                            } else {
+                                awaiting_pong_since = Some(Instant::now());
+                                continue;
+                            }
                         } else {
                             continue;
                         }
@@ -1237,8 +1393,6 @@ impl LiveVoiceController {
                             | CloudOutbound::ActivityEnd
                                 if paused =>
                             {
-                                // CRITICAL WS 1008/1011 GUARD: never send realtimeInput while a
-                                // toolCall is awaiting toolResponse.
                                 Ok(())
                             }
                             CloudOutbound::Audio(pcm) => writer.send_audio(&pcm).await,
@@ -1249,12 +1403,20 @@ impl LiveVoiceController {
                                 responses,
                                 post_frame_jpeg,
                             } => {
+                                let all_silent = !responses.is_empty()
+                                    && responses
+                                        .iter()
+                                        .all(|r| r.scheduling.as_deref() == Some("SILENT"));
                                 let res = writer.send_tool_response(&responses).await;
                                 for r in &responses {
                                     in_flight_tool_ids.remove(&r.id);
                                 }
                                 if in_flight_tool_ids.is_empty() {
                                     tool_call_paused.store(false, Ordering::Release);
+                                    tool_call_paused_since = None;
+                                    if res.is_ok() && !all_silent {
+                                        pending_response_since = Some(Instant::now());
+                                    }
                                 }
                                 if res.is_ok()
                                     && in_flight_tool_ids.is_empty()
@@ -1289,6 +1451,8 @@ impl LiveVoiceController {
                         }
                     }
                     inbound = reader.next_inbound() => {
+                        last_inbound_at = Instant::now();
+                        awaiting_pong_since = None;
                         match inbound {
                             Ok(RealtimeInbound::Ping(payload)) => {
                                 if let Err(err) = writer.send_pong(payload).await {
@@ -1302,10 +1466,21 @@ impl LiveVoiceController {
                                     continue;
                                 }
                             }
+                            Ok(RealtimeInbound::Pong(_)) => {
+                                continue;
+                            }
                             Ok(RealtimeInbound::Event(ev)) => {
-                                // Update WS 1008/1011 tool-call pause lock BEFORE broadcasting events
-                                // (including any additional ToolCalls already decoded from the same
-                                // multi-call WebSocket frame!).
+                                match &ev {
+                                    RealtimeEvent::AudioDelta { .. }
+                                    | RealtimeEvent::TranscriptDelta { .. }
+                                    | RealtimeEvent::ToolCall { .. }
+                                    | RealtimeEvent::TurnComplete
+                                    | RealtimeEvent::GenerationComplete
+                                    | RealtimeEvent::Interrupted { .. } => {
+                                        pending_response_since = None;
+                                    }
+                                    _ => {}
+                                }
                                 match &ev {
                                     RealtimeEvent::ToolCall { call_id, .. } => {
                                         in_flight_tool_ids.insert(call_id.clone());
@@ -1313,6 +1488,9 @@ impl LiveVoiceController {
                                             in_flight_tool_ids.insert(extra_id);
                                         }
                                         tool_call_paused.store(true, Ordering::Release);
+                                        if tool_call_paused_since.is_none() {
+                                            tool_call_paused_since = Some(Instant::now());
+                                        }
                                     }
                                     RealtimeEvent::ToolCallCancellation { ids } => {
                                         for id in ids {
@@ -1320,10 +1498,11 @@ impl LiveVoiceController {
                                         }
                                         if in_flight_tool_ids.is_empty() {
                                             tool_call_paused.store(false, Ordering::Release);
+                                            tool_call_paused_since = None;
                                         }
                                     }
-                                    RealtimeEvent::TurnComplete => {
-                                        // Any completed turn confirms a healthy session -> reset retries!
+                                    RealtimeEvent::TurnComplete
+                                    | RealtimeEvent::GenerationComplete => {
                                         consecutive_retries = 0;
                                         consecutive_1011_count = 0;
                                     }
@@ -1373,11 +1552,21 @@ impl LiveVoiceController {
 
                 in_flight_tool_ids.clear();
                 tool_call_paused.store(false, Ordering::Release);
+                tool_call_paused_since = None;
+                pending_response_since = None;
+                awaiting_pong_since = None;
                 speaking.store(false, Ordering::Release);
                 let _ = writer.close().await;
 
                 let (is_go_away, mut fault_reason, mut triggers_conservative) = match trigger {
                     DisconnectTrigger::CleanStop => break,
+                    DisconnectTrigger::Watchdog { reason } => {
+                        let _ = events_tx.send(VoiceEvent::WatchdogRecovery {
+                            reason: reason.clone(),
+                        });
+                        let _ = events_tx.send(VoiceEvent::AssistantTurnComplete);
+                        (true, format!("watchdog recovery: {reason}"), false)
+                    }
                     DisconnectTrigger::GoAway { handle, reason } => {
                         if let Some(h) = handle {
                             state.latest_resumption_handle = Some(h);
@@ -1517,6 +1706,20 @@ impl LiveVoiceController {
                             writer = w;
                             reader = r;
                             connected_at = Instant::now();
+                            last_inbound_at = Instant::now();
+                            awaiting_pong_since = None;
+                            tool_call_paused_since = None;
+                            pending_response_since = None;
+                            let _ = events_tx.send(VoiceEvent::SessionOpened {
+                                model: current_cfg.model.clone(),
+                                non_blocking: current_cfg.non_blocking_tools,
+                                vad_mode: if current_cfg.automatic_activity_detection {
+                                    "server_aad".to_owned()
+                                } else {
+                                    "manual_vad".to_owned()
+                                },
+                                thinking_budget: current_cfg.thinking_budget,
+                            });
                             let _ = events_tx
                                 .send(VoiceEvent::StateChanged(VoiceControllerState::Listening));
                             reconnected = true;
@@ -1617,6 +1820,7 @@ impl LiveVoiceController {
                                     break;
                                 }
                             }
+                            Ok(RealtimeInbound::Pong(_)) => {}
                             Ok(RealtimeInbound::Event(ev)) => {
                                 if matches!(
                                     state.handle_event(Ok(ev), &events_tx, &speaking, false),
@@ -1994,6 +2198,9 @@ impl CloudPumpState {
                 let _ = events_tx.send(VoiceEvent::BargeInInterrupt { reason });
                 let _ = events_tx.send(VoiceEvent::AssistantTurnComplete);
                 let _ = events_tx.send(VoiceEvent::StateChanged(VoiceControllerState::Listening));
+            }
+            Ok(RealtimeEvent::GenerationComplete) => {
+                let _ = events_tx.send(VoiceEvent::AssistantGenerationComplete);
             }
             Ok(RealtimeEvent::TurnComplete) => {
                 speaking.store(false, Ordering::Release);

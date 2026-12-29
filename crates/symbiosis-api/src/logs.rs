@@ -141,14 +141,16 @@ impl SessionLogStore {
     }
 }
 
-/// Redacts API keys, Bearer tokens, password values, and control characters from a log line.
+/// Redacts API keys, Bearer tokens, password values, phone/PII digit sequences, and control
+/// characters from a log line while preserving internal call IDs and telemetry metrics.
 pub fn redact_log_message(redactor: &PrivacyRedactor, raw: &str) -> String {
     let stage1 = redactor.redact(raw).redacted_text;
     let stage2 = scrub_bearer_and_kv_secrets(&stage1);
-    let mut single_line = String::with_capacity(stage2.len().min(MAX_LOG_MESSAGE_CHARS));
+    let stage3 = redact_phone_numbers(&stage2);
+    let mut single_line = String::with_capacity(stage3.len().min(MAX_LOG_MESSAGE_CHARS));
     let mut prev_space = false;
     let mut count = 0usize;
-    for ch in stage2.chars() {
+    for ch in stage3.chars() {
         if count >= MAX_LOG_MESSAGE_CHARS {
             single_line.push_str("...");
             break;
@@ -166,6 +168,114 @@ pub fn redact_log_message(redactor: &PrivacyRedactor, raw: &str) -> String {
         }
     }
     single_line.trim().to_owned()
+}
+
+/// Redacts phone numbers and sensitive 8-15 digit numeric PII sequences (e.g. `0420 478 965`,
+/// `0420478965`, `+61 420 478 965`, `(555) 123-4567`) while strictly preserving ISO timestamps
+/// (`2026-12-29T...`), internal IDs (`call_...`, `function-call-...`, `id=...`), and numeric
+/// telemetry fields (`bytes=`, `latency_ms=`, `audio_ms=`, `rate=`, `pid=`, `port=`, `px=`).
+fn redact_phone_numbers(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let starts_candidate = (bytes[i].is_ascii_digit()
+            || (bytes[i] == b'+' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+            || (bytes[i] == b'(' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()))
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+
+        if starts_candidate && !is_preserved_numeric_context(&input[..i], &input[i..]) {
+            let mut j = i;
+            let mut digit_count = 0usize;
+            let mut has_sep = false;
+            let mut last_digit_end = i;
+            let mut prev_was_sep = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b.is_ascii_digit() {
+                    digit_count += 1;
+                    last_digit_end = j + 1;
+                    prev_was_sep = false;
+                    j += 1;
+                } else if j == i && matches!(b, b'+' | b'(') {
+                    j += 1;
+                } else if matches!(b, b' ' | b'-' | b'.' | b')' | b'(')
+                    && digit_count > 0
+                    && !prev_was_sep
+                    && j + 1 < bytes.len()
+                    && (bytes[j + 1].is_ascii_digit()
+                        || (b == b')'
+                            && j + 2 < bytes.len()
+                            && bytes[j + 1] == b' '
+                            && bytes[j + 2].is_ascii_digit()))
+                {
+                    has_sep = true;
+                    prev_was_sep = b != b')';
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let boundary_ok = last_digit_end == bytes.len()
+                || (!bytes[last_digit_end].is_ascii_alphanumeric()
+                    && bytes[last_digit_end] != b'_');
+            let starts_plus_or_paren = matches!(bytes[i], b'+' | b'(');
+            let is_phone_like = boundary_ok
+                && (((9..=15).contains(&digit_count) && !has_sep)
+                    || ((8..=15).contains(&digit_count) && (has_sep || starts_plus_or_paren)));
+            // Avoid redacting ISO dates like `2026-12-29` (exactly 8 digits YYYY-MM-DD).
+            let looks_like_iso_date = digit_count == 8
+                && last_digit_end - i == 10
+                && bytes[i + 4] == b'-'
+                && bytes[i + 7] == b'-';
+            if is_phone_like && !looks_like_iso_date {
+                out.push_str("[REDACTED_PHONE]");
+                i = last_digit_end;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_preserved_numeric_context(prefix: &str, suffix: &str) -> bool {
+    let p_lower = prefix.to_ascii_lowercase();
+    for marker in [
+        "call_",
+        "call-",
+        "function-call-",
+        "function_call_",
+        "tool-call-",
+        "tool_call_",
+        "id=",
+        "bytes=",
+        "latency_ms=",
+        "audio_ms=",
+        "wall_ms=",
+        "drain_ms=",
+        "duration_ms=",
+        "ttfa_ms=",
+        "rate=",
+        "port=",
+        "pid=",
+        "epoch=",
+        "frames_captured=",
+        "frames_sent=",
+        "frames_gated=",
+        "address:0x",
+        "0x",
+    ] {
+        if p_lower.ends_with(marker) {
+            return true;
+        }
+    }
+    // Preserve ISO-8601 timestamps like `2026-12-29T21:33:10.724Z`.
+    suffix.len() >= 11 && suffix.as_bytes()[4] == b'-' && suffix.as_bytes()[10] == b'T'
 }
 
 fn scrub_bearer_and_kv_secrets(input: &str) -> String {
@@ -236,7 +346,7 @@ fn sanitize_token(raw: &str, fallback: &str) -> String {
     let clean: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .take(32)
+        .take(48)
         .collect();
     if clean.is_empty() {
         fallback.to_owned()
@@ -369,5 +479,36 @@ mod tests {
             format_iso_utc_ms(1_700_000_000_123),
             "2023-11-14T22:13:20.123Z"
         );
+    }
+
+    #[test]
+    fn redacts_phone_numbers_while_preserving_call_ids_metrics_and_timestamps() {
+        let redactor = PrivacyRedactor::new();
+        let line = "2026-12-29T21:36:22.931Z id=call_12647274973394579602 bytes=157106000 \
+                    transcript=\"Enter my phone number 0420 478 965 or 0420478965 or +61 420 478 965 or (555) 123-4567\"";
+        let out = redact_log_message(&redactor, line);
+        assert!(
+            out.contains("2026-12-29T21:36:22.931Z"),
+            "timestamp preserved: {out}"
+        );
+        assert!(
+            out.contains("id=call_12647274973394579602"),
+            "call ID preserved: {out}"
+        );
+        assert!(
+            out.contains("bytes=157106000"),
+            "bytes metric preserved: {out}"
+        );
+        assert!(
+            !out.contains("0420 478 965"),
+            "spaced phone redacted: {out}"
+        );
+        assert!(!out.contains("0420478965"), "raw phone redacted: {out}");
+        assert!(
+            !out.contains("+61 420 478 965"),
+            "intl phone redacted: {out}"
+        );
+        assert!(!out.contains("(555) 123-4567"), "US phone redacted: {out}");
+        assert!(out.contains("[REDACTED_PHONE]"), "marker present: {out}");
     }
 }

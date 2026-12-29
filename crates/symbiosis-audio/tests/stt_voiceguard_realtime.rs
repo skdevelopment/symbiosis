@@ -807,6 +807,7 @@ async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lo
         names,
         vec![
             "launch_or_focus_app",
+            "manage_window",
             "click_target",
             "click",
             "move_mouse",
@@ -837,7 +838,7 @@ async fn gemini_live_skydive_tools_setup_video_tool_response_and_ws1008_pause_lo
             .pointer("/setup/tools/0/functionDeclarations")
             .and_then(Value::as_array)
             .expect("setup.tools[0].functionDeclarations present");
-        assert_eq!(fn_decls.len(), 11);
+        assert_eq!(fn_decls.len(), 12);
         ws.send(Message::Text(
             json!({ "setupComplete": {} }).to_string().into(),
         ))
@@ -1088,7 +1089,7 @@ fn gemini_live_non_blocking_thinking_budget_fast_vad_and_scheduling_payload() {
         .pointer("/setup/tools/0/functionDeclarations")
         .and_then(Value::as_array)
         .expect("functionDeclarations");
-    assert_eq!(decls.len(), 11);
+    assert_eq!(decls.len(), 12);
     assert!(
         decls
             .iter()

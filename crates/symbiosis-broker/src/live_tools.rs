@@ -22,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use symbiosis_api::{BrokerRuntimeState, BrokerStreamEvent, LatencyBreakdown, ReplayStep};
 use symbiosis_audio::{ToolCallResponse, desktop_tool_declarations};
-use symbiosis_os::{CapturedFrame, DesktopDriver, is_excluded_vault_window};
+use symbiosis_os::{
+    CapturedFrame, DesktopDriver, WindowAction, WindowManagementOutcome, WindowManagementRequest,
+    is_excluded_vault_window, is_symbiosis_own_window,
+};
 use symbiosis_overlay::DynamicIslandState;
 use symbiosis_policy::{
     CommitGuard, PrivacyRedactor, RecursiveShareAnalyzer, RecursiveShareVerdict, SafetyGate,
@@ -49,15 +52,30 @@ pub const FAST_VISION_SYSTEM_INSTRUCTION: &str = "\
 You are Symbiosis, a fast precision desktop vision-to-action operator running on the user's computer. \
 You see the user's live desktop screenshot and clickable UI elements, and you execute the user's request step-by-step using your desktop tools. \
 Rules: \
-1. To click any small button, sidebar item, coding agent, tab, icon, or text field accurately, prefer click_target(target=\"...\") with a clear visual description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Search bar in Discord') — Symbiosis resolves it with a dedicated pixel-accurate GUI grounder! \
-2. When using raw click(x, y) or move_mouse(x, y), use normalized 0..1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
-3. Chain tool calls step-by-step until the user's ENTIRE request is done. Emit 1 to 3 logical steps per turn when safe, or 1 step when you need to see the updated screen before acting. \
-4. Use launch_or_focus_app(app_name) to open or switch to an app. \
-5. Use open_url(url, browser) to open an http:// or https:// website in a browser new tab in one fast step (e.g. open_url(url='https://example.com', browser='Brave')). If open_url returns status='profile_picker_blocking', DO NOT repeat open_url or say the site opened — look at the screenshot and either click the user's profile or call finish_task asking which profile to choose! \
-6. Use press_keys(['Control', 't']) for keyboard chords, type_text(text, submit) to type, click_target(target) or click(x, y, ...) to click UI elements. \
-7. As soon as the user's full request is visibly completed on screen, call finish_task(summary) with a brief 3-to-12-word spoken summary. \
-8. NEVER claim completion if a tool failed or returned awaiting_user_approval, blocked_by_safety, focus_failed, or profile_picker_blocking. \
-9. If a tool returns awaiting_user_approval, immediately call finish_task with a brief message asking the user to click Allow on screen.";
+1. To click any small button, sidebar item, coding agent, tab, menu item, icon, or text field accurately, prefer click_target(target=\"...\", button=\"left\"|\"right\"|\"double\") with a clear visual description (e.g. 'Symbiosis agent in Orca left sidebar', 'Write button in Thunderbird', 'Uber Eats tab in Brave') — Symbiosis resolves it with a dedicated pixel-accurate GUI grounder! \
+2. ALWAYS use manage_window(action, app, target) for moving windows between monitors ('move_to_monitor'), moving/switching workspaces ('move_to_workspace', 'switch_workspace'), closing apps ('close'), fullscreen ('fullscreen'), maximize ('maximize'), floating ('toggle_float'), minimizing ('minimize'), swapping tiles ('swap'), or focusing monitors ('focus_monitor') — NEVER guess OS shortcuts like Alt+F4 or Super+Shift+Left! \
+3. For 'close all tabs except X' in a browser, right-click the tab to keep via click_target(target='<X> tab in Brave', button='right') and then click 'Close other tabs' from the context menu (or close each named tab specifically — NEVER use generic 'close tab button in Brave'). \
+4. When using raw click(x, y, button) or move_mouse(x, y), use normalized 0..1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right of the active monitor. \
+5. Chain tool calls step-by-step until the user's ENTIRE request is done. Emit 1 to 3 logical steps per turn when safe, or 1 step when you need to see the updated screen before acting. \
+6. Use launch_or_focus_app(app_name) to open or switch to an app. \
+7. Use open_url(url, browser) to open an http:// or https:// website in a browser new tab in one fast step (e.g. open_url(url='https://example.com', browser='Brave')). If open_url returns status='profile_picker_blocking', DO NOT repeat open_url or say the site opened — look at the screenshot and either click the user's profile or call finish_task asking which profile to choose! \
+8. Use press_keys(['Control', 't']) for keyboard chords, type_text(text, submit) to type (never re-type identical text if already_typed=true!), click_target(target, button) or click(x, y, button) to click UI elements. \
+9. As soon as the user's full request is visibly completed on screen, call finish_task(summary) with a brief 3-to-12-word spoken summary. \
+10. NEVER claim completion if a tool failed or returned awaiting_user_approval, blocked_by_safety, focus_failed, or profile_picker_blocking. \
+11. If a tool returns awaiting_user_approval, immediately call finish_task with a brief message asking the user to click Allow on screen.";
+
+/// Short-window idempotency duration preventing accidental duplicate identical `type_text` calls
+/// into the same active window & focus within a single turn.
+const TYPE_TEXT_DEDUP_WINDOW: Duration = Duration::from_millis(4_000);
+
+#[derive(Debug, Clone)]
+struct RecentTypeText {
+    typed_at: Instant,
+    text: String,
+    active_window_id: String,
+    focused_control_id: Option<String>,
+    user_turn_epoch: u64,
+}
 
 /// Maximum number of sequential actions allowed inside a single `batch_actions` call.
 pub const MAX_BATCH_ACTIONS_STEPS: usize = 5;
@@ -577,13 +595,96 @@ impl DesktopToolOutcome {
         self,
         non_blocking: bool,
     ) -> (ToolCallResponse, Option<Vec<u8>>) {
+        self.into_gemini_tool_response_with_context(non_blocking, false, None, None)
+    }
+
+    /// Converts this outcome into a Gemini Live `ToolCallResponse` with context-aware
+    /// `NON_BLOCKING` scheduling:
+    /// - Approval / Safety / Preemption -> `"INTERRUPT"` so the user is notified right away.
+    /// - Failures -> `"WHEN_IDLE"` so the model adapts or explains cleanly.
+    /// - Duplicate skipped `type_text` -> `"SILENT"` so the model never loops or re-speaks.
+    /// - Explicit `more_steps: true` in tool args -> `"WHEN_IDLE"` so multi-step goals continue
+    ///   autonomously.
+    /// - Explicit `more_steps: false` + `assistant_already_spoke` -> `"SILENT"` (zero repeat!).
+    /// - Read-only inspections (`read_screen_elements`, `wait_and_look`), `launch_or_focus_app`,
+    ///   and right-clicks (`button="right"`) -> `"WHEN_IDLE"` so the model answers or clicks the
+    ///   opened context menu / app.
+    /// - Completed single-step actions where the assistant already narrated the action in the
+    ///   current turn (and no multi-step cue in the user transcript) -> `"SILENT"` to eliminate
+    ///   duplicate spoken utterances!
+    /// - If the assistant has NOT spoken yet in the current turn -> `"WHEN_IDLE"` so the user
+    ///   always hears one natural confirmation.
+    pub fn into_gemini_tool_response_with_context(
+        mut self,
+        non_blocking: bool,
+        assistant_already_spoke: bool,
+        tool_args: Option<&Value>,
+        user_turn_transcript: Option<&str>,
+    ) -> (ToolCallResponse, Option<Vec<u8>>) {
+        let is_dedup_skip = self
+            .response_json
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "duplicate_skipped");
+        let explicit_more_steps = tool_args
+            .and_then(|a| a.get("more_steps"))
+            .and_then(Value::as_bool);
+        let is_right_click = tool_args
+            .and_then(|a| a.get("button"))
+            .and_then(Value::as_str)
+            .is_some_and(|b| b.eq_ignore_ascii_case("right"));
+
+        let needs_follow_up_by_tool =
+            matches!(
+                self.tool_name.as_str(),
+                "read_screen_elements" | "wait_and_look" | "launch_or_focus_app"
+            ) || (matches!(self.tool_name.as_str(), "click" | "click_target") && is_right_click);
+
+        let multi_step_cue = user_turn_transcript
+            .is_some_and(|t| transcript_looks_multi_step_for_tool(&self.tool_name, t));
+
+        if matches!(self.status, DesktopToolStatus::Executed) && assistant_already_spoke {
+            if let Some(obj) = self.response_json.as_object_mut() {
+                obj.insert("already_narrated".to_owned(), json!(true));
+                obj.insert(
+                    "narration_note".to_owned(),
+                    json!(
+                        "You already told the user about this step. If the user's goal is now complete, do NOT repeat yourself. If more steps remain for the user's goal, immediately invoke the next tool."
+                    ),
+                );
+            }
+        }
+
         let scheduling = if non_blocking {
             match self.status {
                 DesktopToolStatus::AwaitingApproval { .. }
                 | DesktopToolStatus::BlockedBySafety { .. }
                 | DesktopToolStatus::Preempted { .. } => Some("INTERRUPT".to_owned()),
-                DesktopToolStatus::Executed | DesktopToolStatus::Failed { .. } => {
-                    Some("WHEN_IDLE".to_owned())
+                DesktopToolStatus::Failed { .. } => Some("WHEN_IDLE".to_owned()),
+                DesktopToolStatus::Executed => {
+                    if is_dedup_skip {
+                        Some("SILENT".to_owned())
+                    } else if explicit_more_steps == Some(true) {
+                        Some("WHEN_IDLE".to_owned())
+                    } else if explicit_more_steps == Some(false) && assistant_already_spoke {
+                        Some("SILENT".to_owned())
+                    } else if needs_follow_up_by_tool
+                        || (multi_step_cue
+                            && matches!(
+                                self.tool_name.as_str(),
+                                "click"
+                                    | "click_target"
+                                    | "batch_actions"
+                                    | "open_url"
+                                    | "manage_window"
+                            ))
+                    {
+                        Some("WHEN_IDLE".to_owned())
+                    } else if assistant_already_spoke {
+                        Some("SILENT".to_owned())
+                    } else {
+                        Some("WHEN_IDLE".to_owned())
+                    }
                 }
                 DesktopToolStatus::Cancelled => None,
             }
@@ -598,6 +699,153 @@ impl DesktopToolOutcome {
         };
         let ws_frame = self.post_live_stream_jpeg.or(self.post_frame_jpeg);
         (resp, ws_frame)
+    }
+}
+
+/// Heuristic detecting whether the user's current utterance implies a multi-step desktop workflow
+/// that should keep continuing autonomously after this tool call completes.
+pub fn transcript_looks_multi_step_for_tool(tool_name: &str, transcript: &str) -> bool {
+    let lower = transcript.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if tool_name == "open_url" {
+        // "Open another tab and go to X" is a single open_url step — NOT multi-step!
+        // Only trigger multi-step continuation for follow-up actions on the opened page.
+        return [
+            "sign in",
+            "log in",
+            "login",
+            "search for",
+            "type ",
+            "enter ",
+            "click ",
+            "fill ",
+            "order ",
+            "compose",
+            "send ",
+            "close ",
+            "and then",
+            "then ",
+            "after that",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue));
+    }
+    [
+        "all tabs",
+        "other tabs",
+        "except",
+        "every ",
+        "all of",
+        "and then",
+        "then ",
+        "sign in",
+        "log in",
+        "login",
+        "compose",
+        "write an email",
+        "new email",
+        "email to",
+        "send an email",
+        "fill ",
+        "clear it and",
+        "clear that and",
+        "delete it and",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+/// Formats a concise, PII-safe flight-recorder log line for an incoming Gemini Live `toolCall`.
+pub fn format_tool_call_log_detail(call_id: &str, name: &str, args: &Value) -> String {
+    match name {
+        "click_target" => {
+            let target = extract_click_target_arg(args).unwrap_or("<missing>");
+            let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
+            format!("id={call_id} tool={name} target=\"{target}\" button={button}")
+        }
+        "click" => {
+            let x = args.get("x").and_then(Value::as_i64).unwrap_or(0);
+            let y = args.get("y").and_then(Value::as_i64).unwrap_or(0);
+            let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
+            format!("id={call_id} tool={name} x={x} y={y} button={button}")
+        }
+        "manage_window" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("<missing>");
+            let app = args.get("app").and_then(Value::as_str).unwrap_or("");
+            let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+            let mut out = format!("id={call_id} tool={name} action={action}");
+            if !app.is_empty() {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!(" app=\"{app}\""));
+            }
+            if !target.is_empty() {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!(" target=\"{target}\""));
+            }
+            out
+        }
+        "open_url" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("<missing>");
+            let browser = args.get("browser").and_then(Value::as_str).unwrap_or("");
+            if browser.is_empty() {
+                format!("id={call_id} tool={name} url=\"{url}\"")
+            } else {
+                format!("id={call_id} tool={name} browser=\"{browser}\" url=\"{url}\"")
+            }
+        }
+        "launch_or_focus_app" => {
+            let app = args
+                .get("app_name")
+                .or_else(|| args.get("app"))
+                .and_then(Value::as_str)
+                .unwrap_or("<missing>");
+            format!("id={call_id} tool={name} app=\"{app}\"")
+        }
+        "type_text" => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+            let preview = format_safe_typed_preview(text);
+            format!("id={call_id} tool={name} text={preview} submit={submit}")
+        }
+        "press_keys" => {
+            let keys: Vec<&str> = args
+                .get("keys")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            format!("id={call_id} tool={name} keys=[{}]", keys.join("+"))
+        }
+        "scroll" => {
+            let dir = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("down");
+            let amount = args.get("amount").and_then(Value::as_i64).unwrap_or(5);
+            format!("id={call_id} tool={name} direction={dir} amount={amount}")
+        }
+        "batch_actions" => {
+            let steps: Vec<&str> = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.get("tool").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!(
+                "id={call_id} tool={name} count={} steps=[{}]",
+                steps.len(),
+                steps.join(",")
+            )
+        }
+        _ => format!("id={call_id} tool={name}"),
     }
 }
 
@@ -668,8 +916,10 @@ pub struct DesktopToolExecutor<D: DesktopDriver> {
     recursive_share: RecursiveShareAnalyzer,
     commit_guard: TokioMutex<CommitGuard>,
     last_observation: TokioMutex<Option<(Instant, DesktopObservationSnapshot)>>,
+    last_typed: TokioMutex<Option<RecentTypeText>>,
     grounder: StdRwLock<Option<Arc<dyn GuiGrounder>>>,
     step_counter: AtomicUsize,
+    user_turn_epoch: AtomicU64,
 }
 
 impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
@@ -682,8 +932,10 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             recursive_share: RecursiveShareAnalyzer::new(),
             commit_guard: TokioMutex::new(CommitGuard::new(60_000)),
             last_observation: TokioMutex::new(None),
+            last_typed: TokioMutex::new(None),
             grounder: StdRwLock::new(None),
             step_counter: AtomicUsize::new(0),
+            user_turn_epoch: AtomicU64::new(1),
         }
     }
 
@@ -1184,11 +1436,16 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
         Ok((name.to_owned(), args.clone(), None))
     }
 
-    /// Resets the visible step counter (`Step 1: ...`, `Step 2: ...`) and drops any cached
-    /// pre-exec observation at the start of a new turn.
+    /// Resets the visible step counter (`Step 1: ...`, `Step 2: ...`), bumps the user turn epoch
+    /// (allowing intentional re-typing on a new user request), and drops any cached pre-exec
+    /// observation at the start of a new turn.
     pub fn reset_step_counter(&self) {
         self.step_counter.store(0, Ordering::Release);
+        self.user_turn_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.last_observation.try_lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.last_typed.try_lock() {
             *guard = None;
         }
     }
@@ -1732,6 +1989,28 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 reasons: decision.reasons.clone(),
                 timestamp_ms: now_ms,
             });
+            self.runtime.log_session(
+                "INFO",
+                "safety.decision",
+                &format!(
+                    "action={} kind={:?} risk={:?} verdict={} reason=\"{}\"",
+                    action.id,
+                    action.kind,
+                    decision.risk_tier,
+                    if decision.is_blocked() {
+                        "deny"
+                    } else if requires_approval {
+                        "require_approval"
+                    } else {
+                        "allow"
+                    },
+                    if decision.reasons.is_empty() {
+                        "allowed".to_owned()
+                    } else {
+                        decision.reasons.join("; ")
+                    }
+                ),
+            );
 
             if decision.is_blocked() {
                 let reason = format!(
@@ -1871,19 +2150,75 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             }
         }
 
+        // 5b. Short-window idempotency guard for `type_text` (prevents duplicate typing into
+        //     the same active window & focused field within 4s of the exact same user turn!).
+        let focused_control_id = obs
+            .controls
+            .iter()
+            .find(|c| c.focused)
+            .map(|c| c.id.clone());
+        let current_turn_epoch = self.user_turn_epoch.load(Ordering::Acquire);
+        if name == "type_text"
+            && let Some(raw_text) = args.get("text").and_then(Value::as_str)
+        {
+            let dup_elapsed_ms = {
+                let guard = self.last_typed.lock().await;
+                guard.as_ref().and_then(|prev| {
+                    (prev.typed_at.elapsed() <= TYPE_TEXT_DEDUP_WINDOW
+                        && prev.text == raw_text
+                        && prev.active_window_id == obs.frame.active_window_id
+                        && prev.focused_control_id == focused_control_id
+                        && prev.user_turn_epoch == current_turn_epoch)
+                        .then(|| u64::try_from(prev.typed_at.elapsed().as_millis()).unwrap_or(0))
+                })
+            };
+            if let Some(ago_ms) = dup_elapsed_ms {
+                let char_count = raw_text.chars().count();
+                self.runtime.log_session(
+                    "INFO",
+                    "live_tool.dedup",
+                    &format!(
+                        "step={step_num} id={call_id} tool=type_text len={char_count} ago_ms={ago_ms} active_window=\"{}\" reason=duplicate_within_window",
+                        obs.active_window
+                    ),
+                );
+                let mut resp_json = obs.to_observation_json();
+                resp_json["ok"] = json!(true);
+                resp_json["status"] = json!("duplicate_skipped");
+                resp_json["already_typed"] = json!(true);
+                resp_json["typed_chars"] = json!(char_count);
+                resp_json["step"] = json!(step_num);
+                resp_json["note"] = json!(format!(
+                    "Identical text ({char_count} chars) was already typed into this same field {ago_ms}ms ago; skipped duplicate typing."
+                ));
+                resp_json["latency_ms"] = json!(elapsed_ms(started));
+                return DesktopToolOutcome {
+                    tool_name: name.to_owned(),
+                    call_id: call_id.to_owned(),
+                    status: DesktopToolStatus::Executed,
+                    step_label: format!("Step {step_num}: Already typed (skipped duplicate)"),
+                    response_json: resp_json,
+                    post_frame_jpeg: obs.masked_jpeg,
+                    post_live_stream_jpeg: obs.live_stream_jpeg,
+                    latency_ms: elapsed_ms(started),
+                };
+            }
+        }
+
         // 6. Publish live step progress to Small Mode, Large Mode, and Dynamic Island!
         self.publish_step_progress(&plan.step_label);
         self.runtime.log_session(
             "INFO",
             "live_tool.exec",
             &format!(
-                "step={step_num} tool={name} summary=\"{}\"",
+                "step={step_num} id={call_id} tool={name} summary=\"{}\"",
                 plan.step_label
             ),
         );
 
         // 7. Execute OS input(s) with ExecutionPreemptionGuard armed STRICTLY around input!
         self.invalidate_observation_cache().await;
+        let mut window_outcome: Option<WindowManagementOutcome> = None;
         {
             let _exec_guard = ToolExecutionPreemptionGuard::arm(Arc::clone(&self.driver));
             for (idx, op) in plan.ops.iter().enumerate() {
@@ -1936,6 +2271,15 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 let exec_res = match op {
                     ToolOp::MoveCursor { point, .. } => self.driver.move_cursor(*point).await,
                     ToolOp::DriverAction(act) => self.driver.execute(act).await,
+                    ToolOp::ManageWindow { request, .. } => {
+                        match self.driver.manage_window(request).await {
+                            Ok(wm_out) => {
+                                window_outcome = Some(wm_out);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
                 };
                 if let Err(err) = exec_res {
                     let reason = format!("OS execution failed: {err}");
@@ -1983,6 +2327,24 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                     tokio::time::sleep(Duration::from_millis(inter_ms)).await;
                 }
             }
+        }
+
+        // Track/clear recent `type_text` idempotency state cleanly.
+        if name == "type_text"
+            && let Some(raw_text) = args.get("text").and_then(Value::as_str)
+        {
+            *self.last_typed.lock().await = Some(RecentTypeText {
+                typed_at: Instant::now(),
+                text: raw_text.to_owned(),
+                active_window_id: obs.frame.active_window_id.clone(),
+                focused_control_id,
+                user_turn_epoch: current_turn_epoch,
+            });
+        } else if matches!(
+            name,
+            "click" | "click_target" | "launch_or_focus_app" | "manage_window" | "press_keys"
+        ) {
+            *self.last_typed.lock().await = None;
         }
 
         // 8. Snappy post-action settle (40-80ms) and fresh screen + A11y re-observation!
@@ -2121,14 +2483,30 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 "latency_ms": gr.latency_ms,
             });
         }
+        if let Some(ref wm) = window_outcome {
+            resp_json["window_result"] = json!(wm);
+            resp_json["summary"] = json!(wm.summary);
+        }
+        if name == "type_text"
+            && let Some(raw_text) = args.get("text").and_then(Value::as_str)
+        {
+            resp_json["typed_chars"] = json!(raw_text.chars().count());
+            resp_json["already_typed"] = json!(true);
+            resp_json["submitted"] =
+                json!(args.get("submit").and_then(Value::as_bool).unwrap_or(false));
+        }
         resp_json["latency_ms"] = json!(elapsed_ms(started));
 
         self.runtime.log_session(
             "INFO",
             "live_tool.done",
             &format!(
-                "step={step_num} tool={name} latency_ms={} active_window=\"{}\" window_title=\"{}\"",
+                "step={step_num} id={call_id} tool={name} ok=true status=executed latency_ms={} monitor={} active_window=\"{}\" window_title=\"{}\"",
                 elapsed_ms(started),
+                resp_json
+                    .get("monitor_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
                 resp_json
                     .get("active_window")
                     .and_then(Value::as_str)
@@ -2210,7 +2588,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             .first()
             .and_then(|op| match op {
                 ToolOp::DriverAction(a) => a.payload.clone(),
-                ToolOp::MoveCursor { .. } => None,
+                ToolOp::MoveCursor { .. } | ToolOp::ManageWindow { .. } => None,
             })
             .unwrap_or_else(|| infer_browser_name(&obs.frame.active_app_name));
         let validated_url = plan
@@ -2218,7 +2596,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             .get(2)
             .and_then(|op| match op {
                 ToolOp::DriverAction(a) => a.payload.clone(),
-                ToolOp::MoveCursor { .. } => None,
+                ToolOp::MoveCursor { .. } | ToolOp::ManageWindow { .. } => None,
             })
             .unwrap_or_default();
 
@@ -2326,6 +2704,28 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 reasons: decision.reasons.clone(),
                 timestamp_ms: now_ms,
             });
+            self.runtime.log_session(
+                "INFO",
+                "safety.decision",
+                &format!(
+                    "action={} kind={:?} risk={:?} verdict={} reason=\"{}\"",
+                    action.id,
+                    action.kind,
+                    decision.risk_tier,
+                    if decision.is_blocked() {
+                        "deny"
+                    } else if requires_approval {
+                        "require_approval"
+                    } else {
+                        "allow"
+                    },
+                    if decision.reasons.is_empty() {
+                        "allowed".to_owned()
+                    } else {
+                        decision.reasons.join("; ")
+                    }
+                ),
+            );
 
             if decision.is_blocked() {
                 let reason = format!(
@@ -2669,6 +3069,9 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 let exec_res = match op {
                     ToolOp::MoveCursor { point, .. } => self.driver.move_cursor(*point).await,
                     ToolOp::DriverAction(act) => self.driver.execute(act).await,
+                    ToolOp::ManageWindow { request, .. } => {
+                        self.driver.manage_window(request).await.map(|_| ())
+                    }
                 };
                 if let Err(err) = exec_res {
                     let reason = format!("OS execution failed navigating in {browser}: {err}");
@@ -2923,6 +3326,7 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
             if !matches!(
                 sub_tool,
                 "launch_or_focus_app"
+                    | "manage_window"
                     | "click_target"
                     | "click"
                     | "move_mouse"
@@ -3263,6 +3667,28 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 reasons: decision.reasons.clone(),
                 timestamp_ms: now_ms,
             });
+            self.runtime.log_session(
+                "INFO",
+                "safety.decision",
+                &format!(
+                    "action={} kind={:?} risk={:?} verdict={} reason=\"{}\"",
+                    action.id,
+                    action.kind,
+                    decision.risk_tier,
+                    if decision.is_blocked() {
+                        "deny"
+                    } else if requires_approval {
+                        "require_approval"
+                    } else {
+                        "allow"
+                    },
+                    if decision.reasons.is_empty() {
+                        "allowed".to_owned()
+                    } else {
+                        decision.reasons.join("; ")
+                    }
+                ),
+            );
 
             if decision.is_blocked() {
                 let reason = format!(
@@ -3459,6 +3885,9 @@ impl<D: DesktopDriver + 'static> DesktopToolExecutor<D> {
                 let exec_res = match op {
                     ToolOp::MoveCursor { point, .. } => self.driver.move_cursor(*point).await,
                     ToolOp::DriverAction(act) => self.driver.execute(act).await,
+                    ToolOp::ManageWindow { request, .. } => {
+                        self.driver.manage_window(request).await.map(|_| ())
+                    }
                 };
                 if let Err(err) = exec_res {
                     let reason = format!("OS execution failed: {err}");
@@ -3972,8 +4401,15 @@ fn strip_old_inline_images(contents: &mut [Value]) {
 }
 
 enum ToolOp {
-    MoveCursor { point: Point, target: TargetRef },
+    MoveCursor {
+        point: Point,
+        target: TargetRef,
+    },
     DriverAction(Action),
+    ManageWindow {
+        request: WindowManagementRequest,
+        target: TargetRef,
+    },
 }
 
 impl ToolOp {
@@ -3986,6 +4422,22 @@ impl ToolOp {
                 payload: Some(format!("{},{}", point.x, point.y)),
                 origin: Origin::Model,
                 semantic_tags: vec!["live_tool".to_owned(), "move_mouse".to_owned()],
+            },
+            Self::ManageWindow { request, target } => Action {
+                id: format!("tool-win-{}", &Uuid::new_v4().to_string()[..8]),
+                kind: ActionKind::FocusWindow,
+                target: Some(target.clone()),
+                payload: Some(format!(
+                    "{}:{}",
+                    request.action.as_str(),
+                    request.target.as_deref().unwrap_or("")
+                )),
+                origin: Origin::Model,
+                semantic_tags: vec![
+                    "live_tool".to_owned(),
+                    "manage_window".to_owned(),
+                    request.action.as_str().to_owned(),
+                ],
             },
             Self::DriverAction(a) => {
                 let mut cloned = a.clone();
@@ -4050,6 +4502,95 @@ fn translate_tool_call(
 ) -> Result<TranslatedToolPlan, ToolTranslationError> {
     let uid = &Uuid::new_v4().to_string()[..8];
     match name {
+        "manage_window" => {
+            let raw_action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolTranslationError::InvalidArgs(
+                        "manage_window requires non-empty action".to_owned(),
+                    )
+                })?;
+            let action = WindowAction::parse_str(raw_action).ok_or_else(|| {
+                ToolTranslationError::InvalidArgs(format!(
+                    "unsupported manage_window action '{raw_action}'"
+                ))
+            })?;
+            let app = args
+                .get("app")
+                .or_else(|| args.get("app_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let target_arg = args
+                .get("target")
+                .or_else(|| args.get("direction"))
+                .or_else(|| args.get("monitor"))
+                .or_else(|| args.get("workspace"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    args.get("workspace")
+                        .or_else(|| args.get("target"))
+                        .and_then(Value::as_i64)
+                        .map(|n| n.to_string())
+                });
+            if let Some(ref app_name) = app
+                && is_excluded_vault_window(app_name, app_name)
+            {
+                return Err(ToolTranslationError::SecurityBlocked(format!(
+                    "window management on excluded password vault '{app_name}' is forbidden"
+                )));
+            }
+            if action == WindowAction::Close
+                && app.is_none()
+                && is_symbiosis_own_window(
+                    &obs.frame.active_app_name,
+                    &obs.frame.active_window_title,
+                    0,
+                    1,
+                )
+            {
+                return Err(ToolTranslationError::SecurityBlocked(
+                    "refusing to close Symbiosis itself unless explicitly requested; specify the target app name (e.g. app='Brave')".to_owned(),
+                ));
+            }
+            let effective_app = app
+                .clone()
+                .unwrap_or_else(|| obs.frame.active_app_name.clone());
+            let label = match (&app, &target_arg) {
+                (Some(a), Some(t)) => format!("{} {a} ({t})", action.as_str()),
+                (Some(a), None) => format!("{} {a}", action.as_str()),
+                (None, Some(t)) => format!("{} ({t})", action.as_str()),
+                (None, None) => action.as_str().to_owned(),
+            };
+            let target_ref = TargetRef {
+                window_id: obs.frame.active_window_id.clone(),
+                app_name: effective_app,
+                domain: None,
+                control_id: None,
+                label: Some(label.clone()),
+                bounds: None,
+                is_password_field: false,
+            };
+            Ok(TranslatedToolPlan {
+                step_label: format!("Step {step_num}: Window {label}…"),
+                ops: vec![ToolOp::ManageWindow {
+                    request: WindowManagementRequest {
+                        action,
+                        app,
+                        target: target_arg,
+                    },
+                    target: target_ref,
+                }],
+                post_settle_ms: 80,
+            })
+        }
         "launch_or_focus_app" => {
             let app_name = args
                 .get("app_name")
@@ -4131,7 +4672,7 @@ fn translate_tool_call(
                 .clone()
                 .or_else(|| hit_ctrl.map(|c| c.label.clone()));
 
-            let mut kind = if double_click {
+            let mut kind = if double_click || button == "double" {
                 ActionKind::DoubleClick
             } else if button == "right" {
                 ActionKind::RightClick
@@ -4196,9 +4737,14 @@ fn translate_tool_call(
                 origin: Origin::Model,
                 semantic_tags: tags,
             };
+            let click_verb = match kind {
+                ActionKind::RightClick => "Right-clicking",
+                ActionKind::DoubleClick => "Double-clicking",
+                _ => "Clicking",
+            };
             let step_label = match effective_label {
-                Some(ref lbl) => format!("Step {step_num}: Clicking \"{lbl}\"…"),
-                None => format!("Step {step_num}: Clicking ({x_norm}, {y_norm})…"),
+                Some(ref lbl) => format!("Step {step_num}: {click_verb} \"{lbl}\"…"),
+                None => format!("Step {step_num}: {click_verb} ({x_norm}, {y_norm})…"),
             };
             Ok(TranslatedToolPlan {
                 step_label,
@@ -4308,16 +4854,11 @@ fn translate_tool_call(
                     semantic_tags: vec!["live_tool".to_owned(), "submit".to_owned()],
                 }));
             }
-            let preview = if text.chars().count() > 28 {
-                let s: String = text.chars().take(28).collect();
-                format!("{s}…")
-            } else {
-                text.to_owned()
-            };
+            let preview = format_safe_typed_preview(text);
             Ok(TranslatedToolPlan {
-                step_label: format!("Step {step_num}: Typing \"{preview}\"…"),
+                step_label: format!("Step {step_num}: Typing {preview}…"),
                 ops,
-                post_settle_ms: 60,
+                post_settle_ms: 120,
             })
         }
         "press_keys" => {
@@ -4559,6 +5100,27 @@ pub fn normalize_key_chord_array(keys: &[Value]) -> Option<String> {
         None
     } else {
         Some(parts.join("+"))
+    }
+}
+
+fn format_safe_typed_preview(text: &str) -> String {
+    let char_len = text.chars().count();
+    let digit_count = text.chars().filter(char::is_ascii_digit).count();
+    let lower = text.to_ascii_lowercase();
+    let looks_sensitive = digit_count >= 6
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("sk-")
+        || lower.contains("aiza");
+    if looks_sensitive {
+        return format!("[REDACTED_INPUT len={char_len}]");
+    }
+    if char_len > 28 {
+        let s: String = text.chars().take(28).collect();
+        format!("\"{s}…\"")
+    } else {
+        format!("\"{text}\"")
     }
 }
 

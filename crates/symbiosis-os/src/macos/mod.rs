@@ -15,7 +15,8 @@ use symbiosis_protocol::{Action, ActionKind, ControlNode, Point, Rect};
 use crate::drivers::macos::capabilities as macos_capabilities;
 use crate::{
     A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    OwnedHeldInput, PreemptionMonitor, PreemptionSignal,
+    OwnedHeldInput, PreemptionMonitor, PreemptionSignal, WindowManagementOutcome,
+    WindowManagementRequest,
 };
 
 /// Unified macOS 14+ [`DesktopDriver`].
@@ -146,6 +147,13 @@ impl InputDriver for MacOsDesktopDriver {
 
     async fn release_specific_inputs(&self, inputs: &[OwnedHeldInput]) -> Result<(), OsError> {
         self.input.release_specific_inputs(inputs).await
+    }
+
+    async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        self.input.manage_window(req).await
     }
 }
 

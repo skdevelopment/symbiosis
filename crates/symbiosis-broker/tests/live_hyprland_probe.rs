@@ -2760,24 +2760,57 @@ async fn verify_live_hyprland_focus_multimonitor_open_url() {
     let foot_addr = foot_addr.expect("temporary foot window must open on HDMI-A-1");
     let brave_addr = brave_addr.expect("temporary brave window must open on HDMI-A-1");
 
-    // Open Thunderbird on DP-1 (mon=1, ws=11).
-    hypr_focus_mon_ws("DP-1", "11");
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    if let Ok(ch) = Command::new("thunderbird")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        cleanup.spawned_pids.push(ch.id());
-    }
-    let mut tb_addr = None;
-    let deadline_tb = Instant::now() + Duration::from_secs(12);
-    while Instant::now() < deadline_tb && tb_addr.is_none() {
-        tb_addr = hypr_find_class_addr("thunderbird", &baseline_addrs);
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    let tb_addr = tb_addr.expect("temporary thunderbird window must open on DP-1");
+    // Open Thunderbird on DP-1 (mon=1, ws=11), or reuse an existing Thunderbird window cleanly
+    // without disturbing or closing it on cleanup (Thunderbird is single-instance on Linux!).
+    let existing_tb: Option<(String, i64)> = {
+        let raw = run_cmd_stdout("hyprctl", &["clients", "-j"]);
+        serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|c| {
+                let cls = c
+                    .get("class")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if cls.to_ascii_lowercase().contains("thunderbird") {
+                    let addr = c
+                        .get("address")
+                        .and_then(serde_json::Value::as_str)?
+                        .to_owned();
+                    let mon = c
+                        .get("monitor")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(1);
+                    Some((addr, mon))
+                } else {
+                    None
+                }
+            })
+    };
+    let (tb_addr, tb_expected_mon) = if let Some((addr, mon)) = existing_tb {
+        (addr, mon)
+    } else {
+        hypr_focus_mon_ws("DP-1", "11");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(ch) = Command::new("thunderbird")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            cleanup.spawned_pids.push(ch.id());
+        }
+        let mut tb_addr = None;
+        let deadline_tb = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline_tb && tb_addr.is_none() {
+            tb_addr = hypr_find_class_addr("thunderbird", &baseline_addrs);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        (
+            tb_addr.expect("temporary thunderbird window must open on DP-1"),
+            1,
+        )
+    };
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     let driver = Arc::new(create_native_driver().expect("native Wayland driver"));
@@ -2815,9 +2848,9 @@ async fn verify_live_hyprland_focus_multimonitor_open_url() {
     assert_eq!(tb_focus.status, DesktopToolStatus::Executed);
     assert!(
         post_tb_cls.to_ascii_lowercase().contains("thunderbird"),
-        "expected Thunderbird focused on mon=1, got {post_tb_cls}"
+        "expected Thunderbird focused on mon={tb_expected_mon}, got {post_tb_cls}"
     );
-    assert_eq!(post_tb_mon, 1);
+    assert_eq!(post_tb_mon, tb_expected_mon);
     assert!(
         driver.poll_preemption().await.is_none(),
         "focus cursor warp must NOT trigger false PhysicalMouseTakeover preemption"
@@ -3016,4 +3049,817 @@ async fn verify_live_hyprland_focus_multimonitor_open_url() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (restored_addr, restored_cls, _, _) = hypr_active_class_and_mon();
     println!("LIVE_PROOF_CLEANUP: restored_active={restored_addr} ({restored_cls})");
+}
+
+#[tokio::test]
+#[ignore = "requires unlocked live Hyprland 0.57+ dual-monitor desktop"]
+#[allow(clippy::too_many_lines)]
+async fn verify_live_hyprland_manage_window_dual_monitor_and_close() {
+    use symbiosis_api::{BrokerRuntimeState, UpdateSafetyRequest};
+    use symbiosis_broker::{DesktopToolExecutor, DesktopToolStatus};
+    use symbiosis_os::DesktopDriver;
+    use symbiosis_protocol::ApprovalProfile;
+
+    fn hypr_clients_json() -> Vec<serde_json::Value> {
+        let out = std::process::Command::new("hyprctl")
+            .args(["clients", "-j"])
+            .output()
+            .expect("hyprctl clients -j");
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
+    }
+
+    fn hypr_active_addr() -> String {
+        let out = std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+            .expect("hyprctl activewindow -j");
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        val.get("address")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    fn hypr_find_probe(app_id: &str) -> Option<(String, i64, bool, i64)> {
+        hypr_clients_json().into_iter().find_map(|c| {
+            let cls = c.get("class").and_then(serde_json::Value::as_str)?;
+            if !cls.eq_ignore_ascii_case(app_id) {
+                return None;
+            }
+            let addr = c
+                .get("address")
+                .and_then(serde_json::Value::as_str)?
+                .to_owned();
+            let mon = c
+                .get("monitor")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(-1);
+            let floating = c
+                .get("floating")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let fullscreen = c
+                .get("fullscreen")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            Some((addr, mon, floating, fullscreen))
+        })
+    }
+
+    struct ProbeCleanup {
+        orig_addr: String,
+        child: Option<std::process::Child>,
+    }
+
+    impl Drop for ProbeCleanup {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            if !self.orig_addr.is_empty() {
+                let _ = std::process::Command::new("hyprctl")
+                    .args([
+                        "dispatch",
+                        "focuswindow",
+                        &format!("address:{}", self.orig_addr),
+                    ])
+                    .output();
+            }
+        }
+    }
+
+    let orig_addr = hypr_active_addr();
+    let driver = Arc::new(create_native_driver().expect("native Linux Wayland driver"));
+
+    // 1. Verify live desktop environment detection (Omarchy + Hyprland + dual monitors).
+    let env_info = driver.desktop_environment();
+    let env_prompt = env_info.format_prompt_context();
+    println!(
+        "LIVE_ENV: os={} wm={} omarchy={} monitors={:?}",
+        env_info.os_label, env_info.wm_label, env_info.is_omarchy, env_info.monitors
+    );
+    assert!(
+        env_info.wm_label.to_ascii_lowercase().contains("hyprland"),
+        "expected Hyprland WM, got {}",
+        env_info.wm_label
+    );
+    assert!(
+        env_info.monitors.len() >= 2,
+        "expected dual monitors on host, got {:?}",
+        env_info.monitors
+    );
+    assert!(env_prompt.contains("manage_window"));
+
+    // 2. Spawn a harmless temporary `foot` window (NEVER touching user Brave/Orca/Thunderbird!).
+    let probe_app_id = "symbiosis-window-probe";
+    let child = std::process::Command::new("foot")
+        .args([
+            "--app-id",
+            probe_app_id,
+            "--title",
+            "Symbiosis Window Probe",
+            "sh",
+            "-c",
+            "sleep 30",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn temporary foot probe window");
+    let cleanup = ProbeCleanup {
+        orig_addr: orig_addr.clone(),
+        child: Some(child),
+    };
+
+    let mut initial_state = None;
+    for _ in 0..30 {
+        if let Some(st) = hypr_find_probe(probe_app_id) {
+            initial_state = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (probe_addr, mon0, _, _) =
+        initial_state.expect("temporary foot probe window must appear in hyprctl clients -j");
+    println!("LIVE_MW_START: addr={probe_addr} initial_mon={mon0}");
+
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+        &driver.capabilities(),
+        None,
+    ));
+    let _ = runtime.update_safety(UpdateSafetyRequest {
+        mode: Some(ApprovalProfile::HandsFreeAuto),
+        ..UpdateSafetyRequest::default()
+    });
+    let executor = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // 3. Move probe window to the OTHER monitor (`HDMI-A-1` <-> `DP-1`) and verify via hyprctl!
+    driver.reset_preemption_baseline();
+    let move1 = executor
+        .execute_tool_call(
+            "live-mw-move1",
+            "manage_window",
+            &serde_json::json!({
+                "action": "move_to_monitor",
+                "app": probe_app_id,
+                "target": "other"
+            }),
+        )
+        .await;
+    let (_, mon1, _, _) = hypr_find_probe(probe_app_id).expect("probe still open after move1");
+    println!(
+        "LIVE_MW_MOVE1: status={:?} mon_before={mon0} mon_after={mon1} latency_ms={} result={}",
+        move1.status, move1.latency_ms, move1.response_json["window_result"]
+    );
+    assert_eq!(move1.status, DesktopToolStatus::Executed);
+    assert_ne!(
+        mon1, mon0,
+        "window MUST actually move to the other monitor!"
+    );
+    assert_eq!(
+        move1.response_json["window_result"]["verified"],
+        serde_json::json!(true)
+    );
+
+    // 4. Move probe window BACK to original monitor and verify!
+    driver.reset_preemption_baseline();
+    let move2 = executor
+        .execute_tool_call(
+            "live-mw-move2",
+            "manage_window",
+            &serde_json::json!({
+                "action": "move_to_monitor",
+                "app": probe_app_id,
+                "target": "other"
+            }),
+        )
+        .await;
+    let (_, mon2, _, _) = hypr_find_probe(probe_app_id).expect("probe still open after move2");
+    println!(
+        "LIVE_MW_MOVE2: status={:?} mon_before={mon1} mon_after={mon2} latency_ms={}",
+        move2.status, move2.latency_ms
+    );
+    assert_eq!(move2.status, DesktopToolStatus::Executed);
+    assert_eq!(mon2, mon0, "window MUST return to original monitor!");
+
+    // 5. Toggle float ON then OFF and verify via hyprctl!
+    driver.reset_preemption_baseline();
+    let flt1 = executor
+        .execute_tool_call(
+            "live-mw-float1",
+            "manage_window",
+            &serde_json::json!({ "action": "toggle_float", "app": probe_app_id }),
+        )
+        .await;
+    let (_, _, floating_after, _) = hypr_find_probe(probe_app_id).expect("probe after float");
+    println!(
+        "LIVE_MW_FLOAT: status={:?} floating_after={floating_after} latency_ms={}",
+        flt1.status, flt1.latency_ms
+    );
+    assert_eq!(flt1.status, DesktopToolStatus::Executed);
+    assert!(floating_after, "toggle_float must float the window");
+    let _ = executor
+        .execute_tool_call(
+            "live-mw-float2",
+            "manage_window",
+            &serde_json::json!({ "action": "toggle_float", "app": probe_app_id }),
+        )
+        .await;
+
+    // 6. Toggle fullscreen ON then OFF and verify via hyprctl!
+    driver.reset_preemption_baseline();
+    let fs1 = executor
+        .execute_tool_call(
+            "live-mw-fs1",
+            "manage_window",
+            &serde_json::json!({ "action": "fullscreen", "app": probe_app_id }),
+        )
+        .await;
+    let (_, _, _, fs_after) = hypr_find_probe(probe_app_id).expect("probe after fullscreen");
+    println!(
+        "LIVE_MW_FULLSCREEN: status={:?} fullscreen_after={fs_after} latency_ms={}",
+        fs1.status, fs1.latency_ms
+    );
+    assert_eq!(fs1.status, DesktopToolStatus::Executed);
+    assert!(fs_after > 0, "fullscreen must enable fullscreen state");
+    let _ = executor
+        .execute_tool_call(
+            "live-mw-fs2",
+            "manage_window",
+            &serde_json::json!({ "action": "fullscreen", "app": probe_app_id }),
+        )
+        .await;
+
+    // 7. Close the temporary probe window natively via `manage_window(close)` and verify it's GONE!
+    driver.reset_preemption_baseline();
+    let closed = executor
+        .execute_tool_call(
+            "live-mw-close",
+            "manage_window",
+            &serde_json::json!({ "action": "close", "app": probe_app_id }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let still_open = hypr_find_probe(probe_app_id);
+    println!(
+        "LIVE_MW_CLOSE: status={:?} still_open={still_open:?} latency_ms={}",
+        closed.status, closed.latency_ms
+    );
+    assert_eq!(closed.status, DesktopToolStatus::Executed);
+    assert!(
+        still_open.is_none(),
+        "manage_window(close) must close the probe window!"
+    );
+
+    drop(cleanup);
+}
+
+#[tokio::test]
+#[ignore = "requires live Gemini key in OS SecretStore or GEMINI_API_KEY"]
+#[allow(clippy::too_many_lines)]
+async fn verify_live_gemini4_concurrent_narration_zero_repeat_watchdog_and_flight_logs() {
+    use symbiosis_api::{
+        BrokerRuntimeState, UpdateSafetyRequest, VoiceInputMode, VoiceMode as ApiVoiceMode,
+    };
+    use symbiosis_audio::{
+        DEFAULT_GEMINI_LIVE_MODEL, GeminiLiveConfig, GeminiLiveTransport, RealtimeEvent,
+        SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION,
+    };
+    use symbiosis_broker::{
+        DesktopToolExecutor, DesktopToolStatus, LiveBrokerOptions, LiveVoiceBridge, run_live_broker,
+    };
+    use symbiosis_os::{
+        DesktopDriver, FakeDesktop, MonitorSummary, SecretStore, VisibleWindowBounds,
+        create_native_secret_store, encode_rgb_to_jpeg,
+    };
+    use symbiosis_protocol::{ApprovalProfile, Rect};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // Resolve Gemini API key strictly from OS SecretStore or env (NEVER printed!).
+    let mut api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if api_key.is_none()
+        && let Ok(store) = create_native_secret_store()
+    {
+        for key_name in ["provider.gemini.api_key", "voice.gemini_live.api_key"] {
+            if let Ok(val) = store.get_secret(key_name).await
+                && !val.trim().is_empty()
+            {
+                api_key = Some(val.trim().to_owned());
+                break;
+            }
+        }
+    }
+    let api_key = api_key.expect("Gemini API key required in OS SecretStore or GEMINI_API_KEY");
+
+    let hdmi = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let fake_driver = Arc::new(FakeDesktop::new("hypr:0xbeef", "brave-browser"));
+    fake_driver.set_monitor_name(Some("HDMI-A-1".to_owned()));
+    fake_driver.set_monitor_bounds(hdmi);
+    fake_driver.set_monitors(vec![
+        MonitorSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            focused: true,
+            active_workspace: Some("1".to_owned()),
+        },
+        MonitorSummary {
+            name: "DP-1".to_owned(),
+            x: 1920,
+            y: 0,
+            width: 3440,
+            height: 1440,
+            focused: false,
+            active_workspace: Some("11".to_owned()),
+        },
+    ]);
+    fake_driver.set_all_visible_windows(vec![VisibleWindowBounds {
+        app_name: "brave-browser".to_owned(),
+        title: "Uber Eats - Brave".to_owned(),
+        bounds: Rect {
+            x: 12,
+            y: 38,
+            width: 941,
+            height: 1030,
+        },
+        focused: true,
+        monitor_name: Some("HDMI-A-1".to_owned()),
+        monitor_bounds: Some(hdmi),
+    }]);
+    let rgb = vec![40_u8; 640 * 360 * 3];
+    let frame_jpeg = encode_rgb_to_jpeg(&rgb, 640, 360, 65).expect("encode jpeg");
+    fake_driver.set_live_stream_jpeg(Some(frame_jpeg.clone()));
+
+    let env_prompt = fake_driver.desktop_environment().format_prompt_context();
+    let full_sys_prompt = format!("{SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION}\n\n{env_prompt}");
+
+    let runtime = Arc::new(BrokerRuntimeState::new(
+        ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+        &fake_driver.capabilities(),
+        None,
+    ));
+    let _ = runtime.update_safety(UpdateSafetyRequest {
+        mode: Some(ApprovalProfile::HandsFreeAuto),
+        ..UpdateSafetyRequest::default()
+    });
+    let executor = DesktopToolExecutor::new(Arc::clone(&fake_driver), Arc::clone(&runtime));
+
+    // === Proof A: Live models/gemini-4-live concurrent narration + manage_window + zero repeat ===
+    let url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+    let cfg = GeminiLiveConfig::new(url, DEFAULT_GEMINI_LIVE_MODEL)
+        .with_api_key(api_key.clone())
+        .with_system_instruction(full_sys_prompt)
+        .with_desktop_tools(true)
+        .with_non_blocking_tools(true)
+        .with_thinking_budget(Some(0))
+        .with_automatic_activity_detection(true);
+
+    let mut transport = GeminiLiveTransport::connect(cfg)
+        .await
+        .expect("connect live gemini-4-live");
+    transport
+        .verify_setup(Duration::from_secs(10))
+        .await
+        .expect("live gemini-4-live setupComplete with 12 NON_BLOCKING tools");
+    let _ = transport
+        .send_video_frame("image/jpeg", &frame_jpeg)
+        .await
+        .expect("send initial jpeg");
+
+    let prompt_sent_at = Instant::now();
+    transport
+        .send_client_text("Move Brave to my other monitor right now.")
+        .await
+        .expect("send move Brave prompt");
+
+    let mut tool_called: Option<(String, String, serde_json::Value, Instant)> = None;
+    let mut first_audio_at: Option<Instant> = None;
+    let spoke_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tool_response_sent_at: Option<Instant> = None;
+    let mut audio_turns_completed: usize = 0;
+    let mut current_turn_audio_bytes: usize = 0;
+    let mut assistant_transcripts: Vec<String> = Vec::new();
+    let mut current_transcript = String::new();
+    let mut pending_tool_task: Option<
+        tokio::task::JoinHandle<(symbiosis_audio::ToolCallResponse, Option<Vec<u8>>)>,
+    > = None;
+
+    let deadline = Instant::now() + Duration::from_secs(16);
+    while Instant::now() < deadline {
+        // Poll completed simulated 1.5s tool task without EVER blocking the WS audio read loop!
+        if let Some(ref handle) = pending_tool_task
+            && handle.is_finished()
+        {
+            let h = pending_tool_task.take().expect("handle");
+            let (resp, post_jpeg) = h.await.expect("tool join");
+            println!(
+                "LIVE_G4_TOOL_RESP: id={} tool={} scheduling={:?} assistant_already_spoke={} at_ms={}",
+                resp.id,
+                resp.name,
+                resp.scheduling,
+                first_audio_at.is_some(),
+                prompt_sent_at.elapsed().as_millis()
+            );
+            transport
+                .send_tool_response(vec![resp])
+                .await
+                .expect("send toolResponse");
+            tool_response_sent_at = Some(Instant::now());
+            if let Some(jpg) = post_jpeg {
+                let _ = transport
+                    .send_video_frame_immediate("image/jpeg", &jpg)
+                    .await;
+            }
+        }
+
+        // After toolResponse has been sent and 3s have passed with at least 1 audio turn, stop listening.
+        if let Some(resp_at) = tool_response_sent_at
+            && audio_turns_completed >= 1
+            && resp_at.elapsed() >= Duration::from_secs(3)
+        {
+            break;
+        }
+
+        match tokio::time::timeout(Duration::from_millis(120), transport.next_event()).await {
+            Ok(Ok(ev)) => match ev {
+                RealtimeEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments_json,
+                } => {
+                    let args: serde_json::Value = serde_json::from_str(&arguments_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    println!(
+                        "LIVE_G4_TOOL_CALL: id={call_id} tool={name} args={args} at_ms={}",
+                        prompt_sent_at.elapsed().as_millis()
+                    );
+                    tool_called =
+                        Some((call_id.clone(), name.clone(), args.clone(), Instant::now()));
+                    let exec_clone =
+                        DesktopToolExecutor::new(Arc::clone(&fake_driver), Arc::clone(&runtime));
+                    let spoke_ref = Arc::clone(&spoke_flag);
+                    pending_tool_task = Some(tokio::spawn(async move {
+                        // Simulate a 1.5s tool (like click_target grounding) to prove audio streams concurrently!
+                        tokio::time::sleep(Duration::from_millis(1_500)).await;
+                        let outcome = exec_clone.execute_tool_call(&call_id, &name, &args).await;
+                        let assistant_spoke = spoke_ref.load(std::sync::atomic::Ordering::Acquire);
+                        outcome.into_gemini_tool_response_with_context(
+                            true,
+                            assistant_spoke,
+                            Some(&args),
+                            Some("Move Brave to my other monitor right now."),
+                        )
+                    }));
+                }
+                RealtimeEvent::AudioDelta { pcm16_le, .. } => {
+                    spoke_flag.store(true, std::sync::atomic::Ordering::Release);
+                    if first_audio_at.is_none() {
+                        first_audio_at = Some(Instant::now());
+                        println!(
+                            "LIVE_G4_FIRST_AUDIO: at_ms={} (tool_response_sent={})",
+                            prompt_sent_at.elapsed().as_millis(),
+                            tool_response_sent_at.is_some()
+                        );
+                    }
+                    current_turn_audio_bytes += pcm16_le.len();
+                }
+                RealtimeEvent::TranscriptDelta { text, role, .. } if role != "user" => {
+                    current_transcript.push_str(&text);
+                }
+                RealtimeEvent::GenerationComplete | RealtimeEvent::TurnComplete => {
+                    if current_turn_audio_bytes > 0 {
+                        audio_turns_completed += 1;
+                        let tr = current_transcript.trim().to_owned();
+                        println!(
+                            "LIVE_G4_UTTERANCE_DONE: turn={audio_turns_completed} audio_bytes={current_turn_audio_bytes} transcript=\"{tr}\" at_ms={}",
+                            prompt_sent_at.elapsed().as_millis()
+                        );
+                        if !tr.is_empty() {
+                            assistant_transcripts.push(tr);
+                        }
+                        current_turn_audio_bytes = 0;
+                        current_transcript.clear();
+                    }
+                }
+                RealtimeEvent::Error { message } => {
+                    panic!(
+                        "LIVE_G4 unexpected WS error (must accept SILENT with 0 1007/1008 errors!): {message}"
+                    );
+                }
+                RealtimeEvent::Closed => {
+                    panic!("LIVE_G4 closed unexpectedly!");
+                }
+                _ => {}
+            },
+            Ok(Err(e)) => panic!("LIVE_G4 recv error: {e}"),
+            _ => {}
+        }
+    }
+    let _ = transport.close().await;
+
+    let (_, called_name, _, _) =
+        tool_called.expect("models/gemini-4-live MUST invoke a tool for moving Brave");
+    assert_eq!(
+        called_name, "manage_window",
+        "with Omarchy desktop context injected, models/gemini-4-live MUST choose manage_window (not press_keys!)"
+    );
+    let audio_ts = first_audio_at.expect("models/gemini-4-live MUST emit spoken audio");
+    let resp_ts = tool_response_sent_at.expect("toolResponse must have been sent");
+    println!(
+        "LIVE_G4_SUMMARY: tool={called_name} concurrent_audio_before_tool_done={} audio_turns={} transcripts={assistant_transcripts:?}",
+        audio_ts < resp_ts,
+        audio_turns_completed
+    );
+    assert!(
+        audio_ts < resp_ts,
+        "CONCURRENT NARRATION FAILED: first audio arrived AFTER the 1.5s tool finished!"
+    );
+    assert_eq!(
+        audio_turns_completed, 1,
+        "ZERO-REPEAT FAILED: expected exactly 1 spoken utterance with SILENT scheduling, got {audio_turns_completed} ({assistant_transcripts:?})"
+    );
+
+    // === Proof A2: Live models/gemini-4-live multi-step right-click tab closing ===
+    let cfg_ms = GeminiLiveConfig::new(url, DEFAULT_GEMINI_LIVE_MODEL)
+        .with_api_key(api_key.clone())
+        .with_system_instruction(format!(
+            "{SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION}\n\n{env_prompt}"
+        ))
+        .with_desktop_tools(true)
+        .with_non_blocking_tools(true)
+        .with_thinking_budget(Some(0))
+        .with_automatic_activity_detection(true);
+    let mut tr_ms = GeminiLiveTransport::connect(cfg_ms)
+        .await
+        .expect("connect live gemini-4-live multi-step");
+    tr_ms
+        .verify_setup(Duration::from_secs(10))
+        .await
+        .expect("multi-step setupComplete");
+    let _ = tr_ms
+        .send_video_frame("image/jpeg", &frame_jpeg)
+        .await
+        .expect("send initial multi-step jpeg");
+    tr_ms
+        .send_client_text(
+            "Close all tabs except Uber Eats in Brave. Right-click the Uber Eats tab first, and once the context menu opens, click Close other tabs.",
+        )
+        .await
+        .expect("send multi-step prompt");
+
+    let mut ms_steps: Vec<(String, serde_json::Value)> = Vec::new();
+    let ms_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < ms_deadline && ms_steps.len() < 2 {
+        match tokio::time::timeout(Duration::from_millis(250), tr_ms.next_event()).await {
+            Ok(Ok(RealtimeEvent::ToolCall {
+                call_id,
+                name,
+                arguments_json,
+            })) => {
+                let args: serde_json::Value =
+                    serde_json::from_str(&arguments_json).unwrap_or_else(|_| serde_json::json!({}));
+                println!(
+                    "LIVE_G4_MULTISTEP_CALL #{}: tool={name} args={args}",
+                    ms_steps.len() + 1
+                );
+                let is_complete_batch = name == "batch_actions"
+                    && args
+                        .get("steps")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|arr| arr.len() >= 2);
+                ms_steps.push((name.clone(), args.clone()));
+                let step_no = ms_steps.len();
+                let resp_body = if is_complete_batch || step_no >= 2 {
+                    serde_json::json!({
+                        "ok": true,
+                        "status": "executed",
+                        "step": step_no,
+                        "summary": "Right-clicked Uber Eats tab and clicked 'Close other tabs'; only Uber Eats tab remains open."
+                    })
+                } else {
+                    serde_json::json!({
+                        "ok": true,
+                        "status": "executed",
+                        "step": 1,
+                        "summary": "Right-clicked Uber Eats tab in Brave; context menu is now open with visible item 'Close other tabs'."
+                    })
+                };
+                let scheduling = if is_complete_batch || step_no >= 2 {
+                    Some("SILENT".to_owned())
+                } else {
+                    Some("WHEN_IDLE".to_owned())
+                };
+                tr_ms
+                    .send_tool_response(vec![symbiosis_audio::ToolCallResponse {
+                        id: call_id,
+                        name,
+                        response: resp_body,
+                        scheduling,
+                    }])
+                    .await
+                    .expect("send multi-step toolResponse");
+                let _ = tr_ms
+                    .send_video_frame_immediate("image/jpeg", &frame_jpeg)
+                    .await;
+                if is_complete_batch {
+                    break;
+                }
+            }
+            Ok(Ok(RealtimeEvent::Error { message })) => {
+                panic!("LIVE_G4_MULTISTEP unexpected error: {message}");
+            }
+            Ok(Ok(RealtimeEvent::Closed)) => break,
+            _ => {}
+        }
+    }
+    let _ = tr_ms.close().await;
+    println!("LIVE_G4_MULTISTEP_SUMMARY: steps={ms_steps:?}");
+    let did_right_click_then_close = if ms_steps.first().is_some_and(|(n, _)| n == "batch_actions")
+    {
+        ms_steps[0]
+            .1
+            .get("steps")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| {
+                arr.len() >= 2
+                    && arr[0].get("button").and_then(serde_json::Value::as_str) == Some("right")
+            })
+    } else {
+        ms_steps.len() >= 2
+            && ms_steps[0]
+                .1
+                .get("button")
+                .and_then(serde_json::Value::as_str)
+                == Some("right")
+    };
+    assert!(
+        did_right_click_then_close,
+        "MULTI-STEP RIGHT-CLICK FAILED: expected right-click + close-other-tabs sequence (2 chained calls or 2-step batch_actions), got {ms_steps:?}"
+    );
+
+    // === Proof B: Duplicate type_text is blocked in <4s window ===
+    let t1 = executor
+        .execute_tool_call(
+            "dup-1",
+            "type_text",
+            &serde_json::json!({ "text": "0412345678" }),
+        )
+        .await;
+    let t2 = executor
+        .execute_tool_call(
+            "dup-2",
+            "type_text",
+            &serde_json::json!({ "text": "0412345678" }),
+        )
+        .await;
+    assert_eq!(t1.status, DesktopToolStatus::Executed);
+    assert_eq!(
+        t2.response_json["status"],
+        serde_json::json!("duplicate_skipped")
+    );
+
+    // === Proof C: AudioSpeaker playback-idle watchdog auto-drains an unclosed utterance ===
+    let speaker = AudioSpeaker::spawn_null();
+    speaker.set_idle_watchdog_ms(300);
+    let watchdog_events: Arc<Mutex<Vec<PlaybackCompletion>>> = Arc::new(Mutex::new(Vec::new()));
+    let wd_ref = Arc::clone(&watchdog_events);
+    speaker.set_completion_listener(move |ev| {
+        wd_ref.lock().expect("lock").push(ev);
+    });
+    speaker.play_pcm16(vec![0u8; 4800], SAMPLE_RATE_24K); // 100ms audio, NEVER call finish_turn()!
+    assert!(
+        speaker.wait_drained(Duration::from_secs(2)).await,
+        "playback-idle watchdog MUST drain unclosed utterance automatically!"
+    );
+    let wd_done = watchdog_events.lock().expect("lock").clone();
+    assert_eq!(wd_done.len(), 1);
+    assert_eq!(wd_done[0].reason, "watchdog_drain");
+    assert!(!speaker.is_playback_active());
+
+    // === Proof D: Live ephemeral broker on port 47798 + LiveVoiceBridge flight-recorder logs ===
+    let temp_root =
+        std::env::temp_dir().join(format!("symbiosis-live-47798-{}", uuid::Uuid::new_v4()));
+    let log_dir = temp_root.join("logs");
+    let log_file = log_dir.join("session.log");
+    let config_dir = temp_root.join("config");
+    let bridge_path = temp_root.join("bridge.json");
+    let token = "live-probe-47798-token".to_owned();
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<u16>();
+    let opts = LiveBrokerOptions {
+        bind_port: 47798,
+        mode_override: None,
+        safety_profile_override: Some(ApprovalProfile::HandsFreeAuto),
+        bearer_token: Some(symbiosis_policy::SecretString::new(token.clone())),
+        config_dir: Some(config_dir.clone()),
+        bridge_path: Some(bridge_path.clone()),
+        fake_desktop: true,
+        spawn_supervisor: false,
+    };
+    let broker_task = tokio::spawn(async move {
+        let mut tx = Some(ready_tx);
+        let _ = run_live_broker(opts, |info| {
+            if let Some(ch) = tx.take() {
+                let _ = ch.send(info.addr.port());
+            }
+        })
+        .await;
+    });
+    let bound_port = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("broker 47798 startup")
+        .expect("ready");
+    assert_eq!(bound_port, 47798);
+
+    // Run a brief real LiveVoiceBridge session on isolated temp log dir to capture live stages!
+    let log_runtime = Arc::new(BrokerRuntimeState::new(
+        ApprovalProfile::HandsFreeAuto.to_runtime_mode(),
+        &fake_driver.capabilities(),
+        Some(log_dir.clone()),
+    ));
+    log_runtime.set_active_brain_display("gemini_live", "Gemini Live");
+    let _ = log_runtime.update_safety(UpdateSafetyRequest {
+        mode: Some(ApprovalProfile::HandsFreeAuto),
+        ..UpdateSafetyRequest::default()
+    });
+    let native_secret_store: Option<Arc<dyn SecretStore>> = create_native_secret_store()
+        .ok()
+        .map(|s| Arc::new(s) as Arc<dyn SecretStore>);
+    let bridge = LiveVoiceBridge::with_optional_secret_store(
+        Arc::clone(&fake_driver),
+        Arc::clone(&log_runtime),
+        native_secret_store,
+    );
+    let _ = bridge
+        .start(ApiVoiceMode::GeminiLive, VoiceInputMode::HandsFreeVad)
+        .await;
+    // Let live mic capture, video frame stream, and 10s stats heartbeat fire cleanly!
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let _ = bridge.stop().await;
+
+    let entries = log_runtime.session_logs(200).entries;
+    let stages: Vec<&str> = entries.iter().map(|e| e.stage.as_str()).collect();
+    println!("LIVE_FLIGHT_RECORDER_STAGES: {stages:?}");
+    for required in [
+        "session.start",
+        "gemini_live.ws_open",
+        "gemini_live.setup_sent",
+        "gemini_live.setup_ok",
+        "mic.on",
+        "mic.gate",
+        "mic.stats",
+        "gemini_live.video_frame",
+        "mic.off",
+        "session.stop",
+    ] {
+        assert!(
+            stages.contains(&required),
+            "missing required flight-recorder stage '{required}' in {stages:?}"
+        );
+    }
+    // Verify PII/secret redaction on temp session.log file.
+    let raw_file = std::fs::read_to_string(&log_file).expect("read temp session.log");
+    assert!(raw_file.contains("[session.start]"));
+    assert!(raw_file.contains("[session.stop]"));
+    assert!(
+        !raw_file.contains("AIza"),
+        "API key must NEVER appear in session.log!"
+    );
+
+    // Verify GET /v1/logs works over HTTP on ephemeral port 47798!
+    let mut sock = TcpStream::connect(("127.0.0.1", 47798))
+        .await
+        .expect("connect 47798");
+    let req = format!(
+        "GET /v1/logs?limit=20 HTTP/1.1\r\nHost: 127.0.0.1:47798\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes())
+        .await
+        .expect("write GET /v1/logs");
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp)
+        .await
+        .expect("read GET /v1/logs");
+    let resp_text = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 200"),
+        "expected 200 OK from port 47798 /v1/logs, got: {}",
+        resp_text.lines().next().unwrap_or("")
+    );
+
+    broker_task.abort();
+    let _ = std::fs::remove_dir_all(&temp_root);
 }

@@ -46,6 +46,16 @@ pub const DEFAULT_GEMINI_TTS_MODEL: &str = "gemini-2.5-flash-preview-tts";
 /// playback-aware echo protection covers PipeWire/USB DAC + room reverb + USB webcam capture lag.
 pub const DEFAULT_SELF_HEAR_TAIL_MS: u64 = 400;
 
+/// Strict playback-idle watchdog (ms): if no new audio chunks arrive for this duration after
+/// the ring buffer empties and `finish_turn()` was never received (e.g. Gemini Live omitted
+/// `turnComplete`), automatically drain/finalize the utterance so the mic echo guard can NEVER
+/// stay latched!
+pub const DEFAULT_PLAYBACK_IDLE_WATCHDOG_MS: u64 = 1_200;
+
+/// Maximum time a single `20 ms` Linux `pw-cat`/`paplay`/`aplay` pipe write may block before
+/// being treated as a stalled audio sink and reopened cleanly.
+const PERSISTENT_PIPE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Legacy trailing zero-amplitude silence duration constant (ms) retained for API compatibility
 /// and one-shot WAV fallback sinks (`afplay` / Windows `SoundPlayer`).
 pub const TRAILING_SILENCE_DRAIN_MS: u32 = 300;
@@ -78,13 +88,17 @@ pub struct PlaybackCompletion {
     pub sample_rate: u32,
     pub bytes_written: usize,
     pub audio_duration_ms: u64,
+    pub wall_duration_ms: u64,
     pub drain_duration_ms: u64,
     /// `"drained"` for clean turn drain, `"interrupted"` for barge-in/emergency-stop/mute,
-    /// or `"write_error"` if the audio sink pipe closed unexpectedly.
+    /// `"watchdog_drain"` when the idle watchdog auto-finalized an unclosed turn,
+    /// or `"write_timeout"` / `"write_error"` if the audio sink pipe stalled or closed.
     pub reason: String,
 }
 
 type PlaybackCompletionCallback = Arc<dyn Fn(PlaybackCompletion) + Send + Sync>;
+type StreamOpenCallback = Arc<dyn Fn(&str, u32, Option<&str>) + Send + Sync>;
+type UtteranceStartCallback = Arc<dyn Fn(&str, u32) + Send + Sync>;
 
 /// Subtle pure-Rust synthesized audio earcons giving instant audible feedback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -266,6 +280,8 @@ struct PlaybackRingState {
     turn_bytes_written: usize,
     turn_audio_ms: u64,
     turn_finishing: bool,
+    utterance_started_at: Option<Instant>,
+    last_audio_pushed_at: Option<Instant>,
     fade_out_remaining: usize,
     last_sample: i16,
     aec_ref_16k: VecDeque<Vec<f32>>,
@@ -280,6 +296,8 @@ impl PlaybackRingState {
             turn_bytes_written: 0,
             turn_audio_ms: 0,
             turn_finishing: false,
+            utterance_started_at: None,
+            last_audio_pushed_at: None,
             fade_out_remaining: 0,
             last_sample: 0,
             aec_ref_16k: VecDeque::with_capacity(MAX_AEC_REF_FRAMES),
@@ -288,7 +306,13 @@ impl PlaybackRingState {
         }
     }
 
-    fn push_pcm24(&mut self, samples: &[i16], raw_bytes: usize, dur_ms: u64) {
+    fn push_pcm24(&mut self, samples: &[i16], raw_bytes: usize, dur_ms: u64) -> bool {
+        let started_new = self.turn_bytes_written == 0;
+        let now = Instant::now();
+        if started_new {
+            self.utterance_started_at = Some(now);
+        }
+        self.last_audio_pushed_at = Some(now);
         self.turn_finishing = false;
         self.fade_out_remaining = 0;
         self.turn_bytes_written = self.turn_bytes_written.saturating_add(raw_bytes);
@@ -304,6 +328,46 @@ impl PlaybackRingState {
             }
         }
         self.pcm_24k.extend(samples.iter().copied());
+        started_new
+    }
+
+    fn take_completion(&mut self, sink_label: &str, reason: &str) -> PlaybackCompletion {
+        let wall_duration_ms = self.utterance_started_at.take().map_or(0, |ts| {
+            u64::try_from(ts.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        self.last_audio_pushed_at = None;
+        self.turn_finishing = false;
+        PlaybackCompletion {
+            sink: sink_label.to_owned(),
+            sample_rate: SAMPLE_RATE_24K,
+            bytes_written: std::mem::take(&mut self.turn_bytes_written),
+            audio_duration_ms: std::mem::take(&mut self.turn_audio_ms),
+            wall_duration_ms,
+            drain_duration_ms: 0,
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn check_idle_watchdog(
+        &mut self,
+        idle_watchdog: Duration,
+        sink_label: &str,
+    ) -> Option<PlaybackCompletion> {
+        if self.turn_finishing || !self.pcm_24k.is_empty() || self.turn_bytes_written == 0 {
+            return None;
+        }
+        let push_idle = self
+            .last_audio_pushed_at
+            .is_some_and(|ts| ts.elapsed() >= idle_watchdog);
+        let render_settled = self
+            .last_nonzero_render_at
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_millis(100));
+        if push_idle && render_settled {
+            self.last_nonzero_render_at = None;
+            Some(self.take_completion(sink_label, "watchdog_drain"))
+        } else {
+            None
+        }
     }
 
     /// Pulls exactly `count` `24 kHz` mono `i16` samples (zero-padded if idle/underrun),
@@ -358,15 +422,7 @@ impl PlaybackRingState {
 
         let completion =
             if self.turn_finishing && self.pcm_24k.is_empty() && self.turn_bytes_written > 0 {
-                self.turn_finishing = false;
-                Some(PlaybackCompletion {
-                    sink: sink_label.to_owned(),
-                    sample_rate: SAMPLE_RATE_24K,
-                    bytes_written: std::mem::take(&mut self.turn_bytes_written),
-                    audio_duration_ms: std::mem::take(&mut self.turn_audio_ms),
-                    drain_duration_ms: 0,
-                    reason: "drained".to_owned(),
-                })
+                Some(self.take_completion(sink_label, "drained"))
             } else {
                 None
             };
@@ -375,6 +431,10 @@ impl PlaybackRingState {
     }
 
     fn flush_immediate(&mut self, sink_label: &str) -> Option<PlaybackCompletion> {
+        self.flush_with_reason(sink_label, "interrupted")
+    }
+
+    fn flush_with_reason(&mut self, sink_label: &str, reason: &str) -> Option<PlaybackCompletion> {
         let had_data = !self.pcm_24k.is_empty() || self.turn_bytes_written > 0;
         self.pcm_24k.clear();
         self.turn_finishing = false;
@@ -384,15 +444,10 @@ impl PlaybackRingState {
             self.fade_out_remaining = FADE_OUT_SAMPLES_24K;
         }
         if had_data {
-            Some(PlaybackCompletion {
-                sink: sink_label.to_owned(),
-                sample_rate: SAMPLE_RATE_24K,
-                bytes_written: std::mem::take(&mut self.turn_bytes_written),
-                audio_duration_ms: std::mem::take(&mut self.turn_audio_ms),
-                drain_duration_ms: 0,
-                reason: "interrupted".to_owned(),
-            })
+            Some(self.take_completion(sink_label, reason))
         } else {
+            self.utterance_started_at = None;
+            self.last_audio_pushed_at = None;
             None
         }
     }
@@ -426,12 +481,15 @@ pub struct AudioSpeaker {
     ring: Arc<StdMutex<PlaybackRingState>>,
     muted: Arc<AtomicBool>,
     audio_end_ms: Arc<AtomicU64>,
+    idle_watchdog_ms: Arc<AtomicU64>,
     target_sink: Arc<StdMutex<Option<String>>>,
     sink_kind: PlaybackSinkKind,
     drain_notify: Arc<Notify>,
     in_flight: Arc<AtomicBool>,
     spawn_counter: Arc<AtomicU64>,
     completion_cb: Arc<StdMutex<Option<PlaybackCompletionCallback>>>,
+    stream_open_cb: Arc<StdMutex<Option<StreamOpenCallback>>>,
+    utterance_start_cb: Arc<StdMutex<Option<UtteranceStartCallback>>>,
     _drop_guard: Arc<SpeakerDropGuard>,
 }
 
@@ -463,21 +521,29 @@ impl AudioSpeaker {
         let ring = Arc::new(StdMutex::new(PlaybackRingState::new()));
         let muted = Arc::new(AtomicBool::new(false));
         let audio_end_ms = Arc::new(AtomicU64::new(0));
+        let idle_watchdog_ms = Arc::new(AtomicU64::new(DEFAULT_PLAYBACK_IDLE_WATCHDOG_MS));
         let target_sink: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let drain_notify = Arc::new(Notify::new());
         let in_flight = Arc::new(AtomicBool::new(false));
         let spawn_counter = Arc::new(AtomicU64::new(0));
         let completion_cb: Arc<StdMutex<Option<PlaybackCompletionCallback>>> =
             Arc::new(StdMutex::new(None));
+        let stream_open_cb: Arc<StdMutex<Option<StreamOpenCallback>>> =
+            Arc::new(StdMutex::new(None));
+        let utterance_start_cb: Arc<StdMutex<Option<UtteranceStartCallback>>> =
+            Arc::new(StdMutex::new(None));
 
         let worker_sink = sink_kind.clone();
         let worker_ring = Arc::clone(&ring);
         let worker_muted = Arc::clone(&muted);
+        let worker_audio_end_ms = Arc::clone(&audio_end_ms);
+        let worker_idle_watchdog_ms = Arc::clone(&idle_watchdog_ms);
         let worker_target_sink = Arc::clone(&target_sink);
         let worker_notify = Arc::clone(&drain_notify);
         let worker_in_flight = Arc::clone(&in_flight);
         let worker_spawns = Arc::clone(&spawn_counter);
         let worker_cb = Arc::clone(&completion_cb);
+        let worker_stream_open_cb = Arc::clone(&stream_open_cb);
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -485,11 +551,14 @@ impl AudioSpeaker {
                     worker_sink,
                     worker_ring,
                     worker_muted,
+                    worker_audio_end_ms,
+                    worker_idle_watchdog_ms,
                     worker_target_sink,
                     worker_notify,
                     worker_in_flight,
                     worker_spawns,
                     worker_cb,
+                    worker_stream_open_cb,
                     rx,
                 )
                 .await;
@@ -503,12 +572,15 @@ impl AudioSpeaker {
             ring,
             muted,
             audio_end_ms,
+            idle_watchdog_ms,
             target_sink,
             sink_kind,
             drain_notify,
             in_flight,
             spawn_counter,
             completion_cb,
+            stream_open_cb,
+            utterance_start_cb,
             _drop_guard: drop_guard,
         }
     }
@@ -565,6 +637,35 @@ impl AudioSpeaker {
             .completion_cb
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(cb));
+    }
+
+    /// Registers a callback invoked whenever the persistent OS audio output stream opens.
+    pub fn set_stream_open_listener<F>(&self, cb: F)
+    where
+        F: Fn(&str, u32, Option<&str>) + Send + Sync + 'static,
+    {
+        *self
+            .stream_open_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(cb));
+    }
+
+    /// Registers a callback invoked when the first audio chunk of a new utterance begins playing.
+    pub fn set_utterance_start_listener<F>(&self, cb: F)
+    where
+        F: Fn(&str, u32) + Send + Sync + 'static,
+    {
+        *self
+            .utterance_start_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(cb));
+    }
+
+    /// Configures the playback-idle watchdog timeout (ms) that auto-drains an unclosed utterance
+    /// if no new chunks arrive after the ring buffer empties (default `1200 ms`).
+    pub fn set_idle_watchdog_ms(&self, ms: u64) {
+        self.idle_watchdog_ms
+            .store(ms.clamp(80, 30_000), Ordering::Release);
     }
 
     pub const fn sink_kind(&self) -> &PlaybackSinkKind {
@@ -694,12 +795,22 @@ impl AudioSpeaker {
 
         self.mark_speaking_for_ms(dur);
         self.in_flight.store(true, Ordering::Release);
-        {
+        let started_new = {
             let mut guard = self
                 .ring
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push_pcm24(&samples_24k, raw_len, dur);
+            guard.push_pcm24(&samples_24k, raw_len, dur)
+        };
+        if started_new {
+            let listener = self
+                .utterance_start_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(f) = listener {
+                f(self.sink_kind.as_str(), SAMPLE_RATE_24K);
+            }
         }
         let _ = self.tx.try_send(SpeakerCommand::Wake);
     }
@@ -729,6 +840,7 @@ impl AudioSpeaker {
         }
         let pcm16_le = synthesize_earcon_pcm16(kind, SAMPLE_RATE_24K);
         self.play_pcm16(pcm16_le, SAMPLE_RATE_24K);
+        self.finish_turn();
     }
 
     /// Immediately clears queued speaker audio in `< 1 ms` (with clickless `2 ms` fade-out)
@@ -893,15 +1005,7 @@ impl PersistentCpalHandle {
                             && guard.pcm_24k.is_empty()
                             && guard.turn_bytes_written > 0
                         {
-                            guard.turn_finishing = false;
-                            let report = PlaybackCompletion {
-                                sink: "cpal".to_owned(),
-                                sample_rate: SAMPLE_RATE_24K,
-                                bytes_written: std::mem::take(&mut guard.turn_bytes_written),
-                                audio_duration_ms: std::mem::take(&mut guard.turn_audio_ms),
-                                drain_duration_ms: 0,
-                                reason: "drained".to_owned(),
-                            };
+                            let report = guard.take_completion("cpal", "drained");
                             drop(guard);
                             emit_completion(&completion_cb, report);
                             in_flight.store(false, Ordering::Release);
@@ -1010,11 +1114,14 @@ async fn run_persistent_speaker_worker(
     sink_kind: PlaybackSinkKind,
     ring: Arc<StdMutex<PlaybackRingState>>,
     muted: Arc<AtomicBool>,
+    audio_end_ms: Arc<AtomicU64>,
+    idle_watchdog_ms: Arc<AtomicU64>,
     target_sink: Arc<StdMutex<Option<String>>>,
     drain_notify: Arc<Notify>,
     in_flight: Arc<AtomicBool>,
     spawn_counter: Arc<AtomicU64>,
     completion_cb: Arc<StdMutex<Option<PlaybackCompletionCallback>>>,
+    stream_open_cb: Arc<StdMutex<Option<StreamOpenCallback>>>,
     mut rx: mpsc::Receiver<SpeakerCommand>,
 ) {
     let mut linux_pipe: Option<PersistentLinuxPipe> = None;
@@ -1031,7 +1138,10 @@ async fn run_persistent_speaker_worker(
                 let g = ring
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                !g.pcm_24k.is_empty() || g.turn_finishing || g.fade_out_remaining > 0
+                !g.pcm_24k.is_empty()
+                    || g.turn_finishing
+                    || g.turn_bytes_written > 0
+                    || g.fade_out_remaining > 0
             };
             linux_open || ring_nonempty
         };
@@ -1061,6 +1171,7 @@ async fn run_persistent_speaker_worker(
                         &in_flight,
                         &drain_notify,
                         &completion_cb,
+                        &stream_open_cb,
                         &spawn_counter,
                     );
                 }
@@ -1075,15 +1186,7 @@ async fn run_persistent_speaker_worker(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if g.pcm_24k.is_empty() && g.turn_bytes_written > 0 {
-                            g.turn_finishing = false;
-                            Some(PlaybackCompletion {
-                                sink: sink_kind.as_str().to_owned(),
-                                sample_rate: SAMPLE_RATE_24K,
-                                bytes_written: std::mem::take(&mut g.turn_bytes_written),
-                                audio_duration_ms: std::mem::take(&mut g.turn_audio_ms),
-                                drain_duration_ms: 0,
-                                reason: "drained".to_owned(),
-                            })
+                            Some(g.take_completion(sink_kind.as_str(), "drained"))
                         } else {
                             None
                         }
@@ -1123,6 +1226,7 @@ async fn run_persistent_speaker_worker(
                             &in_flight,
                             &drain_notify,
                             &completion_cb,
+                            &stream_open_cb,
                             &spawn_counter,
                         );
                     }
@@ -1138,6 +1242,8 @@ async fn run_persistent_speaker_worker(
                 if muted.load(Ordering::Acquire) {
                     continue;
                 }
+
+                let watchdog_dur = Duration::from_millis(idle_watchdog_ms.load(Ordering::Acquire).max(80));
 
                 match sink_kind {
                     PlaybackSinkKind::NativeCpal => {
@@ -1156,10 +1262,24 @@ async fn run_persistent_speaker_worker(
                                 &in_flight,
                                 &drain_notify,
                                 &completion_cb,
+                                &stream_open_cb,
                                 &spawn_counter,
                             );
                         }
-                        // cpal audio callback drains `ring` directly at hardware clock cadence!
+                        // cpal audio callback drains `ring` directly at hardware clock cadence;
+                        // check playback-idle watchdog so unclosed turns still clear cleanly!
+                        let watchdog_ev = {
+                            let mut g = ring
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.check_idle_watchdog(watchdog_dur, sink_kind.as_str())
+                        };
+                        if let Some(ev) = watchdog_ev {
+                            audio_end_ms.store(0, Ordering::Release);
+                            emit_completion(&completion_cb, ev);
+                            in_flight.store(false, Ordering::Release);
+                            drain_notify.notify_waiters();
+                        }
                     }
                     PlaybackSinkKind::PipeWireCat
                     | PlaybackSinkKind::PulseAudioPlay
@@ -1183,29 +1303,61 @@ async fn run_persistent_speaker_worker(
                                 &in_flight,
                                 &drain_notify,
                                 &completion_cb,
+                                &stream_open_cb,
                                 &spawn_counter,
                             );
                         }
-                        let (frame_24k, had_audio, completion) = {
+                        let (frame_24k, had_audio, mut completion) = {
                             let mut g = ring
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            g.pull_frame_24k(FRAME_SAMPLES_24K, sink_kind.as_str())
+                            let (f, ha, c) = g.pull_frame_24k(FRAME_SAMPLES_24K, sink_kind.as_str());
+                            let final_c = c.or_else(|| g.check_idle_watchdog(watchdog_dur, sink_kind.as_str()));
+                            (f, ha, final_c)
                         };
 
                         if let Some(pipe) = linux_pipe.as_mut() {
                             if had_audio {
                                 pipe.last_active = Instant::now();
                             }
-                            let should_close = pipe.write_frame(&frame_24k).await.is_err()
-                                || (!had_audio
-                                    && pipe.last_active.elapsed() >= PERSISTENT_PIPE_IDLE_SUSPEND);
-                            if should_close && let Some(old) = linux_pipe.take() {
+                            let write_res = tokio::time::timeout(
+                                PERSISTENT_PIPE_WRITE_TIMEOUT,
+                                pipe.write_frame(&frame_24k),
+                            )
+                            .await;
+                            let stalled_reason = match write_res {
+                                Ok(Ok(())) => None,
+                                Ok(Err(_)) => Some("write_error"),
+                                Err(_) => Some("write_timeout"),
+                            };
+                            let idle_close = stalled_reason.is_none()
+                                && !had_audio
+                                && pipe.last_active.elapsed() >= PERSISTENT_PIPE_IDLE_SUSPEND;
+                            if (stalled_reason.is_some() || idle_close)
+                                && let Some(old) = linux_pipe.take()
+                            {
                                 old.close_cleanly().await;
+                            }
+                            if let Some(err_reason) = stalled_reason {
+                                audio_end_ms.store(0, Ordering::Release);
+                                let flushed = {
+                                    let mut g = ring
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    g.flush_with_reason(sink_kind.as_str(), err_reason)
+                                };
+                                if completion.is_none() {
+                                    completion = flushed;
+                                }
+                                in_flight.store(false, Ordering::Release);
+                                drain_notify.notify_waiters();
                             }
                         }
 
                         if let Some(ev) = completion {
+                            if ev.reason == "watchdog_drain" {
+                                audio_end_ms.store(0, Ordering::Release);
+                            }
                             emit_completion(&completion_cb, ev);
                             in_flight.store(false, Ordering::Release);
                             drain_notify.notify_waiters();
@@ -1218,21 +1370,13 @@ async fn run_persistent_speaker_worker(
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if g.pcm_24k.is_empty() && !g.turn_finishing {
-                                (Vec::new(), None)
+                                (Vec::new(), g.check_idle_watchdog(watchdog_dur, sink_kind.as_str()))
                             } else if g.turn_finishing || g.pcm_24k.len() >= FRAME_SAMPLES_24K * 10
                             {
                                 let samples: Vec<i16> = g.pcm_24k.drain(..).collect();
                                 let bytes = pcm16_to_le_bytes(&samples);
                                 let rep = if g.turn_finishing && g.turn_bytes_written > 0 {
-                                    g.turn_finishing = false;
-                                    Some(PlaybackCompletion {
-                                        sink: sink_kind.as_str().to_owned(),
-                                        sample_rate: SAMPLE_RATE_24K,
-                                        bytes_written: std::mem::take(&mut g.turn_bytes_written),
-                                        audio_duration_ms: std::mem::take(&mut g.turn_audio_ms),
-                                        drain_duration_ms: 0,
-                                        reason: "drained".to_owned(),
-                                    })
+                                    Some(g.take_completion(sink_kind.as_str(), "drained"))
                                 } else {
                                     None
                                 };
@@ -1251,13 +1395,17 @@ async fn run_persistent_speaker_worker(
                             }
                         }
                         if let Some(ev) = report {
+                            if ev.reason == "watchdog_drain" {
+                                audio_end_ms.store(0, Ordering::Release);
+                            }
                             emit_completion(&completion_cb, ev);
                             in_flight.store(false, Ordering::Release);
                             drain_notify.notify_waiters();
                         }
                     }
                     PlaybackSinkKind::HeadlessNull => {
-                        // Drain quickly in headless tests while still updating AEC reference ring.
+                        // Drain quickly in headless tests while still updating AEC reference ring
+                        // and honoring the playback-idle watchdog for unclosed turns!
                         let completion = {
                             let mut g = ring
                                 .lock()
@@ -1274,9 +1422,12 @@ async fn run_persistent_speaker_worker(
                                     break;
                                 }
                             }
-                            done
+                            done.or_else(|| g.check_idle_watchdog(watchdog_dur, sink_kind.as_str()))
                         };
                         if let Some(ev) = completion {
+                            if ev.reason == "watchdog_drain" {
+                                audio_end_ms.store(0, Ordering::Release);
+                            }
                             emit_completion(&completion_cb, ev);
                             in_flight.store(false, Ordering::Release);
                             drain_notify.notify_waiters();
@@ -1309,6 +1460,7 @@ fn ensure_persistent_sink_open(
     in_flight: &Arc<AtomicBool>,
     drain_notify: &Arc<Notify>,
     completion_cb: &Arc<StdMutex<Option<PlaybackCompletionCallback>>>,
+    stream_open_cb: &Arc<StdMutex<Option<StreamOpenCallback>>>,
     spawn_counter: &Arc<AtomicU64>,
 ) {
     match sink_kind {
@@ -1321,6 +1473,13 @@ fn ensure_persistent_sink_open(
             {
                 spawn_counter.fetch_add(1, Ordering::AcqRel);
                 *linux_pipe = Some(pipe);
+                if let Some(f) = stream_open_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
+                    f(sink_kind.as_str(), SAMPLE_RATE_24K, target_sink);
+                }
             }
         }
         PlaybackSinkKind::NativeCpal => {
@@ -1335,6 +1494,13 @@ fn ensure_persistent_sink_open(
                     Ok(h) => {
                         spawn_counter.fetch_add(1, Ordering::AcqRel);
                         *cpal_handle = Some(h);
+                        if let Some(f) = stream_open_cb
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                        {
+                            f(sink_kind.as_str(), SAMPLE_RATE_24K, None);
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "cpal persistent playback unavailable");
@@ -1343,11 +1509,25 @@ fn ensure_persistent_sink_open(
             }
             #[cfg(not(any(feature = "native-audio", target_os = "macos", target_os = "windows")))]
             {
-                let _ = (ring, in_flight, drain_notify, completion_cb, spawn_counter);
+                let _ = (
+                    ring,
+                    in_flight,
+                    drain_notify,
+                    completion_cb,
+                    stream_open_cb,
+                    spawn_counter,
+                );
             }
         }
         _ => {
-            let _ = (ring, in_flight, drain_notify, completion_cb, spawn_counter);
+            let _ = (
+                ring,
+                in_flight,
+                drain_notify,
+                completion_cb,
+                stream_open_cb,
+                spawn_counter,
+            );
         }
     }
 }
@@ -1778,5 +1958,50 @@ mod tests {
             .take_aec_reference_frame()
             .expect("persistent speaker must supply 16 kHz AEC reference frames");
         assert_eq!(aec_ref.len(), FRAME_SAMPLES_16K);
+    }
+
+    #[tokio::test]
+    async fn playback_idle_watchdog_drains_unclosed_utterance_and_clears_playback_gate() {
+        let speaker = AudioSpeaker::spawn_null();
+        speaker.set_idle_watchdog_ms(140);
+
+        let completions: Arc<StdMutex<Vec<PlaybackCompletion>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let cb_list = Arc::clone(&completions);
+        speaker.set_completion_listener(move |ev| {
+            cb_list
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ev);
+        });
+
+        let started = Arc::new(AtomicU64::new(0));
+        let started_cb = Arc::clone(&started);
+        speaker.set_utterance_start_listener(move |_, _| {
+            started_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        // Push audio WITHOUT ever calling `finish_turn()` (simulates Gemini omitting turnComplete).
+        let chime = synthesize_earcon_pcm16(EarconKind::CommandHeard, SAMPLE_RATE_24K);
+        let expected_bytes = chime.len();
+        speaker.play_pcm16(chime, SAMPLE_RATE_24K);
+
+        assert!(
+            speaker.wait_drained(Duration::from_secs(2)).await,
+            "idle watchdog MUST automatically drain an unclosed utterance"
+        );
+        assert!(
+            !speaker.is_playback_active(),
+            "playback_active MUST be false after watchdog_drain so mic gate can never stay stuck"
+        );
+        assert_eq!(started.load(Ordering::Acquire), 1);
+
+        let events = completions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].bytes_written, expected_bytes);
+        assert_eq!(events[0].reason, "watchdog_drain");
     }
 }

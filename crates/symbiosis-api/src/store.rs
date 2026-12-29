@@ -512,8 +512,9 @@ impl BrokerRuntimeState {
     }
 
     pub fn set_mode(&self, mode: Mode) {
-        let (session_id, island, ts) = {
+        let (prev_mode, session_id, island, ts) = {
             let mut guard = self.write_state();
+            let prev = guard.mode;
             guard.mode = mode;
             guard.island.mode = mode;
             guard.island.status_text = match mode {
@@ -522,8 +523,20 @@ impl BrokerRuntimeState {
                 Mode::ConfirmRisky => "Ready · Foreground Voice".to_owned(),
                 Mode::Preempted => "Preempted · Hardware Stop".to_owned(),
             };
-            (guard.session_id.clone(), guard.island.clone(), now_ms())
+            (
+                prev,
+                guard.session_id.clone(),
+                guard.island.clone(),
+                now_ms(),
+            )
         };
+        if prev_mode != mode {
+            self.log_session(
+                "INFO",
+                "mode.change",
+                &format!("from={prev_mode:?} to={mode:?}"),
+            );
+        }
         self.publish(BrokerStreamEvent::Session {
             event: SessionEvent::ModeChanged {
                 session_id,

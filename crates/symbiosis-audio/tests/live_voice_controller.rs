@@ -1829,3 +1829,116 @@ async fn playback_echo_guard_blocks_self_echo_in_hw_and_sw_modes_while_allowing_
     ctrl.shutdown().await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn gemini_live_emits_session_opened_generation_complete_and_mic_gate_telemetry() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gen_complete mock");
+    let addr = listener.local_addr().expect("addr");
+
+    let srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+        {
+            // Read setup message and respond with setupComplete
+            let _ = ws.next().await;
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "setupComplete": {} }).to_string().into(),
+                ))
+                .await;
+            // Send generationComplete WITHOUT turnComplete (simulates non-blocking Gemini turn!)
+            let _ = ws
+                .send(Message::Text(
+                    json!({
+                        "serverContent": {
+                            "outputTranscription": { "text": "Moving Brave over." },
+                            "generationComplete": true
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            // Keep open briefly until client shuts down.
+            while let Some(Ok(_)) = ws.next().await {}
+        }
+    });
+
+    let mut ctrl = LiveVoiceController::new(LiveVoiceConfig {
+        mode: VoiceMode::GeminiLive,
+        trigger: ListeningTrigger::HandsFreeVad,
+        gemini_live: Some(
+            GeminiLiveConfig::new(format!("ws://{addr}"), "models/gemini-4-live")
+                .with_desktop_tools(true)
+                .with_non_blocking_tools(true),
+        ),
+        ..LiveVoiceConfig::default()
+    });
+    let mut rx = ctrl.subscribe();
+    ctrl.start_listening().await.expect("connect mock gemini");
+
+    let mut saw_opened = false;
+    let mut saw_gen_complete = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !(saw_opened && saw_gen_complete) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            match ev {
+                VoiceEvent::SessionOpened {
+                    model,
+                    non_blocking,
+                    ..
+                } => {
+                    assert_eq!(model, "models/gemini-4-live");
+                    assert!(non_blocking);
+                    saw_opened = true;
+                }
+                VoiceEvent::AssistantGenerationComplete => {
+                    saw_gen_complete = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_opened, "expected VoiceEvent::SessionOpened");
+    assert!(
+        saw_gen_complete,
+        "expected VoiceEvent::AssistantGenerationComplete"
+    );
+
+    // Verify MicGateState telemetry transitions: Open -> PlaybackEchoGuard -> RealtimeInputPaused.
+    let quiet = generate_speech_like_frame(0, 0.01);
+    let tel_open = ctrl
+        .process_frame_with_telemetry(&make_frame(&quiet, 0), None, false)
+        .await
+        .expect("open frame");
+    assert_eq!(tel_open.gate_state, symbiosis_audio::MicGateState::Open);
+    assert!(tel_open.sent_to_cloud);
+    assert!(!tel_open.gated);
+
+    let tel_echo = ctrl
+        .process_frame_with_telemetry(&make_frame(&quiet, 1), None, true)
+        .await
+        .expect("echo gated frame");
+    assert_eq!(
+        tel_echo.gate_state,
+        symbiosis_audio::MicGateState::PlaybackEchoGuard
+    );
+    assert!(tel_echo.gated);
+
+    ctrl.tool_call_pause_flag().store(true, Ordering::Release);
+    let tel_paused = ctrl
+        .process_frame_with_telemetry(&make_frame(&quiet, 2), None, false)
+        .await
+        .expect("paused frame");
+    assert_eq!(
+        tel_paused.gate_state,
+        symbiosis_audio::MicGateState::RealtimeInputPaused
+    );
+    assert!(!tel_paused.sent_to_cloud);
+    assert!(tel_paused.gated);
+
+    ctrl.shutdown().await;
+    srv.abort();
+}

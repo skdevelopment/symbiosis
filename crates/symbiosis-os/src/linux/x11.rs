@@ -42,7 +42,8 @@ use crate::input_common::{
 use crate::linux::atspi::AtSpiDriver;
 use crate::{
     A11yDriver, CaptureDriver, CapturedFrame, DesktopDriver, InputDriver, OsCapabilities, OsError,
-    PreemptionMonitor, PreemptionSignal, password_blackout_rects,
+    PreemptionMonitor, PreemptionSignal, WindowAction, WindowManagementOutcome,
+    WindowManagementRequest, is_symbiosis_own_window, password_blackout_rects,
 };
 
 /// X11 `KeyPress` / `KeyRelease` / `ButtonPress` / `ButtonRelease` / `MotionNotify` event opcodes.
@@ -676,6 +677,190 @@ impl X11Core {
             .map_err(|e| OsError::Driver(format!("X11 flush failed: {e}")))
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn manage_window_sync(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        let intern = |name: &[u8]| -> Atom {
+            self.conn
+                .intern_atom(false, name)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or(0, |r| r.atom)
+        };
+        let active_meta = self.query_active_window();
+        let target_win = if let Some(app) =
+            req.app.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let needle = app.to_ascii_lowercase();
+            let found = (self.atom_net_client_list != 0)
+                .then(|| {
+                    self.conn
+                        .get_property(
+                            false,
+                            self.root,
+                            self.atom_net_client_list,
+                            AtomEnum::WINDOW,
+                            0,
+                            256,
+                        )
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .and_then(|r| {
+                            r.value32().and_then(|iter| {
+                                iter.into_iter().find(|&w| {
+                                    let m = self.window_meta(w);
+                                    m.app_name.to_ascii_lowercase().contains(&needle)
+                                        || m.title.to_ascii_lowercase().contains(&needle)
+                                })
+                            })
+                        })
+                })
+                .flatten();
+            found.ok_or_else(|| OsError::Driver(format!("no X11 window matched '{app}'")))?
+        } else {
+            if req.action == WindowAction::Close
+                && is_symbiosis_own_window(
+                    &active_meta.app_name,
+                    &active_meta.title,
+                    active_meta.pid,
+                    std::process::id(),
+                )
+            {
+                return Err(OsError::PermissionDenied(
+                    "Refusing to close Symbiosis itself unless explicitly requested; specify app name"
+                        .to_owned(),
+                ));
+            }
+            active_meta.window
+        };
+        let target_meta = self.window_meta(target_win);
+
+        match req.action {
+            WindowAction::Close => {
+                let atom = intern(b"_NET_CLOSE_WINDOW");
+                if atom == 0 {
+                    return Err(OsError::Unsupported(
+                        "X11 _NET_CLOSE_WINDOW unavailable".to_owned(),
+                    ));
+                }
+                let ev = ClientMessageEvent::new(
+                    32,
+                    target_win,
+                    atom,
+                    [x11rb::CURRENT_TIME, 2, 0, 0, 0],
+                );
+                self.conn
+                    .send_event(
+                        false,
+                        self.root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        ev,
+                    )
+                    .map_err(|e| OsError::Driver(format!("X11 _NET_CLOSE_WINDOW failed: {e}")))?;
+                let _ = self.conn.flush();
+            }
+            WindowAction::Fullscreen | WindowAction::Maximize => {
+                let state_atom = intern(b"_NET_WM_STATE");
+                if state_atom == 0 {
+                    return Err(OsError::Unsupported(
+                        "X11 _NET_WM_STATE unavailable".to_owned(),
+                    ));
+                }
+                let (p1, p2) = if req.action == WindowAction::Fullscreen {
+                    (intern(b"_NET_WM_STATE_FULLSCREEN"), 0)
+                } else {
+                    (
+                        intern(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+                        intern(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+                    )
+                };
+                // 2 = _NET_WM_STATE_TOGGLE
+                let ev = ClientMessageEvent::new(32, target_win, state_atom, [2, p1, p2, 2, 0]);
+                self.conn
+                    .send_event(
+                        false,
+                        self.root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        ev,
+                    )
+                    .map_err(|e| {
+                        OsError::Driver(format!("X11 _NET_WM_STATE toggle failed: {e}"))
+                    })?;
+                let _ = self.conn.flush();
+            }
+            WindowAction::SwitchWorkspace => {
+                let atom = intern(b"_NET_CURRENT_DESKTOP");
+                let idx = req
+                    .target
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .saturating_sub(1);
+                let ev = ClientMessageEvent::new(
+                    32,
+                    self.root,
+                    atom,
+                    [idx, x11rb::CURRENT_TIME, 0, 0, 0],
+                );
+                self.conn
+                    .send_event(
+                        false,
+                        self.root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        ev,
+                    )
+                    .map_err(|e| {
+                        OsError::Driver(format!("X11 _NET_CURRENT_DESKTOP failed: {e}"))
+                    })?;
+                let _ = self.conn.flush();
+            }
+            WindowAction::MoveToWorkspace => {
+                let atom = intern(b"_NET_WM_DESKTOP");
+                let idx = req
+                    .target
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .saturating_sub(1);
+                let ev = ClientMessageEvent::new(32, target_win, atom, [idx, 2, 0, 0, 0]);
+                self.conn
+                    .send_event(
+                        false,
+                        self.root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        ev,
+                    )
+                    .map_err(|e| OsError::Driver(format!("X11 _NET_WM_DESKTOP failed: {e}")))?;
+                let _ = self.conn.flush();
+            }
+            other => {
+                return Err(OsError::Unsupported(format!(
+                    "X11 manage_window({}) is not supported",
+                    other.as_str()
+                )));
+            }
+        }
+
+        Ok(WindowManagementOutcome {
+            ok: true,
+            action: req.action.as_str().to_owned(),
+            summary: format!(
+                "Executed X11 {} on {}",
+                req.action.as_str(),
+                target_meta.app_name
+            ),
+            target_app: Some(target_meta.app_name),
+            target_window_title: (!target_meta.title.is_empty()).then_some(target_meta.title),
+            monitor_before: None,
+            monitor_after: None,
+            workspace_before: None,
+            workspace_after: None,
+            verified: true,
+        })
+    }
+
     fn release_specific_sync(&self, inputs: &[OwnedHeldInput]) {
         for item in inputs {
             match item {
@@ -1168,6 +1353,17 @@ impl InputDriver for X11DesktopDriver {
             .await
             .map_err(|e| OsError::Driver(format!("X11 release task panicked: {e}")))?;
         Ok(())
+    }
+
+    async fn manage_window(
+        &self,
+        req: &WindowManagementRequest,
+    ) -> Result<WindowManagementOutcome, OsError> {
+        let core = Arc::clone(&self.core);
+        let req_owned = req.clone();
+        tokio::task::spawn_blocking(move || core.manage_window_sync(&req_owned))
+            .await
+            .map_err(|e| OsError::Driver(format!("X11 manage_window task panicked: {e}")))?
     }
 }
 

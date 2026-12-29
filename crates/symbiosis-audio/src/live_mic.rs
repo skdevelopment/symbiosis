@@ -571,7 +571,7 @@ impl Default for PipeWireSubprocessConfig {
             command_override: None,
             max_restart_attempts: 5,
             restart_backoff_ms: 250,
-            read_timeout_ms: 2_000,
+            read_timeout_ms: 4_000,
         }
     }
 }
