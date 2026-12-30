@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use symbiosis_api::{
     BrokerRuntimeState, MicTestResponse, VoiceDevicesResponse, VoiceInputDeviceView,
     VoiceInputMode, VoiceMode as ApiVoiceMode, VoiceReadinessSnapshot, VoiceTranscriptRequest,
+    sanitize_assistant_transcript,
 };
 use symbiosis_audio::{
     AudioDeviceBackend, AudioDeviceConfig, AudioSpeaker, DEFAULT_GEMINI_LIVE_MODEL, EarconKind,
@@ -177,7 +178,7 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
     /// and played to speakers with self-hearing suppression; it NEVER dispatches commands.
     pub fn speak_reply_in_background(&self, text: impl Into<String>) {
         let reply = text.into();
-        let clean = reply.trim().to_owned();
+        let clean = sanitize_assistant_transcript(&reply);
         if clean.is_empty() {
             return;
         }
@@ -935,7 +936,7 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
 
                 let flush_assistant_transcript =
                     |buf: &mut String, rt: &BrokerRuntimeState, reason: &str| {
-                        let clean = buf.trim().to_owned();
+                        let clean = sanitize_assistant_transcript(buf);
                         buf.clear();
                         if !clean.is_empty() {
                             rt.log_session(
@@ -1135,7 +1136,11 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                     );
                                 }
                                 Ok(VoiceEvent::AssistantTranscript { text, is_final, .. }) => {
-                                    event_runtime.publish_assistant_transcript(&text, is_final);
+                                    let clean_piece = sanitize_assistant_transcript(&text);
+                                    if !clean_piece.is_empty() {
+                                        event_runtime
+                                            .publish_assistant_transcript(&clean_piece, is_final);
+                                    }
                                     let piece = text.trim();
                                     if !piece.is_empty() {
                                         if !assistant_transcript_buf.is_empty()
@@ -1158,6 +1163,12 @@ impl<D: DesktopDriver + 'static> LiveVoiceBridge<D> {
                                     sample_rate,
                                 }) => {
                                     assistant_spoke_for_turn.store(true, Ordering::Release);
+                                    // If the speaker drained via idle watchdog since our last
+                                    // audio chunk, treat this as a fresh utterance start so TTFA
+                                    // telemetry stays accurate!
+                                    if utterance_audio_started && !event_speaker.is_playback_active() {
+                                        utterance_audio_started = false;
+                                    }
                                     if !utterance_audio_started {
                                         utterance_audio_started = true;
                                         let (ttfa_ms, from_label) = turn_ref_at.map_or(

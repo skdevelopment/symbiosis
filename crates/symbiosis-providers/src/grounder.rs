@@ -61,9 +61,16 @@ pub const DEFAULT_CLAUDE_GROUNDER_MODEL: &str = "claude-sonnet-4-6";
 /// Default `OpenRouter` hosted screen-trained grounding model.
 pub const DEFAULT_OPENROUTER_GROUNDER_MODEL: &str = "bytedance/ui-tars-1.5-7b";
 
-/// Default bounded timeout for any single grounder request (`4000 ms`, giving generous
-/// headroom over typical `1.5–2.2 s` cloud vision grounding without spurious timeouts).
-pub const DEFAULT_GROUNDER_TIMEOUT_MS: u64 = 4_000;
+/// Default bounded timeout for any single grounder request (`4500 ms`, giving generous
+/// headroom over typical `1.8–3.5 s` cloud vision grounding without spurious timeouts).
+pub const DEFAULT_GROUNDER_TIMEOUT_MS: u64 = 4_500;
+
+/// Legacy v0.1 default grounder timeout (`2500 ms`) automatically upgraded for cloud
+/// grounders when loaded unchanged from older user configs.
+pub const LEGACY_DEFAULT_GROUNDER_TIMEOUT_MS: u64 = 2_500;
+
+/// Maximum configurable grounder timeout (`10000 ms`).
+pub const MAX_GROUNDER_TIMEOUT_MS: u64 = 10_000;
 
 /// Health probe timeout for local `llama-server` (`300 ms`).
 pub const LOCAL_LLAMA_HEALTH_TIMEOUT_MS: u64 = 300;
@@ -1160,7 +1167,7 @@ impl LocalLlamaGrounder {
         timeout_ms: u64,
     ) -> Result<Self, GrounderError> {
         let url = base_url.into();
-        let timeout = Duration::from_millis(timeout_ms.clamp(200, 5_000));
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, MAX_GROUNDER_TIMEOUT_MS));
         let cfg = HttpTransportConfig {
             connect_timeout: Duration::from_millis(500).min(timeout),
             request_timeout: timeout + Duration::from_millis(250),
@@ -1243,7 +1250,8 @@ impl GuiGrounder for LocalLlamaGrounder {
         .await
         .map_err(|_| GrounderError::Timeout {
             backend: "local_llama".to_owned(),
-            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+            timeout_ms: u64::try_from(self.timeout.as_millis())
+                .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
         })?;
 
         // Gracefully retry without `response_format` if a specific local server rejects JSON schema.
@@ -1261,7 +1269,8 @@ impl GuiGrounder for LocalLlamaGrounder {
                 .await
                 .map_err(|_| GrounderError::Timeout {
                     backend: "local_llama".to_owned(),
-                    timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+                    timeout_ms: u64::try_from(self.timeout.as_millis())
+                        .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
                 })??
             }
             Err(err) => return Err(err.into()),
@@ -1318,7 +1327,7 @@ impl GeminiComputerUseGrounder {
         model: impl Into<String>,
         timeout_ms: u64,
     ) -> Result<Self, GrounderError> {
-        let timeout = Duration::from_millis(timeout_ms.clamp(200, 5_000));
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, MAX_GROUNDER_TIMEOUT_MS));
         let cfg = HttpTransportConfig {
             connect_timeout: timeout,
             request_timeout: timeout + Duration::from_millis(250),
@@ -1439,7 +1448,8 @@ impl GeminiComputerUseGrounder {
         .await
         .map_err(|_| GrounderError::Timeout {
             backend: "gemini_computer_use".to_owned(),
-            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+            timeout_ms: u64::try_from(self.timeout.as_millis())
+                .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
         })??;
 
         let val: Value = serde_json::from_str(&raw)
@@ -1554,7 +1564,7 @@ impl OpenAiComputerUseGrounder {
         model: impl Into<String>,
         timeout_ms: u64,
     ) -> Result<Self, GrounderError> {
-        let timeout = Duration::from_millis(timeout_ms.clamp(200, 5_000));
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, MAX_GROUNDER_TIMEOUT_MS));
         let cfg = HttpTransportConfig {
             connect_timeout: timeout,
             request_timeout: timeout + Duration::from_millis(250),
@@ -1623,7 +1633,8 @@ impl GuiGrounder for OpenAiComputerUseGrounder {
         .await
         .map_err(|_| GrounderError::Timeout {
             backend: "openai_computer_use".to_owned(),
-            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+            timeout_ms: u64::try_from(self.timeout.as_millis())
+                .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
         })??;
 
         let val: Value = serde_json::from_str(&raw)
@@ -1671,7 +1682,7 @@ impl ClaudeComputerUseGrounder {
         model: impl Into<String>,
         timeout_ms: u64,
     ) -> Result<Self, GrounderError> {
-        let timeout = Duration::from_millis(timeout_ms.clamp(200, 5_000));
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, MAX_GROUNDER_TIMEOUT_MS));
         let cfg = HttpTransportConfig {
             connect_timeout: timeout,
             request_timeout: timeout + Duration::from_millis(250),
@@ -1739,7 +1750,8 @@ impl GuiGrounder for ClaudeComputerUseGrounder {
         .await
         .map_err(|_| GrounderError::Timeout {
             backend: "claude_computer_use".to_owned(),
-            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+            timeout_ms: u64::try_from(self.timeout.as_millis())
+                .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
         })??;
 
         let val: Value = serde_json::from_str(&raw)
@@ -1796,7 +1808,7 @@ impl OpenRouterGuiGrounder {
         model: impl Into<String>,
         timeout_ms: u64,
     ) -> Result<Self, GrounderError> {
-        let timeout = Duration::from_millis(timeout_ms.clamp(200, 5_000));
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, MAX_GROUNDER_TIMEOUT_MS));
         let cfg = HttpTransportConfig {
             connect_timeout: timeout,
             request_timeout: timeout + Duration::from_millis(250),
@@ -1872,7 +1884,8 @@ impl GuiGrounder for OpenRouterGuiGrounder {
         .await
         .map_err(|_| GrounderError::Timeout {
             backend: "openrouter_gui".to_owned(),
-            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+            timeout_ms: u64::try_from(self.timeout.as_millis())
+                .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
         })?;
 
         let raw = match raw_res {
@@ -1889,7 +1902,8 @@ impl GuiGrounder for OpenRouterGuiGrounder {
                 .await
                 .map_err(|_| GrounderError::Timeout {
                     backend: "openrouter_gui".to_owned(),
-                    timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+                    timeout_ms: u64::try_from(self.timeout.as_millis())
+                        .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
                 })??
             }
             Err(err) => return Err(err.into()),
@@ -1952,7 +1966,7 @@ impl AutoCascadeGrounder {
         Self {
             local,
             cloud,
-            timeout: Duration::from_millis(timeout_ms.clamp(200, 5_000)),
+            timeout: Duration::from_millis(timeout_ms.clamp(200, MAX_GROUNDER_TIMEOUT_MS)),
             local_health_cache: RwLock::new(None),
         }
     }
@@ -2002,7 +2016,8 @@ impl GuiGrounder for AutoCascadeGrounder {
                     *self.local_health_cache.write().await = Some((Instant::now(), false));
                     last_err = Some(GrounderError::Timeout {
                         backend: "local_llama".to_owned(),
-                        timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+                        timeout_ms: u64::try_from(self.timeout.as_millis())
+                            .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
                     });
                 }
             }
@@ -2014,7 +2029,8 @@ impl GuiGrounder for AutoCascadeGrounder {
                 Ok(res) => res,
                 Err(_) => Err(GrounderError::Timeout {
                     backend: cloud.backend_name().to_owned(),
-                    timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(2_500),
+                    timeout_ms: u64::try_from(self.timeout.as_millis())
+                        .unwrap_or(DEFAULT_GROUNDER_TIMEOUT_MS),
                 }),
             };
         }

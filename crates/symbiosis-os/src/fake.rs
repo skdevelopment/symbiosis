@@ -302,12 +302,18 @@ impl InputDriver for FakeDesktop {
                 .filter(|s| !s.is_empty());
             if let Some(req) = requested {
                 let req_lower = req.to_ascii_lowercase();
+                let generic_browser = crate::app_launch::is_generic_browser_request(req);
                 let matched = guard
                     .all_visible_windows
                     .iter()
                     .chain(guard.visible_windows.iter())
                     .find(|w| {
+                        if generic_browser && crate::app_launch::is_chromium_pwa_class(&w.app_name)
+                        {
+                            return false;
+                        }
                         let app_l = w.app_name.to_ascii_lowercase();
+                        let title_l = w.title.to_ascii_lowercase();
                         app_l == req_lower
                             || app_l.contains(&req_lower)
                             || req_lower.contains(&app_l)
@@ -315,6 +321,7 @@ impl InputDriver for FakeDesktop {
                                 .rsplit('.')
                                 .next()
                                 .is_some_and(|tail| tail == req_lower || tail.contains(&req_lower))
+                            || (!generic_browser && title_l.contains(&req_lower))
                     })
                     .cloned();
                 if let Some(win) = matched {

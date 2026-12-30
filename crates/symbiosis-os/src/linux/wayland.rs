@@ -3164,7 +3164,8 @@ fn spawn_wayland_preemption_thread(
                             preemption_gate.anchor_baseline(pt, unix_now_ms());
                         } else if last_seen != Some(pt) {
                             last_seen = Some(pt);
-                            let is_synthetic = {
+                            let now_ms = unix_now_ms();
+                            let is_synthetic = preemption_gate.is_synthetic_suppressed(now_ms) || {
                                 let guard = last_synthetic_cursor
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3174,10 +3175,11 @@ fn spawn_wayland_preemption_thread(
                                         && s_pt.y.abs_diff(pt.y) <= 12
                                 })
                             };
-                            if !is_synthetic
-                                && preemption_gate
-                                    .on_physical_pointer(pt, unix_now_ms(), 4_000)
-                                    .is_some()
+                            if is_synthetic {
+                                preemption_gate.anchor_baseline(pt, now_ms);
+                            } else if preemption_gate
+                                .on_physical_pointer(pt, now_ms, 4_000)
+                                .is_some()
                             {
                                 release_channel.trigger_release();
                             }
@@ -4793,6 +4795,7 @@ fn match_hyprland_client_from_json(
     if needle.is_empty() {
         return None;
     }
+    let generic_browser_req = crate::app_launch::is_generic_browser_request(app);
 
     let mut best: Option<((u8, u8, i64), HyprlandClientMatch)> = None;
     for client in clients {
@@ -4815,6 +4818,16 @@ fn match_hyprland_client_from_json(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
 
+        // Strictly exclude Chromium/Brave/Chrome/Edge PWA web-app windows (e.g.
+        // `brave-<32char>-Default` / `servicebay`) when the user asks for the generic browser!
+        // They remain matchable when the user specifically requests the PWA's name/title.
+        if generic_browser_req
+            && (crate::app_launch::is_chromium_pwa_class(&matched.class)
+                || crate::app_launch::is_chromium_pwa_class(initial_class))
+        {
+            continue;
+        }
+
         let class_norm = normalize_hypr_match_token(&matched.class);
         let class_tail_norm = matched
             .class
@@ -4825,7 +4838,19 @@ fn match_hyprland_client_from_json(
         let initial_norm = normalize_hypr_match_token(initial_class);
         let title_norm = normalize_hypr_match_token(&matched.title);
 
-        let rank = if class_norm == needle || class_tail_norm == needle || initial_norm == needle {
+        let is_exact_canonical_browser = generic_browser_req
+            && ((needle.starts_with("brave") && class_norm == "bravebrowser")
+                || (needle.contains("chrome") && class_norm == "googlechrome")
+                || (needle.starts_with("chromium")
+                    && (class_norm == "chromium" || class_norm == "chromiumbrowser"))
+                || (needle.contains("edge")
+                    && (class_norm == "microsoftedge" || class_norm == "msedge")));
+
+        let rank = if is_exact_canonical_browser
+            || class_norm == needle
+            || class_tail_norm == needle
+            || initial_norm == needle
+        {
             Some(0)
         } else if class_norm.contains(&needle) || initial_norm.contains(&needle) {
             Some(1)
@@ -4943,6 +4968,7 @@ fn focus_hyprland_client_verified(
         return Ok(());
     }
 
+    preemption_gate.suppress_synthetic_pointer_for(600, unix_now_ms());
     if let Some(b) = target.bounds {
         record_synthetic_cursor_for_focus(b.center(), preemption_gate, last_synthetic_cursor);
     }
@@ -5084,6 +5110,12 @@ fn hyprland_active_window_matches_app(active_json: &str, app_name: &str) -> bool
         .get("title")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    if crate::app_launch::is_generic_browser_request(app_name)
+        && (crate::app_launch::is_chromium_pwa_class(class)
+            || crate::app_launch::is_chromium_pwa_class(initial_class))
+    {
+        return false;
+    }
     let class_norm = normalize_hypr_match_token(class);
     let class_tail = class
         .rsplit('.')
@@ -5111,10 +5143,20 @@ fn wait_for_hyprland_cold_launch_ready(
     preemption_gate: &PreemptionGate,
     last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
 ) {
+    // Suppress compositor cursor-warp false preemption while Hyprland maps & focuses the new app.
+    preemption_gate.suppress_synthetic_pointer_for(
+        u64::try_from(timeout.as_millis())
+            .unwrap_or(2_000)
+            .saturating_add(400),
+        unix_now_ms(),
+    );
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(active_raw) = hyprland_ipc_request("j/activewindow") {
             if hyprland_active_window_matches_app(&active_raw, app_name) {
+                if let Some(pt) = query_hyprland_cursor_pos() {
+                    record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
+                }
                 return;
             }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&active_raw)
@@ -5131,6 +5173,13 @@ fn wait_for_hyprland_cold_launch_ready(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if !class_lower.contains("symbiosis") && !class_lower.is_empty() {
+                    if let Some(pt) = query_hyprland_cursor_pos() {
+                        record_synthetic_cursor_for_focus(
+                            pt,
+                            preemption_gate,
+                            last_synthetic_cursor,
+                        );
+                    }
                     return;
                 }
             }
@@ -5152,6 +5201,9 @@ fn wait_for_hyprland_cold_launch_ready(
         }
 
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if let Some(pt) = query_hyprland_cursor_pos() {
+                record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
+            }
             return;
         };
         std::thread::sleep(remaining.min(Duration::from_millis(HYPRLAND_COLD_LAUNCH_POLL_MS)));
@@ -5431,18 +5483,29 @@ fn resolve_hypr_target_client(
     req: &WindowManagementRequest,
 ) -> Result<HyprlandClientMatch, OsError> {
     let self_pid = std::process::id();
+    let monitors_map = parse_hyprland_monitors_lookup(monitors_json);
     if let Some(app) = req.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if is_excluded_vault_window(app, app) {
             return Err(OsError::PermissionDenied(format!(
                 "refusing window management on excluded password vault '{app}'"
             )));
         }
+        // When multiple windows match `app` (e.g. multiple `brave-browser` windows or a Profile
+        // Picker alongside a tabbed window), strictly prefer the CURRENTLY FOCUSED matching
+        // window (never a background window or excluded Chromium/Brave PWA!).
+        if let Some(raw_active) = active_json
+            && hyprland_active_window_matches_app(raw_active, app)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_active)
+            && let Some(active) = extract_client_match(&val, &monitors_map)
+            && !is_excluded_vault_window(&active.class, &active.title)
+        {
+            return Ok(active);
+        }
         return match_hyprland_client_from_json(clients_json, monitors_json, app).ok_or_else(
             || OsError::Driver(format!("Hyprland has no open window matching '{app}'")),
         );
     }
 
-    let monitors_map = parse_hyprland_monitors_lookup(monitors_json);
     if let Some(raw_active) = active_json
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_active)
         && let Some(active) = extract_client_match(&val, &monitors_map)
@@ -5563,6 +5626,7 @@ fn manage_hyprland_window(
     preemption_gate: &PreemptionGate,
     last_synthetic_cursor: &Mutex<Option<(Point, Instant)>>,
 ) -> Result<WindowManagementOutcome, OsError> {
+    preemption_gate.suppress_synthetic_pointer_for(600, unix_now_ms());
     let monitors_raw = hyprland_ipc_request("j/monitors")
         .ok_or_else(|| OsError::Driver("Hyprland IPC j/monitors unavailable".to_owned()))?;
     let monitors = parse_hyprland_monitors_detailed(&monitors_raw);
@@ -5892,6 +5956,7 @@ fn manage_hyprland_window(
             })
         }
         WindowAction::Close => {
+            preemption_gate.suppress_synthetic_pointer_for(700, unix_now_ms());
             let ok = hypr_dispatch_lua_or_legacy(
                 &format!(
                     r#"hl.dsp.window.close({{window="address:{}"}})"#,
@@ -5905,34 +5970,49 @@ fn manage_hyprland_window(
                     target.class, target.address
                 )));
             }
-            let deadline = Instant::now() + Duration::from_millis(450);
+            // Poll up to 220 ms for clean close; if the exact window address is STILL present
+            // in `j/clients`, retry via `hl.get_window` and legacy `closewindow address:...`!
+            let first_deadline = Instant::now() + Duration::from_millis(220);
             let mut closed = hypr_client_state_by_addr(&target.address).is_none();
-            while !closed && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(35));
+            while !closed && Instant::now() < first_deadline {
+                std::thread::sleep(Duration::from_millis(30));
                 closed = hypr_client_state_by_addr(&target.address).is_none();
+            }
+            if !closed {
+                let _ = hyprland_ipc_request(&format!(
+                    r#"dispatch hl.dsp.window.close({{window=hl.get_window("address:{}")}})"#,
+                    target.address
+                ));
+                let _ = hyprland_ipc_request(&format!(
+                    "dispatch closewindow address:{}",
+                    target.address
+                ));
+                let retry_deadline = Instant::now() + Duration::from_millis(280);
+                while !closed && Instant::now() < retry_deadline {
+                    std::thread::sleep(Duration::from_millis(35));
+                    closed = hypr_client_state_by_addr(&target.address).is_none();
+                }
             }
             if let Some(pt) = query_hyprland_cursor_pos() {
                 record_synthetic_cursor_for_focus(pt, preemption_gate, last_synthetic_cursor);
             }
-            let summary = if closed {
-                format!("Closed {}", target.class)
-            } else {
-                format!(
-                    "Sent close request to {}, but window is still open (it may be showing an unsaved-changes confirmation dialog)",
-                    target.class
-                )
-            };
+            if !closed {
+                return Err(OsError::Driver(format!(
+                    "Requested close on '{}' (title=\"{}\", address={}), but that window is still open (it may be showing an unsaved-changes confirmation dialog or blocking close)",
+                    target.class, target.title, target.address
+                )));
+            }
             Ok(WindowManagementOutcome {
                 ok: true,
                 action: req.action.as_str().to_owned(),
-                summary,
+                summary: format!("Closed {}", target.class),
                 target_app: Some(target.class),
                 target_window_title: (!target.title.is_empty()).then_some(target.title),
                 monitor_before: mon_before_name,
                 monitor_after: None,
                 workspace_before: ws_before.map(|w| w.to_string()),
                 workspace_after: None,
-                verified: closed,
+                verified: true,
             })
         }
         WindowAction::Fullscreen => {
@@ -6683,5 +6763,67 @@ mod tests {
         assert!(prompt.contains("HDMI-A-1"));
         assert!(prompt.contains("DP-1"));
         assert!(prompt.contains("manage_window"));
+    }
+
+    #[test]
+    fn hyprland_matcher_excludes_brave_pwa_for_browser_and_targets_active_brave_on_close() {
+        let monitors_dual = r#"[
+            {"id":0,"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":0,"focused":false,"activeWorkspace":{"id":1}},
+            {"id":1,"name":"DP-1","x":1920,"y":0,"width":3440,"height":1440,"scale":1.0,"transform":0,"focused":true,"activeWorkspace":{"id":11}}
+        ]"#;
+        // Scenario observed in live session log: Servicebay Brave PWA has lower focusHistoryID=0
+        // than the real `brave-browser` window (focusHistoryID=2)!
+        let clients = r#"[
+            {"address":"0x5a01","mapped":true,"hidden":false,"pid":201,"class":"brave-nfhoomncaiknghffmciebjnncgiaoomo-Default","initialClass":"brave-nfhoomncaiknghffmciebjnncgiaoomo-Default","title":"servicebay","focusHistoryID":0,"monitor":1,"workspace":{"id":11,"name":"11"},"at":[1920,38],"size":[1700,1380]},
+            {"address":"0x5b02","mapped":true,"hidden":false,"pid":202,"class":"brave-browser","initialClass":"brave-browser","title":"(1) YouTube - Brave","focusHistoryID":2,"monitor":1,"workspace":{"id":11,"name":"11"},"at":[3620,38],"size":[1700,1380]},
+            {"address":"0x5c03","mapped":true,"hidden":false,"pid":203,"class":"brave-browser","initialClass":"brave-browser","title":"Docs - Brave","focusHistoryID":4,"monitor":0,"workspace":{"id":1,"name":"1"},"at":[12,38],"size":[1896,1030]}
+        ]"#;
+
+        // 1. Targeting "Brave" MUST strictly ignore `brave-<32char>-Default` PWA and pick `brave-browser`!
+        let brave_match = match_hyprland_client_from_json(clients, Some(monitors_dual), "Brave")
+            .expect("must match real brave-browser");
+        assert_eq!(brave_match.address, "0x5b02");
+        assert_eq!(brave_match.class, "brave-browser");
+
+        // 2. Explicitly requesting "servicebay" MUST still match the Servicebay PWA!
+        let pwa_match = match_hyprland_client_from_json(clients, Some(monitors_dual), "servicebay")
+            .expect("explicit PWA name must match");
+        assert_eq!(pwa_match.address, "0x5a01");
+        assert_eq!(
+            pwa_match.class,
+            "brave-nfhoomncaiknghffmciebjnncgiaoomo-Default"
+        );
+
+        // 3. `hyprland_active_window_matches_app` MUST reject the PWA for "Brave"!
+        let pwa_active = r#"{"address":"0x5a01","class":"brave-nfhoomncaiknghffmciebjnncgiaoomo-Default","initialClass":"brave-nfhoomncaiknghffmciebjnncgiaoomo-Default","title":"servicebay"}"#;
+        assert!(!hyprland_active_window_matches_app(pwa_active, "Brave"));
+        assert!(hyprland_active_window_matches_app(pwa_active, "servicebay"));
+
+        // 4. `manage_window(close, app="Brave")` when TWO `brave-browser` windows exist MUST
+        //    prefer the CURRENTLY FOCUSED matching `brave-browser` window (`0x5c03`) over any
+        //    background browser window (`0x5b02`) or PWA (`0x5a01`)!
+        let active_docs_brave = r#"{"address":"0x5c03","pid":203,"class":"brave-browser","initialClass":"brave-browser","title":"Docs - Brave","focusHistoryID":0,"monitor":0,"workspace":{"id":1,"name":"1"},"at":[12,38],"size":[1896,1030]}"#;
+        let close_req = WindowManagementRequest {
+            action: WindowAction::Close,
+            app: Some("Brave".to_owned()),
+            target: None,
+        };
+        let target = resolve_hypr_target_client(
+            clients,
+            Some(monitors_dual),
+            Some(active_docs_brave),
+            &close_req,
+        )
+        .expect("must resolve active Brave window for close");
+        assert_eq!(target.address, "0x5c03");
+        assert_eq!(target.title, "Docs - Brave");
+
+        // 5. If ONLY the Servicebay PWA is active when user asks to close "Brave", MUST NOT
+        //    close the PWA — must select the real `brave-browser` window (`0x5b02`) instead!
+        let target_from_pwa =
+            resolve_hypr_target_client(clients, Some(monitors_dual), Some(pwa_active), &close_req)
+                .expect("must resolve real brave-browser instead of active PWA");
+        assert_eq!(target_from_pwa.address, "0x5b02");
+        assert_eq!(target_from_pwa.class, "brave-browser");
     }
 }

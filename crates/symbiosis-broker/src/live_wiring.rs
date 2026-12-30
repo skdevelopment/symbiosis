@@ -31,12 +31,13 @@ use symbiosis_protocol::{
 };
 use symbiosis_providers::{
     AnthropicMessagesProvider, AutoCascadeGrounder, ClaudeComputerUseGrounder, CliBridgeProtocol,
-    CliBridgeSandboxSpec, DEFAULT_GEMINI_FAST_VISION_MODEL, GeminiComputerUseGrounder,
-    GeminiFastVisionClient, GeminiProvider, GuiGrounder, LocalLlamaGrounder, OpenAiCompatProvider,
-    OpenAiComputerUseGrounder, OpenAiResponsesProvider, OpenRouterGuiGrounder, PlannerProvider,
-    ProviderError, ProviderKind, ProviderProfile, ProviderSecret, SandboxedCliBridgeProvider,
-    WireProtocol, build_account_bridge_provider, builtin_provider_catalog,
-    detect_provider_accounts, primary_available_account,
+    CliBridgeSandboxSpec, DEFAULT_GEMINI_FAST_VISION_MODEL, DEFAULT_GROUNDER_TIMEOUT_MS,
+    GeminiComputerUseGrounder, GeminiFastVisionClient, GeminiProvider, GuiGrounder,
+    LEGACY_DEFAULT_GROUNDER_TIMEOUT_MS, LocalLlamaGrounder, MAX_GROUNDER_TIMEOUT_MS,
+    OpenAiCompatProvider, OpenAiComputerUseGrounder, OpenAiResponsesProvider,
+    OpenRouterGuiGrounder, PlannerProvider, ProviderError, ProviderKind, ProviderProfile,
+    ProviderSecret, SandboxedCliBridgeProvider, WireProtocol, build_account_bridge_provider,
+    builtin_provider_catalog, detect_provider_accounts, primary_available_account,
 };
 use thiserror::Error;
 use tokio::process::{Child, Command};
@@ -735,6 +736,24 @@ async fn resolve_named_secret_for_wiring(
         .filter(|v| !v.is_empty())
 }
 
+/// Resolves the effective cloud grounder timeout (ms), honoring `SYMBIOSIS_GROUNDER_TIMEOUT_MS`
+/// when set and transparently upgrading the legacy v0.1 default (`2500 ms`) to
+/// [`DEFAULT_GROUNDER_TIMEOUT_MS`] (`4500 ms`) so `gemini-3.5-flash` P95 latency never gets
+/// clipped by an old saved `config.toml` value.
+pub fn effective_cloud_grounder_timeout_ms(configured_ms: u64) -> u64 {
+    if let Ok(raw) = std::env::var("SYMBIOSIS_GROUNDER_TIMEOUT_MS")
+        && let Ok(parsed) = raw.trim().parse::<u64>()
+    {
+        return parsed.clamp(200, MAX_GROUNDER_TIMEOUT_MS);
+    }
+    let adjusted = if configured_ms == LEGACY_DEFAULT_GROUNDER_TIMEOUT_MS {
+        DEFAULT_GROUNDER_TIMEOUT_MS
+    } else {
+        configured_ms
+    };
+    adjusted.clamp(200, MAX_GROUNDER_TIMEOUT_MS)
+}
+
 async fn build_cloud_grounder(
     kind: GrounderBackendKind,
     config: &SymbiosisConfig,
@@ -742,7 +761,7 @@ async fn build_cloud_grounder(
     secret_store: Option<&dyn SecretStore>,
 ) -> Option<Arc<dyn GuiGrounder>> {
     let gcfg = &config.grounder;
-    let timeout_ms = gcfg.timeout_ms.clamp(200, 5_000);
+    let timeout_ms = effective_cloud_grounder_timeout_ms(gcfg.timeout_ms);
     match kind {
         GrounderBackendKind::GeminiComputerUse => {
             let key = resolve_gemini_api_key_for_wiring(runtime, secret_store).await?;
@@ -832,7 +851,7 @@ async fn build_live_grounder_with_runtime(
     secret_store: Option<&dyn SecretStore>,
 ) -> Option<Arc<dyn GuiGrounder>> {
     let gcfg = &config.grounder;
-    let timeout_ms = gcfg.timeout_ms.clamp(200, 5_000);
+    let timeout_ms = effective_cloud_grounder_timeout_ms(gcfg.timeout_ms);
     match gcfg.backend {
         GrounderBackendKind::Auto => {
             let local = LocalLlamaGrounder::new(
@@ -1423,11 +1442,12 @@ impl<D: DesktopDriver + 'static> LiveExecutionHook for BrokerLiveExecutionHook<D
             "INFO",
             "grounder.config",
             &format!(
-                "backend={} local_url={} cloud_fallback={} timeout_ms={}",
+                "backend={} local_url={} cloud_fallback={} timeout_ms={} effective_cloud_timeout_ms={}",
                 config.grounder.backend.as_str(),
                 config.grounder.local_url,
                 config.grounder.cloud_fallback.as_str(),
                 config.grounder.timeout_ms,
+                effective_cloud_grounder_timeout_ms(config.grounder.timeout_ms),
             ),
         );
     }

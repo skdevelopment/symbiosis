@@ -22,9 +22,10 @@ use symbiosis_protocol::{Action, ControlNode, FrameSignature, Point, Rect};
 use thiserror::Error;
 
 pub use app_launch::{
-    ResolvedDesktopApp, SafeLaunchTarget, extract_safe_launch_target, is_forbidden_binary_name,
-    is_installed_app_available, levenshtein_distance, linux_desktop_application_dirs,
-    parse_desktop_entry_str, resolve_linux_desktop_entry_in_dirs, validate_safe_launch_target,
+    ResolvedDesktopApp, SafeLaunchTarget, extract_safe_launch_target, is_chromium_pwa_class,
+    is_forbidden_binary_name, is_generic_browser_request, is_installed_app_available,
+    levenshtein_distance, linux_desktop_application_dirs, parse_desktop_entry_str,
+    resolve_linux_desktop_entry_in_dirs, validate_safe_launch_target,
 };
 pub use diagnostics::{
     CapabilitiesSnapshot, CheckStatus, DiagnosticCheck, HostDiagnostics, LinuxDiagnostics,

@@ -196,6 +196,105 @@ pub fn is_forbidden_binary_name(raw: &str) -> bool {
     FORBIDDEN_LAUNCH_NAMES.contains(&base.as_str())
 }
 
+/// Returns `true` when `app_name` refers to a generic Chromium-family web browser
+/// (e.g. `"Brave"`, `"Brave Browser"`, `"Chrome"`, `"Google Chrome"`, `"Edge"`, `"Chromium"`)
+/// rather than a specific installed web app / PWA such as `"Servicebay"`.
+pub fn is_generic_browser_request(app_name: &str) -> bool {
+    let norm: String = app_name
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    matches!(
+        norm.as_str(),
+        "brave"
+            | "brave browser"
+            | "brave-browser"
+            | "chrome"
+            | "google chrome"
+            | "google-chrome"
+            | "chromium"
+            | "chromium browser"
+            | "chromium-browser"
+            | "edge"
+            | "microsoft edge"
+            | "microsoft-edge"
+            | "msedge"
+            | "vivaldi"
+    )
+}
+
+/// Returns `true` when a window class / desktop entry ID belongs to an installed
+/// Chromium/Brave/Chrome/Edge PWA web-app window (such as
+/// `brave-nfhoomncaiknghffmciebjnncgiaoomo-Default`, `chrome-<32char>-Default`, or
+/// `brave-app.servicebay.io__-Default`) rather than the main browser window itself.
+pub fn is_chromium_pwa_class(raw_class: &str) -> bool {
+    let trimmed = raw_class.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".desktop").unwrap_or(&lower);
+
+    // Known real browser window classes / desktop IDs are NEVER PWAs.
+    if matches!(
+        lower,
+        "brave"
+            | "brave-browser"
+            | "brave-browser-beta"
+            | "brave-browser-nightly"
+            | "brave-browser-stable"
+            | "chrome"
+            | "google-chrome"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "google-chrome-canary"
+            | "chromium"
+            | "chromium-browser"
+            | "msedge"
+            | "microsoft-edge"
+            | "microsoft-edge-beta"
+            | "microsoft-edge-dev"
+            | "vivaldi"
+            | "vivaldi-stable"
+            | "vivaldi-snapshot"
+    ) {
+        return false;
+    }
+
+    let rest = [
+        "brave-",
+        "chrome-",
+        "chromium-",
+        "msedge-",
+        "microsoft-edge-",
+        "google-chrome-",
+        "vivaldi-",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(prefix));
+    let Some(rest) = rest else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+
+    // Chromium/Brave PWA classes follow `<browser>-<32-char-id>-Default` (or `-Profile_N`),
+    // `<browser>-<host>__<path>-Default`, or `<browser>-<32-char-alpha-id>`.
+    if rest.contains("__") {
+        return true;
+    }
+    let has_profile_suffix =
+        rest.ends_with("-default") || rest.contains("-profile_") || rest.contains("-profile-");
+    if has_profile_suffix {
+        return true;
+    }
+    let first_seg = rest.split('-').next().unwrap_or("");
+    first_seg.len() == 32 && first_seg.chars().all(|c| c.is_ascii_lowercase())
+}
+
 /// Parses a single XDG `.desktop` file content and returns a [`ResolvedDesktopApp`] if it
 /// represents a launchable `Type=Application` entry.
 pub fn parse_desktop_entry_str(
@@ -364,6 +463,7 @@ pub fn is_installed_app_available(app_name: &str) -> bool {
 /// Resolves the best matching XDG `.desktop` application inside `search_dirs` for `app_name`,
 /// including bounded fuzzy matching (`edit_distance <= 2`) for close STT typos like
 /// `"Thunderboard"` -> `"Thunderbird"` while excluding forbidden binaries and vault apps.
+#[allow(clippy::too_many_lines)]
 pub fn resolve_linux_desktop_entry_in_dirs(
     app_name: &str,
     search_dirs: &[PathBuf],
@@ -406,6 +506,20 @@ pub fn resolve_linux_desktop_entry_in_dirs(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let wm_lower = wm_class.as_deref().unwrap_or("").to_ascii_lowercase();
+            // When the user asks for the generic browser ("Brave", "Chrome", "Edge", etc.),
+            // strictly exclude installed Chromium/Brave PWA `.desktop` wrappers (e.g.
+            // `brave-<32char>-Default.desktop` or `--app-id=` / `--app=` web-app shortcuts)!
+            if is_generic_browser_request(app_name) {
+                let is_pwa_entry = is_chromium_pwa_class(&stem_lower)
+                    || is_chromium_pwa_class(&wm_lower)
+                    || app.exec_args.iter().any(|arg| {
+                        let a = arg.to_ascii_lowercase();
+                        a.starts_with("--app-id=") || a.starts_with("--app=")
+                    });
+                if is_pwa_entry {
+                    continue;
+                }
+            }
             let generic_lower = generic_name.as_deref().unwrap_or("").to_ascii_lowercase();
             let name_compact: String = name_lower
                 .chars()
@@ -759,6 +873,79 @@ mod tests {
         assert!(
             resolve_linux_desktop_entry_in_dirs("1Passward", std::slice::from_ref(&tmp)).is_none(),
             "vault apps must never fuzzy-match"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chromium_pwa_class_detection_and_desktop_entry_exclusion() {
+        // Installed Brave/Chrome/Edge PWAs MUST be classified as PWAs.
+        for pwa in [
+            "brave-nfhoomncaiknghffmciebjnncgiaoomo-Default",
+            "brave-nfhoomncaiknghffmciebjnncgiaoomo-Profile_1",
+            "brave-app.servicebay.io__-Default",
+            "chrome-abcdefghijklmnopabcdefghijklmnop-Default",
+            "msedge-abcdefghijklmnopabcdefghijklmnop-Default",
+            "chromium-abcdefghijklmnopabcdefghijklmnop-Default",
+        ] {
+            assert!(
+                is_chromium_pwa_class(pwa),
+                "expected '{pwa}' to be detected as a Chromium/Brave PWA"
+            );
+        }
+
+        // Real browser window classes MUST NOT be flagged as PWAs.
+        for browser in [
+            "brave-browser",
+            "brave-browser-beta",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "vivaldi-stable",
+            "org.mozilla.Thunderbird",
+        ] {
+            assert!(
+                !is_chromium_pwa_class(browser),
+                "real browser/app '{browser}' must not be classified as a PWA"
+            );
+        }
+
+        assert!(is_generic_browser_request("Brave"));
+        assert!(is_generic_browser_request("brave-browser"));
+        assert!(is_generic_browser_request("Google Chrome"));
+        assert!(!is_generic_browser_request("servicebay"));
+        assert!(!is_generic_browser_request("Thunderbird"));
+
+        // Resolving "Brave" MUST exclude `brave-<32char>-Default.desktop` PWA entries, while
+        // explicitly requesting "servicebay" MUST still find the Servicebay PWA!
+        let tmp = std::env::temp_dir().join(format!(
+            "symbiosis-pwa-desktop-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        std::fs::write(
+            tmp.join("brave-nfhoomncaiknghffmciebjnncgiaoomo-Default.desktop"),
+            "[Desktop Entry]\nType=Application\nName=servicebay\nExec=/usr/bin/brave --profile-directory=Default --app-id=nfhoomncaiknghffmciebjnncgiaoomo\nStartupWMClass=brave-nfhoomncaiknghffmciebjnncgiaoomo-Default\n",
+        )
+        .expect("write pwa");
+        std::fs::write(
+            tmp.join("brave-browser.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Brave Web Browser\nExec=/usr/bin/brave %U\nStartupWMClass=brave-browser\n",
+        )
+        .expect("write brave");
+
+        let brave_entry = resolve_linux_desktop_entry_in_dirs("Brave", std::slice::from_ref(&tmp))
+            .expect("must resolve real Brave browser");
+        assert_eq!(brave_entry.desktop_id, "brave-browser.desktop");
+
+        let pwa_entry =
+            resolve_linux_desktop_entry_in_dirs("servicebay", std::slice::from_ref(&tmp))
+                .expect("explicit PWA request must still resolve Servicebay");
+        assert_eq!(
+            pwa_entry.desktop_id,
+            "brave-nfhoomncaiknghffmciebjnncgiaoomo-Default.desktop"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

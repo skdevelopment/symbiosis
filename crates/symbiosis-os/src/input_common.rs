@@ -585,6 +585,19 @@ impl PreemptionGate {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .reset();
+            // Clear any unconsumed mouse-takeover latch from the just-finished execution scope
+            // so synthetic focus/compositor cursor warps from Step 1 NEVER falsely preempt Step 2
+            // at latency_ms=0! Preserve explicit DoubleEscape / TripleClap emergency signals.
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(
+                *pending,
+                Some(PreemptionSignal::PhysicalMouseTakeover { .. })
+            ) {
+                *pending = None;
+            }
         }
     }
 
@@ -618,7 +631,15 @@ impl PreemptionGate {
     /// the motion baseline and suppressing self-motion false positives for [`SYNTHETIC_POINTER_SUPPRESS_MS`].
     pub fn on_synthetic_pointer(&self, point: Point, now_ms: u64) {
         self.anchor_baseline(point, now_ms);
-        let until = now_ms.saturating_add(SYNTHETIC_POINTER_SUPPRESS_MS);
+        self.suppress_synthetic_pointer_for(SYNTHETIC_POINTER_SUPPRESS_MS, now_ms);
+    }
+
+    /// Suppresses physical-pointer takeover polling for `duration_ms` from `now_ms` and requests
+    /// a fresh baseline once the window elapses (used across compositor focus/launch/window-move
+    /// warps where Hyprland itself repositions the cursor to a newly mapped or focused window).
+    pub fn suppress_synthetic_pointer_for(&self, duration_ms: u64, now_ms: u64) {
+        self.needs_fresh_baseline.store(true, Ordering::Release);
+        let until = now_ms.saturating_add(duration_ms);
         let mut current = self.synthetic_until_ms.load(Ordering::Acquire);
         while until > current {
             match self.synthetic_until_ms.compare_exchange_weak(
@@ -631,6 +652,11 @@ impl PreemptionGate {
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// Returns `true` when synthetic pointer/compositor-warp suppression is currently active.
+    pub fn is_synthetic_suppressed(&self, now_ms: u64) -> bool {
+        now_ms < self.synthetic_until_ms.load(Ordering::Acquire)
     }
 
     /// Processes a physical (non-synthetic) pointer coordinate sample.
@@ -1638,5 +1664,59 @@ mod tests {
             yank,
             PreemptionSignal::PhysicalMouseTakeover { .. }
         ));
+    }
+
+    #[test]
+    fn preemption_gate_clears_stale_pointer_takeover_on_disarm_and_honors_synthetic_suppression() {
+        let gate = PreemptionGate::new();
+
+        // 1. Suppressing synthetic compositor cursor warps (e.g. Hyprland focus/cold-launch)
+        //    prevents huge jumps during suppression from latching PhysicalMouseTakeover.
+        gate.set_armed_with_grace(true, 0, 10_000);
+        gate.suppress_synthetic_pointer_for(600, 10_000);
+        assert!(gate.is_synthetic_suppressed(10_200));
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 100, y: 100 }, 10_050, 1_000),
+            None
+        );
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 2500, y: 900 }, 10_300, 1_000),
+            None,
+            "compositor cursor warp during suppression window must not latch preemption"
+        );
+        assert!(!gate.is_synthetic_suppressed(10_600));
+
+        // 2. If a PhysicalMouseTakeover WAS latched at the end of Step 1 without being consumed,
+        //    disarming Step 1 (`set_armed(false)`) MUST clear that stale pointer latch so Step 2
+        //    never fails immediately at latency_ms=0!
+        assert_eq!(
+            gate.on_physical_pointer(Point { x: 2500, y: 900 }, 10_700, 1_000),
+            None
+        );
+        let latched = gate.on_physical_pointer(Point { x: 2700, y: 900 }, 10_720, 1_000);
+        assert!(matches!(
+            latched,
+            Some(PreemptionSignal::PhysicalMouseTakeover { .. })
+        ));
+        gate.set_armed(false);
+        assert_eq!(
+            gate.poll(),
+            None,
+            "disarming must clear stale unconsumed PhysicalMouseTakeover from previous step"
+        );
+
+        // 3. Explicit DoubleEscape emergency stop MUST STILL survive disarming!
+        gate.set_escape_armed(true);
+        let t0 = Instant::now();
+        assert_eq!(gate.on_physical_escape(t0), None);
+        assert!(matches!(
+            gate.on_physical_escape(t0 + Duration::from_millis(80)),
+            Some(PreemptionSignal::DoubleEscape { .. })
+        ));
+        gate.set_armed(false);
+        assert!(
+            matches!(gate.poll(), Some(PreemptionSignal::DoubleEscape { .. })),
+            "DoubleEscape emergency signal must not be silently dropped on disarm"
+        );
     }
 }

@@ -2114,3 +2114,472 @@ async fn non_blocking_scheduling_uses_silent_for_narrated_single_step_and_when_i
         )
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multi_click_visual_diff_and_continuation_scheduling_wakes_gemini_without_double_speech() {
+    use symbiosis_os::VisibleWindowBounds;
+    use symbiosis_providers::{GuiGrounder, GuiGroundingRequest, GuiGroundingResult};
+
+    struct StaticGrounder(Point);
+    #[async_trait::async_trait]
+    impl GuiGrounder for StaticGrounder {
+        fn backend_name(&self) -> &'static str {
+            "static_test_grounder"
+        }
+        async fn ground(
+            &self,
+            _req: &GuiGroundingRequest<'_>,
+        ) -> Result<GuiGroundingResult, symbiosis_providers::GrounderError> {
+            Ok(GuiGroundingResult {
+                x: self.0.x,
+                y: self.0.y,
+                normalized_x: 500,
+                normalized_y: 200,
+                confidence: 0.99,
+                backend: "static_test_grounder".to_owned(),
+                latency_ms: 12.0,
+            })
+        }
+    }
+
+    let driver = Arc::new(FakeDesktop::new("win:tb", "org.mozilla.Thunderbird"));
+    driver.set_active_window_title("Write: (no subject) - Thunderbird");
+    driver.set_visible_windows(vec![VisibleWindowBounds {
+        app_name: "org.mozilla.Thunderbird".to_owned(),
+        title: "Write: (no subject) - Thunderbird".to_owned(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        focused: true,
+        monitor_name: Some("HDMI-A-1".to_owned()),
+        monitor_bounds: Some(Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }),
+    }]);
+
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let exec = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime))
+        .with_grounder(Arc::new(StaticGrounder(Point { x: 1259, y: 122 })));
+
+    // 1. Clicking a dropdown ("From field dropdown in Thunderbird") WITHOUT explicit `more_steps`
+    //    MUST return visual diff fields AND `scheduling = "WHEN_IDLE"` + `continuation_mode`!
+    let dropdown_args = json!({ "target": "From field dropdown in Thunderbird", "button": "left" });
+    let out_dropdown = exec
+        .execute_tool_call("mc-1", "click_target", &dropdown_args)
+        .await;
+    assert_eq!(out_dropdown.status, DesktopToolStatus::Executed);
+    assert_eq!(
+        out_dropdown.response_json["window_title_before"],
+        json!("Write: (no subject) - Thunderbird")
+    );
+    assert_eq!(
+        out_dropdown.response_json["window_title_after"],
+        json!("Write: (no subject) - Thunderbird")
+    );
+    assert_eq!(
+        out_dropdown.response_json["window_title_changed"],
+        json!(false)
+    );
+    assert!(out_dropdown.response_json["visual_changed"].is_boolean());
+    assert!(out_dropdown.response_json["visual_diff_pct"].is_number());
+
+    // Direct visual verification check: identical pixel hash + empty dirty_rects -> visual_changed=false (0.0%),
+    // while dirty_rects covering 6% of 1920x1080 -> visual_changed=true (6.0%)!
+    let mut static_obs =
+        symbiosis_broker::live_tools::capture_desktop_observation(driver.as_ref(), false)
+            .await
+            .expect("capture obs");
+    let same_hash = static_obs.frame.signature.pixel_hash.clone();
+    let v_none = symbiosis_broker::live_tools::compute_click_visual_verification(
+        &static_obs.active_window,
+        &static_obs.active_window_title,
+        &same_hash,
+        &static_obs,
+    );
+    assert!(!v_none.visual_changed);
+    assert_eq!(v_none.visual_diff_pct, 0.0);
+    assert!(!v_none.window_title_changed);
+
+    static_obs.frame.signature.dirty_rects = vec![symbiosis_protocol::DirtyRect {
+        bounds: Rect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 311,
+        },
+        changed_pixels: 124_416, // exactly 6.00% of 1920*1080
+    }];
+    let v_changed = symbiosis_broker::live_tools::compute_click_visual_verification(
+        &static_obs.active_window,
+        &static_obs.active_window_title,
+        &same_hash,
+        &static_obs,
+    );
+    assert!(v_changed.visual_changed);
+    assert!((v_changed.visual_diff_pct - 6.0).abs() < 0.05);
+
+    let (resp_dropdown, _) = out_dropdown.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&dropdown_args),
+        Some("Perfect. Now change it to from admin at Tech Bay.net.au."),
+    );
+    assert_eq!(
+        resp_dropdown.scheduling.as_deref(),
+        Some("WHEN_IDLE"),
+        "dropdown click MUST wake Gemini to click the dropdown item autonomously!"
+    );
+    assert_eq!(
+        resp_dropdown.response["continuation_mode"],
+        json!("act_or_stay_silent")
+    );
+
+    // 2. Navigation/video click that did NOT change window title or visual pixels (e.g.
+    //    YouTube search thumbnail miss / TradingView Charts click) MUST wake with WHEN_IDLE
+    //    and set `click_verification_warning = true`, even if `more_steps: false` was passed!
+    driver.set_active_window_title("(1) Thomas the Tank Engine - YouTube - Brave");
+    let yt_args = json!({
+        "target": "Third video result for Thomas the Tank Engine in Brave",
+        "button": "left",
+        "more_steps": false
+    });
+    let out_yt = exec
+        .execute_tool_call("mc-2", "click_target", &yt_args)
+        .await;
+    let (resp_yt, _) = out_yt.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&yt_args),
+        Some("Can you play the third episode?"),
+    );
+    assert_eq!(resp_yt.scheduling.as_deref(), Some("WHEN_IDLE"));
+    assert_eq!(resp_yt.response["click_verification_warning"], json!(true));
+
+    // 3. Single-step narrated click where pixels & title visibly changed cleanly -> SILENT!
+    let mut single_ok = exec
+        .execute_tool_call("mc-3", "click_target", &json!({ "target": "Mute button" }))
+        .await;
+    single_ok.response_json["visual_changed"] = json!(true);
+    single_ok.response_json["visual_diff_pct"] = json!(6.5);
+    single_ok.response_json["window_title_changed"] = json!(false);
+    let (resp_single, _) = single_ok.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&json!({ "target": "Mute button" })),
+        Some("Mute it."),
+    );
+    assert_eq!(
+        resp_single.scheduling.as_deref(),
+        Some("SILENT"),
+        "cleanly verified single-step click must stay SILENT to avoid double-speech"
+    );
+
+    // 4. Multi-step `press_keys([Escape])` on "Let's play a different episode." -> WHEN_IDLE!
+    let esc_args = json!({ "keys": ["Escape"] });
+    let out_esc = exec
+        .execute_tool_call("mc-4", "press_keys", &esc_args)
+        .await;
+    let (resp_esc, _) = out_esc.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&esc_args),
+        Some("Let's play a different episode."),
+    );
+    assert_eq!(
+        resp_esc.scheduling.as_deref(),
+        Some("WHEN_IDLE"),
+        "pressing Escape to switch to a different episode must continue autonomously"
+    );
+
+    // 5. "Open TradingView and go to charts." -> WHEN_IDLE for open_url, whereas
+    //    "Open another tab and go to VicRoads." remains single-step!
+    assert!(
+        symbiosis_broker::live_tools::transcript_looks_multi_step_for_tool(
+            "open_url",
+            "Open TradingView and go to charts."
+        )
+    );
+    assert!(
+        !symbiosis_broker::live_tools::transcript_looks_multi_step_for_tool(
+            "open_url",
+            "Open another tab and go to VicRoads."
+        )
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn launch_or_focus_standalone_uses_silent_compound_uses_when_idle_and_excludes_brave_pwa() {
+    use symbiosis_os::VisibleWindowBounds;
+
+    // Set up FakeDesktop with BOTH the Servicebay Brave PWA (listed FIRST!) and real brave-browser!
+    let driver = Arc::new(FakeDesktop::new("win:orca", "orca-ide"));
+    driver.set_all_visible_windows(vec![
+        VisibleWindowBounds {
+            app_name: "brave-nfhoomncaiknghffmciebjnncgiaoomo-Default".to_owned(),
+            title: "servicebay".to_owned(),
+            bounds: Rect {
+                x: 1920,
+                y: 38,
+                width: 1700,
+                height: 1380,
+            },
+            focused: false,
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_bounds: Some(Rect {
+                x: 1920,
+                y: 0,
+                width: 3440,
+                height: 1440,
+            }),
+        },
+        VisibleWindowBounds {
+            app_name: "brave-browser".to_owned(),
+            title: "Servicebay Growth — Command Center - Brave".to_owned(),
+            bounds: Rect {
+                x: 3620,
+                y: 38,
+                width: 1700,
+                height: 1380,
+            },
+            focused: false,
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_bounds: Some(Rect {
+                x: 1920,
+                y: 0,
+                width: 3440,
+                height: 1440,
+            }),
+        },
+    ]);
+
+    // `active_window_matches_app_name` MUST reject the Brave PWA for "Brave", yet allow "servicebay"!
+    assert!(
+        !symbiosis_broker::live_tools::active_window_matches_app_name(
+            "brave-nfhoomncaiknghffmciebjnncgiaoomo-Default",
+            "servicebay",
+            "Brave",
+        )
+    );
+    assert!(
+        symbiosis_broker::live_tools::active_window_matches_app_name(
+            "brave-nfhoomncaiknghffmciebjnncgiaoomo-Default",
+            "servicebay",
+            "servicebay",
+        )
+    );
+    assert!(
+        symbiosis_broker::live_tools::active_window_matches_app_name(
+            "brave-browser",
+            "YouTube - Brave",
+            "Brave",
+        )
+    );
+
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let exec = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    // 1. Standalone "Can you open Brave?" -> focuses `brave-browser` (NOT the PWA!) and
+    //    schedules SILENT when assistant already spoke (ZERO double-speech!).
+    let launch_args = json!({ "app_name": "Brave" });
+    let out = exec
+        .execute_tool_call("lf-1", "launch_or_focus_app", &launch_args)
+        .await;
+    assert_eq!(out.status, DesktopToolStatus::Executed);
+    assert_eq!(out.response_json["active_window"], json!("brave-browser"));
+    let (resp_standalone, _) = out.clone().into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&launch_args),
+        Some("Can you open Brave?"),
+    );
+    assert_eq!(
+        resp_standalone.scheduling.as_deref(),
+        Some("SILENT"),
+        "standalone 'Can you open Brave?' must return SILENT when already narrated!"
+    );
+
+    // Also verify "Brave" and "Okay, can you reopen it?" stay SILENT!
+    for phrase in ["Brave", "Okay, can you reopen it?", "Open Brave."] {
+        let (r, _) = out.clone().into_gemini_tool_response_with_context(
+            true,
+            true,
+            Some(&launch_args),
+            Some(phrase),
+        );
+        assert_eq!(
+            r.scheduling.as_deref(),
+            Some("SILENT"),
+            "standalone phrase '{phrase}' must return SILENT"
+        );
+    }
+
+    // 2. Compound utterance ("Open my emails on the other monitor." / "Open Brave and go to YouTube")
+    //    MUST still schedule WHEN_IDLE so step 2 runs autonomously!
+    for compound in [
+        "Open my emails on the other monitor.",
+        "my other screen open Thunderbird.",
+        "Open Brave and go to YouTube.",
+    ] {
+        let (r, _) = out.clone().into_gemini_tool_response_with_context(
+            true,
+            true,
+            Some(&launch_args),
+            Some(compound),
+        );
+        assert_eq!(
+            r.scheduling.as_deref(),
+            Some("WHEN_IDLE"),
+            "compound phrase '{compound}' must return WHEN_IDLE"
+        );
+    }
+
+    // 3. Explicit `more_steps: true` on launch_or_focus_app -> WHEN_IDLE!
+    let (r_more, _) = out.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&json!({ "app_name": "Brave", "more_steps": true })),
+        Some("Open Brave."),
+    );
+    assert_eq!(r_more.scheduling.as_deref(), Some("WHEN_IDLE"));
+
+    // 4. Profile Picker showing on `launch_or_focus_app` -> `profile_picker_detected: true` -> WHEN_IDLE!
+    driver.set_all_visible_windows(vec![VisibleWindowBounds {
+        app_name: "brave-browser".to_owned(),
+        title: "Brave".to_owned(),
+        bounds: Rect {
+            x: 1920,
+            y: 38,
+            width: 1200,
+            height: 800,
+        },
+        focused: false,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_bounds: Some(Rect {
+            x: 1920,
+            y: 0,
+            width: 3440,
+            height: 1440,
+        }),
+    }]);
+    let out_picker = exec
+        .execute_tool_call("lf-picker", "launch_or_focus_app", &launch_args)
+        .await;
+    assert_eq!(out_picker.status, DesktopToolStatus::Executed);
+    assert_eq!(
+        out_picker.response_json["profile_picker_detected"],
+        json!(true)
+    );
+    let (resp_picker, _) = out_picker.into_gemini_tool_response_with_context(
+        true,
+        true,
+        Some(&launch_args),
+        Some("Can you open Brave?"),
+    );
+    assert_eq!(
+        resp_picker.scheduling.as_deref(),
+        Some("WHEN_IDLE"),
+        "Profile Picker on launch_or_focus_app must wake Gemini to ask/select profile"
+    );
+}
+
+#[tokio::test]
+async fn back_to_back_launch_then_move_to_monitor_and_grounder_4500ms_timeout_work_cleanly() {
+    use symbiosis_os::MonitorSummary;
+    use symbiosis_providers::{DEFAULT_GROUNDER_TIMEOUT_MS, LEGACY_DEFAULT_GROUNDER_TIMEOUT_MS};
+
+    // 1. Default cloud grounder timeout is 4500ms and legacy 2500ms upgrades cleanly without
+    //    overriding explicit custom timeouts like 1800ms or 6000ms.
+    assert_eq!(DEFAULT_GROUNDER_TIMEOUT_MS, 4_500);
+    assert_eq!(LEGACY_DEFAULT_GROUNDER_TIMEOUT_MS, 2_500);
+    assert_eq!(
+        symbiosis_broker::live_wiring::effective_cloud_grounder_timeout_ms(2_500),
+        4_500
+    );
+    assert_eq!(
+        symbiosis_broker::live_wiring::effective_cloud_grounder_timeout_ms(1_800),
+        1_800
+    );
+    assert_eq!(
+        symbiosis_broker::live_wiring::effective_cloud_grounder_timeout_ms(6_000),
+        6_000
+    );
+
+    // 2. Back-to-back Step 1 (`launch_or_focus_app("Thunderbird")`) -> Step 2
+    //    (`manage_window(move_to_monitor, app="Thunderbird", target="HDMI-A-1")`) executes with
+    //    zero false `preempted` errors!
+    let driver = Arc::new(FakeDesktop::new("win:brave", "brave-browser"));
+    driver.set_monitors(vec![
+        MonitorSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            focused: false,
+            active_workspace: Some("1".to_owned()),
+        },
+        MonitorSummary {
+            name: "DP-1".to_owned(),
+            x: 1920,
+            y: 0,
+            width: 3440,
+            height: 1440,
+            focused: true,
+            active_workspace: Some("11".to_owned()),
+        },
+    ]);
+    let runtime = make_test_runtime(&driver, ApprovalProfile::HandsFreeAuto);
+    let exec = DesktopToolExecutor::new(Arc::clone(&driver), Arc::clone(&runtime));
+
+    let step1 = exec
+        .execute_tool_call(
+            "tb-1",
+            "launch_or_focus_app",
+            &json!({ "app_name": "Thunderbird" }),
+        )
+        .await;
+    assert_eq!(step1.status, DesktopToolStatus::Executed);
+
+    let step2 = exec
+        .execute_tool_call(
+            "tb-2",
+            "manage_window",
+            &json!({
+                "action": "move_to_monitor",
+                "app": "Thunderbird",
+                "target": "HDMI-A-1"
+            }),
+        )
+        .await;
+    assert_eq!(
+        step2.status,
+        DesktopToolStatus::Executed,
+        "Step 2 move_to_monitor right after launch_or_focus_app must NEVER fail with false preemption"
+    );
+    assert_eq!(step2.response_json["monitor_name"], json!("HDMI-A-1"));
+
+    // 3. System instruction includes multi-click, anti-hallucination, anti-meta-text, and
+    //    video fullscreen ('f') guidance, and `launch_or_focus_app` exposes `more_steps`.
+    let sys = symbiosis_audio::SKYDIVE_GEMINI_LIVE_SYSTEM_INSTRUCTION;
+    assert!(sys.contains("more_steps=true"));
+    assert!(sys.contains("call the tool"));
+    assert!(sys.contains("</progress>"));
+    assert!(sys.contains("press_keys(['f'])"));
+    let decls = symbiosis_audio::desktop_tool_declarations();
+    let launch_decl = decls
+        .iter()
+        .find(|d| d["name"] == "launch_or_focus_app")
+        .expect("launch_or_focus_app schema");
+    assert!(
+        launch_decl["parameters"]["properties"]["more_steps"].is_object(),
+        "launch_or_focus_app must expose more_steps parameter"
+    );
+}

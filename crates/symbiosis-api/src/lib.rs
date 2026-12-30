@@ -57,7 +57,9 @@ pub use models::{
     VoiceDevicesResponse, VoiceInputDeviceView, VoiceReadinessSnapshot, VoiceState,
     VoiceStatusResponse, VoiceTranscriptRequest, VoiceTranscriptResponse, WorkflowDefinition,
 };
-pub use store::{BrokerRuntimeState, LiveExecutionHook, probe_ollama_loopback};
+pub use store::{
+    BrokerRuntimeState, LiveExecutionHook, probe_ollama_loopback, sanitize_assistant_transcript,
+};
 
 /// Security rejection reasons from [`LocalOriginGuard`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

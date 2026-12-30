@@ -694,30 +694,41 @@ impl X11Core {
             req.app.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             let needle = app.to_ascii_lowercase();
-            let found = (self.atom_net_client_list != 0)
-                .then(|| {
-                    self.conn
-                        .get_property(
-                            false,
-                            self.root,
-                            self.atom_net_client_list,
-                            AtomEnum::WINDOW,
-                            0,
-                            256,
-                        )
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .and_then(|r| {
-                            r.value32().and_then(|iter| {
-                                iter.into_iter().find(|&w| {
-                                    let m = self.window_meta(w);
-                                    m.app_name.to_ascii_lowercase().contains(&needle)
-                                        || m.title.to_ascii_lowercase().contains(&needle)
+            let generic_browser_req = crate::app_launch::is_generic_browser_request(app);
+            let matches_meta = |m: &ActiveWindowMeta| -> bool {
+                if generic_browser_req && crate::app_launch::is_chromium_pwa_class(&m.app_name) {
+                    return false;
+                }
+                m.app_name.to_ascii_lowercase().contains(&needle)
+                    || m.title.to_ascii_lowercase().contains(&needle)
+            };
+            let found = if active_meta.window != 0 && matches_meta(&active_meta) {
+                Some(active_meta.window)
+            } else {
+                (self.atom_net_client_list != 0)
+                    .then(|| {
+                        self.conn
+                            .get_property(
+                                false,
+                                self.root,
+                                self.atom_net_client_list,
+                                AtomEnum::WINDOW,
+                                0,
+                                256,
+                            )
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .and_then(|r| {
+                                r.value32().and_then(|iter| {
+                                    iter.into_iter().find(|&w| {
+                                        let m = self.window_meta(w);
+                                        matches_meta(&m)
+                                    })
                                 })
                             })
-                        })
-                })
-                .flatten();
+                    })
+                    .flatten()
+            };
             found.ok_or_else(|| OsError::Driver(format!("no X11 window matched '{app}'")))?
         } else {
             if req.action == WindowAction::Close
